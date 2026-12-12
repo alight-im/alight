@@ -29,8 +29,14 @@ enum HostSuiteInvocation: Equatable {
 private let hostSuiteUsage =
   "usage: tarwin-host-suites --list | <tarwin-root> <new-output-directory> --all | <tarwin-root> <new-output-directory> [--suite <name>]... [--entry <id>]..."
 
-func parseHostSuiteArguments(_ args: [String]) -> HostSuiteInvocation {
+func parseHostSuiteArguments(
+  _ args: [String], registry: [HostSuiteEntry] = hostSuiteEntries
+) -> HostSuiteInvocation {
   if args == ["--list"] { return .list }
+  let duplicateIDs = hostSuiteDuplicateEntryIDs(registry)
+  guard duplicateIDs.isEmpty else {
+    return .usage("duplicate host-suite entries: \(duplicateIDs.joined(separator: ","))")
+  }
   guard args.count >= 3 else { return .usage(hostSuiteUsage) }
   let root = args[0]
   let output = args[1]
@@ -51,9 +57,9 @@ func parseHostSuiteArguments(_ args: [String]) -> HostSuiteInvocation {
     let value = args[index + 1]
     let additions: [HostSuiteEntry]
     if option == "--suite" {
-      additions = hostSuiteEntries(suite: value)
+      additions = hostSuiteEntries(suite: value, registry: registry)
     } else {
-      additions = hostSuiteEntry(id: value).map { [$0] } ?? []
+      additions = hostSuiteEntry(id: value, registry: registry).map { [$0] } ?? []
     }
     guard !additions.isEmpty else {
       return .usage("unknown \(option == "--suite" ? "suite" : "entry"): \(value)")
@@ -62,7 +68,7 @@ func parseHostSuiteArguments(_ args: [String]) -> HostSuiteInvocation {
     index += 2
   }
   if all {
-    for entry in hostSuiteEntries where seen.insert(entry.id).inserted { selected.append(entry) }
+    for entry in registry where seen.insert(entry.id).inserted { selected.append(entry) }
   }
   guard !selected.isEmpty else { return .usage(hostSuiteUsage) }
   return .run(root: root, output: output, entries: selected)

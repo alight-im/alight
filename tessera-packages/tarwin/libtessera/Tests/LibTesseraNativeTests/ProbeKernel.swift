@@ -47,6 +47,7 @@ final class ProbeKernel: @unchecked Sendable {
   let policy: ProbeKernelPolicy
   private let debugHeader: UnsafeMutablePointer<ObjectHeader>
   private let probeHeader: UnsafeMutablePointer<ObjectHeader>
+  private let networkHeader: UnsafeMutablePointer<ObjectHeader>
   private var storage: [UnsafeMutableRawPointer] = []
   private let lock = NSLock()
   private var ends: [WaitEnd?] = Array(repeating: nil, count: 4)
@@ -56,6 +57,9 @@ final class ProbeKernel: @unchecked Sendable {
   private var sealed: Set<UnsafeMutableRawPointer> = []
   /// When set, the signature workspace is in use by another attach.
   var signatureWorkspaceBusy = false
+  /// Boot-time per-CPU retired-instruction meter reservations. The model
+  /// machine has both of its two CPUs armed unless a test removes one.
+  var armedInstructionMeters: UInt64 = 3
   /// Kernel entries, whatever their outcome.
   var entries = 0
   private(set) var caller: Process! = nil
@@ -87,6 +91,7 @@ final class ProbeKernel: @unchecked Sendable {
     hooks = .allocate(capacity: 1)
     debugHeader = .allocate(capacity: 1)
     probeHeader = .allocate(capacity: 1)
+    networkHeader = .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 16)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -120,12 +125,14 @@ final class ProbeKernel: @unchecked Sendable {
         processOfMember: slab(Int.self, processes))!)
     space.pointee.bind(tasks: tasks)
 
-    // The resource registry as boot leaves it: the Probe resource and one
-    // other registered, then sealed.
+    // The resource registry as boot leaves it: the Probe and Network
+    // resources and one other registered, then sealed.
     let slots = slab(ResourceSlot.self, TarwinResourceKind.kindCount)
     slots.initialize(repeating: ResourceSlot())
     resources.initialize(to: ResourceDirectory(slots: slots)!)
-    for (header, kind) in [(debugHeader, TarwinResourceKind.debug), (probeHeader, .probe)] {
+    for (header, kind) in [
+      (debugHeader, TarwinResourceKind.debug), (probeHeader, .probe), (networkHeader, .network),
+    ] {
       header.initialize(
         to: ObjectHeader(
           source: koids.pointee, ownerJob: 1, kind: TarwinKind.resource,
@@ -203,6 +210,12 @@ final class ProbeKernel: @unchecked Sendable {
   }
   func debugResource() -> UInt64 {
     install(UnsafePointer(debugHeader), rights: TarwinRights.inspect)
+  }
+  /// The caller's handle to the `Network` resource, as the network service
+  /// holds it, or one without the right filter attachment needs.
+  func networkResource(inspect: Bool = true) -> UInt64 {
+    install(
+      UnsafePointer(networkHeader), rights: inspect ? TarwinRights.inspect : TarwinRights.transfer)
   }
   /// A resource-typed object that boot never registered.
   func counterfeitResource() -> UInt64 {
@@ -378,6 +391,11 @@ final class ProbeKernel: @unchecked Sendable {
       precondition(was != nil, "unpinned a map that was not pinned")
     }
     func probeMapKey() -> (UInt64, UInt64) { (0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321) }
+    func probeInstructionMetersArmed(cpus: UInt64) -> Bool {
+      guard cpus <= 64 else { return false }
+      let mask = cpus == 64 ? UInt64.max : (UInt64(1) << cpus) - 1
+      return kernel.armedInstructionMeters & mask == mask
+    }
     // The task half: no call routed here creates, stops or reclasses a thread.
     func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
     func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}

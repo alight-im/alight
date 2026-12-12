@@ -23,14 +23,15 @@ private func onEveryISA(
 /// The error an attach is refused with; nil when it attaches.
 private func refusal(
   _ tessera: inout LibTessera<ProbeGate>, _ image: [UInt8], resource: UInt64,
-  hook: ProbeHook = .tracepoint, point: UInt64, maps: [UInt64]
+  hook: ProbeHook = .tracepoint, point: UInt64, maps: [UInt64], network: UInt64 = 0
 ) -> ErrorCode? {
   let handles = maps.map { Handle(raw: $0) }
   return image.withUnsafeBytes { bytes -> ErrorCode? in
     handles.withUnsafeBufferPointer { maps -> ErrorCode? in
       do {
         _ = try tessera.probeAttach(
-          probe: Handle(raw: resource), image: bytes, hook: hook, point: point, maps: maps)
+          probe: Handle(raw: resource), image: bytes, hook: hook, point: point, maps: maps,
+          network: Handle(raw: network))
         return nil
       } catch let error as TesseraError {
         return error.code
@@ -107,6 +108,101 @@ private let arrayMap: ProbeKernel.MapShape = (1, 16, 8)
       kernel.tick()
       #expect(!kernel.entered(point))
       #expect(kernel.attachedCount == 0 && kernel.pinnedMaps == 0 && kernel.sealedImages == 0)
+    }
+  }
+
+  @Test func filterAttachmentRequiresProbeAndNetworkAuthority() throws {
+    try onEveryISA { tessera, kernel in
+      for (rawHook, hook) in [(UInt8(9), ProbeHook.packetFilter), (UInt8(10), .endpointFilter)] {
+        let point = kernel.point(hook: rawHook)
+        let probe = kernel.probeResource()
+        let network = kernel.networkResource()
+        let image = kernel.image(hook: rawHook, point: point, maps: [])
+        let before = kernel.entries
+
+        // The library refuses an authority-shaped call that cannot be a
+        // filter attachment before entering the kernel.
+        #expect(
+          refusal(&tessera, image, resource: probe, hook: hook, point: point, maps: [])
+            == .invalidArgument)
+        #expect(kernel.entries == before)
+
+        // Probe authority alone, Network authority alone, the wrong second
+        // singleton, a counterfeit or under-righted Network handle and a
+        // non-resource second handle do not inspect the image as authority.
+        #expect(
+          refusal(
+            &tessera, image, resource: kernel.debugResource(), hook: hook, point: point, maps: [],
+            network: network) == .accessDenied)
+        #expect(
+          refusal(
+            &tessera, image, resource: probe, hook: hook, point: point, maps: [],
+            network: kernel.probeResource()) == .accessDenied)
+        #expect(
+          refusal(
+            &tessera, image, resource: probe, hook: hook, point: point, maps: [],
+            network: kernel.debugResource()) == .accessDenied)
+        #expect(
+          refusal(
+            &tessera, image, resource: probe, hook: hook, point: point, maps: [],
+            network: kernel.counterfeitResource()) == .accessDenied)
+        #expect(
+          refusal(
+            &tessera, image, resource: probe, hook: hook, point: point, maps: [],
+            network: kernel.networkResource(inspect: false)) == .accessDenied)
+        #expect(
+          refusal(
+            &tessera, image, resource: probe, hook: hook, point: point, maps: [],
+            network: kernel.event()) == .wrongType)
+        #expect(kernel.attachedCount == 0 && !kernel.entered(point))
+
+        let attached = try image.withUnsafeBytes { bytes in
+          try tessera.probeAttach(
+            probe: Handle(raw: probe), image: bytes, hook: hook, point: point,
+            maps: UnsafeBufferPointer(start: nil, count: 0), network: Handle(raw: network))
+        }
+        #expect(kernel.entered(point))
+        try tessera.handleClose(attached)
+        kernel.tick()
+        #expect(!kernel.entered(point) && kernel.attachedCount == 0)
+      }
+    }
+  }
+
+  @Test func observingProbeAttachmentRefusesNetworkAuthorityBeforeTheKernel() throws {
+    try onEveryISA { tessera, kernel in
+      let point = kernel.point(hook: tracepoint)
+      let image = kernel.image(hook: tracepoint, point: point, maps: [])
+      let before = kernel.entries
+      #expect(
+        refusal(
+          &tessera, image, resource: kernel.probeResource(), point: point, maps: [],
+          network: kernel.networkResource()) == .invalidArgument)
+      #expect(kernel.entries == before)
+    }
+  }
+
+  @Test func attachIsUnsupportedUntilEveryCPUHasAnInstructionMeter() throws {
+    try onEveryISA { tessera, kernel in
+      let point = kernel.point(hook: tracepoint)
+      let image = kernel.image(hook: tracepoint, point: point, maps: [])
+
+      // The machine composition cannot enforce a signed bound while one of
+      // its two CPUs has no retired-instruction meter. Even with the
+      // signature workspace busy, the refusal is the machine evidence rather
+      // than verifier congestion.
+      kernel.armedInstructionMeters = 1
+      kernel.signatureWorkspaceBusy = true
+      #expect(
+        refusal(&tessera, image, resource: kernel.probeResource(), point: point, maps: [])
+          == .unsupported)
+      #expect(kernel.attachedCount == 0 && !kernel.entered(point))
+
+      kernel.armedInstructionMeters = 3
+      kernel.signatureWorkspaceBusy = false
+      #expect(
+        refusal(&tessera, image, resource: kernel.probeResource(), point: point, maps: []) == nil)
+      #expect(kernel.entered(point))
     }
   }
 

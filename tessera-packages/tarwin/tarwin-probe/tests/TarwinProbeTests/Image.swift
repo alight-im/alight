@@ -34,7 +34,9 @@ private func section(
   put64(&bytes, at + 48, alignment)
 }
 
-func makeProbeELF(architecture: ProbeArchitecture = .aarch64) -> [UInt8] {
+func makeProbeELF(
+  architecture: ProbeArchitecture = .aarch64, hook: ProbeHook = .tracepoint
+) -> [UInt8] {
   var bytes = [UInt8](repeating: 0, count: 0x1158)
   bytes[0] = 0x7f
   bytes[1] = 69
@@ -77,7 +79,7 @@ func makeProbeELF(architecture: ProbeArchitecture = .aarch64) -> [UInt8] {
     for i in pad.indices { bytes[0x1000 + entry + i] = pad[i] }
   }
   let encoded = encodeProbeManifest(
-    hook: .tracepoint, hookIdentifier: 44, architecture: architecture,
+    hook: hook, hookIdentifier: 44, architecture: architecture,
     train: ProbeTrainVersion(year: 26, month: 11, week: 1), hardening: probeHardening(for: architecture),
     worstCaseCost: 19, mapCount: 0, map: { _ in nil },
     write: { at, byte in

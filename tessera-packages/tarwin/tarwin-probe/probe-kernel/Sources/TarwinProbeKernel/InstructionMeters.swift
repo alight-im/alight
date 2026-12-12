@@ -134,11 +134,11 @@ public struct ProbeInstructionMeters: ~Copyable, @unchecked Sendable {
   }
 
   /// Run the architecture's reservation operation for every CPU whose meter
-  /// is not already recorded. The operation is invoked at most once for each
-  /// CPU across all calls: a refusal stops the pass, a retry skips earlier
-  /// successes, and success is recorded only after the operation returns
-  /// true. This is a boot operation and must complete before probe attach is
-  /// exposed to system calls.
+  /// is not already recorded. A CPU whose reservation has been recorded is
+  /// never operated on again: a refusal stops the pass, a retry skips earlier
+  /// successes and resumes exactly at the missing evidence, and success is
+  /// recorded only after the operation returns true. This is a boot operation
+  /// and must complete before probe attach is exposed to system calls.
   public func armAll(_ operation: (UInt64) -> Bool) -> ProbeInstructionMeterArmResult {
     var cpu: UInt64 = 0
     var newly: UInt64 = 0

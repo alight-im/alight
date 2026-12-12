@@ -229,4 +229,7 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "deviceRootChangeEvent", number: 68097),
   SyscallCallDefinition(symbol: "deviceRootCreateSlot", number: 68098),
   SyscallCallDefinition(symbol: "deviceRootSnapshotNode", number: 68099),
+  SyscallCallDefinition(symbol: "debugAnswerException", number: 68352),
+  SyscallCallDefinition(symbol: "debugBindException", number: 68353),
+  SyscallCallDefinition(symbol: "debugUnbindException", number: 68354),
 ]

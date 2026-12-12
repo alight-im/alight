@@ -49,13 +49,25 @@ final class ProbeSpaceTests: XCTestCase {
   /// One hit at `point`: the image word the hook entered, if it did.
   func hit(_ host: Host, _ point: UInt64, during: () -> Void = {}) -> UInt64? {
     var entered: UInt64? = nil
+    let hook = host.hooks.pointee.point(point)!.pointee.hook
     host.hooks.pointee.point(point)!.pointee.observe(
-      cpu: 0, context: { ProbeContext.tracepoint(wordCount: 1, word: { _ in 7 }) },
+      cpu: 0,
+      context: {
+        switch hook {
+        case .packet:
+          return ProbeContext.packet(
+            interface: 1, direction: .ingress, byteCount: 64, transportProtocol: 6, flow: 7)
+        case .endpoint:
+          return ProbeContext.endpoint(endpoint: 3, byteCount: 64, transportProtocol: 6, flow: 7)
+        default:
+          return ProbeContext.tracepoint(wordCount: 1, word: { _ in 7 })
+        }
+      },
       meter: { 0 },
       enter: { image, _ in
         entered = image
         during()
-        return 0
+        return hook == .packet || hook == .endpoint ? 1 : 0
       })
     return entered
   }
@@ -151,6 +163,56 @@ final class ProbeSpaceTests: XCTestCase {
     XCTAssertEqual(attach(client.probeResource()), 0)
   }
 
+  func testFilterAttachingNeedsTheProbeAndNetworkResources() {
+    let host = Host()
+    var client = Client(host)
+    let probe = client.probeResource()
+    let network = client.networkResource()
+    let debug = client.install(host.debug, rights: TarwinRights.transfer | TarwinRights.inspect)
+    let blindNetwork = client.networkResource(inspect: false)
+    let counterfeit = client.install(
+      host.object(TarwinKind.resource, rights: ResourceDirectory.maximumRights),
+      rights: TarwinRights.inspect)
+    let memory = client.memory(bytes: 4096).name
+
+    for hook in [ProbeHook.packet, .endpoint] {
+      let point = host.hooks.pointee.register(hook)!
+      let image = signedImage(host, hook: hook, point: point)
+      let imageAccessesBeforeAuthority = host.userImageAccesses
+      let standingChecksBeforeAuthority = host.imageStandingChecks
+      func attach(resource: UInt64 = probe, network authority: UInt64) -> UInt64 {
+        client.attach(
+          resource: resource, hook: hook, point: point, image: image, network: authority).status
+      }
+
+      // The wire makes filter authority shape explicit before resolution: no
+      // network word is malformed, while authority objects of the wrong kind
+      // or without Inspect never reach image authentication.
+      XCTAssertEqual(
+        client.attach(resource: probe, hook: hook, point: point, image: image).status, status(1))
+      XCTAssertEqual(attach(resource: debug, network: network), status(4))
+      XCTAssertEqual(attach(network: debug), status(4))
+      XCTAssertEqual(attach(network: blindNetwork), status(4))
+      XCTAssertEqual(attach(network: counterfeit), status(4))
+      XCTAssertEqual(attach(network: memory), status(3))
+      XCTAssertEqual(attach(network: 0x7777), status(2))
+      XCTAssertNil(hit(host, point))
+      XCTAssertEqual(host.probes.pointee.probeCount, 0)
+      XCTAssertTrue(host.sealed.isEmpty)
+      XCTAssertEqual(host.userImageAccesses, imageAccessesBeforeAuthority)
+      XCTAssertEqual(host.imageStandingChecks, standingChecksBeforeAuthority)
+
+      let made = client.attach(
+        resource: probe, hook: hook, point: point, image: image, network: network)
+      XCTAssertEqual(made.status, 0)
+      XCTAssertGreaterThan(host.userImageAccesses, imageAccessesBeforeAuthority)
+      XCTAssertGreaterThan(host.imageStandingChecks, standingChecksBeforeAuthority)
+      XCTAssertNotNil(hit(host, point))
+      client.close(made.first)
+      host.tick()
+    }
+  }
+
   func testOnlyAnImageSignedForThisKernelAndPointAttaches() {
     let host = Host()
     let point = host.hooks.pointee.register(.tracepoint)!
@@ -229,6 +291,7 @@ final class ProbeSpaceTests: XCTestCase {
     let point = host.hooks.pointee.register(.tracepoint)!
     var client = Client(host)
     let resource = client.probeResource()
+    let network = client.networkResource()
     let image = signedImage(host, hook: .tracepoint, point: point)
     XCTAssertEqual(client.probes.call(TarwinCall.probeAttach, [resource, 1, point]).status, status(1))
     XCTAssertEqual(client.probes.call(TarwinCall.probeAttach + 1, []).status, status(10))
@@ -238,17 +301,20 @@ final class ProbeSpaceTests: XCTestCase {
     let at = Host.userBase + 64 * 8
     _ = client.attach(resource: resource, hook: .tracepoint, point: 99, image: image)
     let count = UInt64(image.count)
-    XCTAssertEqual(attach([resource, 0, point, at, count, 0, 0]), status(1))
-    XCTAssertEqual(attach([resource, 12, point, at, count, 0, 0]), status(1))
-    XCTAssertEqual(attach([resource, 1, 0, at, count, 0, 0]), status(1))
-    XCTAssertEqual(attach([resource, 1, point, at, 10, 0, 0]), status(1))
-    XCTAssertEqual(attach([resource, 1, point, at, count, Host.userBase, 65]), status(1))
+    XCTAssertEqual(attach([resource, 0, point, at, count, 0, 0, 0]), status(1))
+    XCTAssertEqual(attach([resource, 12, point, at, count, 0, 0, 0]), status(1))
+    XCTAssertEqual(attach([resource, 1, 0, at, count, 0, 0, 0]), status(1))
+    XCTAssertEqual(attach([resource, 1, point, at, 10, 0, 0, 0]), status(1))
+    XCTAssertEqual(attach([resource, 1, point, at, count, Host.userBase, 65, 0]), status(1))
     // Memory the caller cannot read.
-    XCTAssertEqual(attach([resource, 1, point, 0x10, count, 0, 0]), status(1))
-    XCTAssertEqual(attach([resource, 1, point, at, count, 0x10, 1]), status(1))
+    XCTAssertEqual(attach([resource, 1, point, 0x10, count, 0, 0, 0]), status(1))
+    XCTAssertEqual(attach([resource, 1, point, at, count, 0x10, 1, 0]), status(1))
+    // Network authority is part of the filter wire shape only: supplying it
+    // for an observing hook is malformed before any object resolves.
+    XCTAssertEqual(attach([resource, 1, point, at, count, 0, 0, network]), status(1))
     // An image larger than the kernel keeps.
-    XCTAssertEqual(attach([resource, 1, point, at, 1 << 20, 0, 0]), status(33))
-    XCTAssertEqual(attach([resource, 1, point, at, count, 0, 0]), 0)
+    XCTAssertEqual(attach([resource, 1, point, at, 1 << 20, 0, 0, 0]), status(33))
+    XCTAssertEqual(attach([resource, 1, point, at, count, 0, 0, 0]), 0)
   }
 
   func testAttachIsUnsupportedUntilEveryCPUHasAnInstructionMeter() {
@@ -260,9 +326,12 @@ final class ProbeSpaceTests: XCTestCase {
     let image = signedImage(host, hook: .tracepoint, point: point)
 
     // Even a perfectly signed image is not executable evidence when one CPU
-    // cannot enforce the signed instruction bound. The refusal precedes the
-    // signature workspace, so a busy verifier does not confuse it.
+    // cannot enforce the signed instruction bound. The refusal precedes every
+    // image-byte copy and the signature workspace, so neither attacker input
+    // nor a busy verifier can confuse it.
     host.standing = .busy
+    let imageAccessesBeforeMeter = host.userImageAccesses
+    let standingChecksBeforeMeter = host.imageStandingChecks
     XCTAssertEqual(
       client.attach(resource: resource, hook: .tracepoint, point: point, image: image).status,
       status(10))
@@ -270,11 +339,15 @@ final class ProbeSpaceTests: XCTestCase {
     XCTAssertEqual(host.probes.pointee.probeCount, 0)
     XCTAssertTrue(host.sealed.isEmpty)
     XCTAssertTrue(host.pinned.isEmpty)
+    XCTAssertEqual(host.userImageAccesses, imageAccessesBeforeMeter)
+    XCTAssertEqual(host.imageStandingChecks, standingChecksBeforeMeter)
 
     host.standing = nil
     host.armedInstructionMeters = 3
     XCTAssertEqual(
       client.attach(resource: resource, hook: .tracepoint, point: point, image: image).status, 0)
+    XCTAssertGreaterThan(host.userImageAccesses, imageAccessesBeforeMeter)
+    XCTAssertGreaterThan(host.imageStandingChecks, standingChecksBeforeMeter)
     XCTAssertNotNil(hit(host, point))
   }
 

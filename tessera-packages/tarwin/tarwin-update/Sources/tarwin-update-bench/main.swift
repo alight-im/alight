@@ -649,7 +649,7 @@ for samples in [1_024, 16_384] {
 // translation/trap controls, five active PMU control words, one activity-monitor
 // user-access word and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
 // exact x64 user/supervisor XSAVE component control, x64 vector-lane,
-// user-key and AMX tile residue, dormant x64 supervisor-key policy, one rv64
+// user-key, AMX tile, APX extended-integer, user-wait/monitor, ENQCMD-identity and MPX supervisor-bounds residue, dormant x64 supervisor-key policy, one rv64
 // supervisor counter-enable word, rv64's eager FS/VS boot fields and rv64's
 // seven-word scalar floating-point/vector lane image. The batch sizes show
 // the proof cost stays proportional to entries
@@ -657,7 +657,7 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 93, unit: "control word"
+    units: samples * 101, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -708,6 +708,13 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.x64UserInterruptControlNeutral(
           request: 0, handler: 0, stackAdjust: 0, misc: 0,
           postedInterrupt: 0, targetTable: 0, flag: 0),
+        SoftRebootTrampolineEntryControl.x64APXRegisterStateNeutral(extendedRegisterOr: 0),
+        SoftRebootTrampolineEntryControl.x64UserWaitControlNeutral(
+          umwaitControl: 0,
+          ignoreUserMonitor: 1, ignoreUserMonitorSupport: 1,
+          monitorMitigation: 0, monitorMitigationSupport: 1),
+        SoftRebootTrampolineEntryControl.x64PASIDStateNeutral(pasid: 0),
+        SoftRebootTrampolineEntryControl.x64MPXSupervisorControlNeutral(boundsConfiguration: 0),
         SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: 0),
         SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: 0, sstatus: 0x6600),
         SoftRebootTrampolineEntryControl.rv64FloatingPointVectorStateNeutral(

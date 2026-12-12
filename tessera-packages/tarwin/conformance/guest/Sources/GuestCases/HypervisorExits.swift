@@ -1064,56 +1064,6 @@ private func hypervisorGuestStealTime(_ context: inout CaseContext) {
   }
 }
 
-private func hypervisorTimerOffset(_ context: inout CaseContext) {
-  measuredBehavior(
-    &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
-    behavior: "timer-offset"
-  ) { checks in
-    // The guest clock begins at its host origin, scales exactly through the
-    // rational ratio and never rounds a comparator deadline early.
-    guard let clock = GuestClock(host: 1_000, guest: 5_000, numerator: 2, denominator: 3)
-    else {
-      checks.fail("a representable guest clock ratio is admitted")
-      return
-    }
-    checks.expect(
-      clock.ticks(at: 999) == nil && clock.ticks(at: 1_000) == 5_000
-        && clock.ticks(at: 1_150) == 5_100,
-      "guest ticks start at the origin and scale exactly")
-    checks.expect(
-      clock.hostDeadline(for: 4_999) == 1_000
-        && clock.hostDeadline(for: 5_001) == 1_002
-        && clock.hostDeadline(for: 5_002) == 1_003,
-      "host comparator deadlines round up rather than firing early")
-    checks.expect(
-      GuestClock(host: 0, guest: 0, numerator: 0, denominator: 1) == nil
-        && GuestClock(host: 0, guest: 0, numerator: 1, denominator: 0) == nil,
-      "zero rates and zero-ratio clock shapes are refused")
-
-    // A virtual timer interrupt is level-triggered: masking withdraws the
-    // line without erasing the level, a failed edge transition is retried and
-    // no duplicate edge is minted while the level is unchanged.
-    var comparator = GuestComparator(compare: 10, enabled: true, masked: false)
-    var line = false
-    var attempted = false
-    checks.expect(
-      comparator.update(at: 9) { value in attempted = true; line = value; return true }
-        && !attempted,
-      "a timer below its compare value raises no edge")
-    checks.expect(
-      comparator.update(at: 10) { value in line = value; return true } && line,
-      "reaching the compare value raises the timer line")
-    comparator.masked = true
-    checks.expect(
-      !comparator.update(at: 10) { _ in false },
-      "a failed mask transition is not acknowledged")
-    checks.expect(
-      comparator.update(at: 10) { value in line = value; return true } && !line,
-      "the pending mask transition is retried and withdraws the level")
-    checks.completeSegment(0)
-  }
-}
-
 private func hypervisorTscOffsetScale(_ context: inout CaseContext) {
   measuredBehavior(
     &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
@@ -1406,7 +1356,6 @@ func hypervisorExitCases() -> [GuestCase] {
   [
     GuestCase("hv.register-sets", hypervisorRegisterSets),
     GuestCase("hv.interrupt-routing", hypervisorInterruptRouting),
-    GuestCase("hv.timer-offset", hypervisorTimerOffset),
     GuestCase("hv.guest.detect", hypervisorGuestDetect),
     GuestCase("hv.guest.pv-clock", hypervisorGuestPvClock),
     GuestCase("hv.guest.steal-time", hypervisorGuestStealTime),

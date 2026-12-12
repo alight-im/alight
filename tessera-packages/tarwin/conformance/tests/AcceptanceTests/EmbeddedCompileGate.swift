@@ -170,6 +170,65 @@ import Testing
   ] {
     #expect(hypervisorExitCases.contains("GuestCase(\"" + key + "\""), Comment(rawValue: key))
   }
+  // `hv.timer-offset` has exactly one implementation in the inventory. A
+  // second registration would be silent shadowing: the transcript must instead
+  // fail that planned key rather than choose one registrant.
+  #expect(
+    hypervisorCases.components(separatedBy: "GuestCase(\"hv.timer-offset\"").count == 2)
+  #expect(!hypervisorExitCases.contains("GuestCase(\"hv.timer-offset\""))
+  let guestTranscript = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/Sources/GuestSuite/Transcript.swift"), encoding: .utf8)
+  #expect(guestTranscript.contains("FAILED duplicate guest-case registration"))
+  #expect(guestTranscript.contains("registrations > 1"))
+
+  // Host-suite identifiers are the same kind of capability name. A duplicate
+  // registration corrupts the inventory, so non-list invocations must refuse
+  // selection instead of silently running the first registrant.
+  let hostRegistry = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("Sources/HostSuites/Registry.swift"), encoding: .utf8)
+  let hostRunner = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("Sources/HostSuites/Runner.swift"), encoding: .utf8)
+  #expect(hostRegistry.contains("hostSuiteDuplicateEntryIDs"))
+  #expect(hostRunner.contains("hostSuiteDuplicateEntryIDs(registry)"))
+  #expect(hostRunner.contains("duplicate host-suite entries:"))
+
+  // Probe authority is exact on target, not just in host object-boundary
+  // tests: a filter needs Network, while Network supplied to an observing
+  // hook is refusal evidence rather than an extra capability.
+  let probeCases = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/Sources/GuestCases/Probes.swift"), encoding: .utf8)
+  #expect(probeCases.contains("without the Network resource no packet or endpoint filter attaches"))
+  #expect(probeCases.contains("network authority supplied to an observing hook does not attach"))
+  #expect(probeCases.contains("spuriousNetwork"))
+
+  // The native wire carries that authority shape explicitly end to end: the
+  // library sends eight words, the kernel decoder accepts exactly eight, and
+  // the object boundary rejects a missing filter authority or a spurious
+  // observing-hook authority before image bytes are copied.
+  let nativeProbes = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("libtessera/Sources/LibTesseraNative/Probes.swift"), encoding: .utf8)
+  let probeAttachCalls = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("tarwin-probe/probe-kernel/Sources/TarwinProbeKernel/ProbeAttachCalls.swift"),
+    encoding: .utf8)
+  let kernelProbeContext = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("tarwin-probe/probe-kernel/Sources/TarwinProbeKernel/KernelProbeContext.swift"),
+    encoding: .utf8)
+  #expect(nativeProbes.contains("TarwinCall.probeAttach, count: 8"))
+  #expect(nativeProbes.contains("filter == network.isValid"))
+  #expect(nativeProbes.contains("network.raw"))
+  #expect(probeAttachCalls.contains("number == TarwinCall.probeAttach ? 8 : nil"))
+  #expect(probeAttachCalls.contains("network: words[7]"))
+  #expect(kernelProbeContext.contains("probeHookUsesNetworkAuthority(family) == (network != 0)"))
 
   // The crash-report case must execute the transport's producer and canonical
   // crash-handler pump on target rather than only naming the acceptance key in

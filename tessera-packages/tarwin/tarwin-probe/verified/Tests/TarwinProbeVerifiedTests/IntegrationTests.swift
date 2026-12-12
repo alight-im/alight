@@ -511,7 +511,7 @@ private func withIntegrationVerifier<R>(
         return (calls, ProviderProbe(machine: machine))
       }
 
-      #expect(provider.argumentCount(for: TarwinCall.probeAttach) == 7)
+      #expect(provider.argumentCount(for: TarwinCall.probeAttach) == 8)
       #expect(provider.argumentCount(for: verifiedProviderCallNumber) == 0)
       #expect(provider.argumentCount(for: TarwinCall.processExit) == nil)
 

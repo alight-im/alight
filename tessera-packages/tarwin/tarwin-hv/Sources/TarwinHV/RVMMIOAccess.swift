@@ -2,10 +2,21 @@
 /// The caller owns the halted vCPU and both translation regimes. If htinst
 /// is zero, fetch must read immutable, executable guest *virtual* text under
 /// those same translations, or return nil (including a missing second half).
+///
+/// Integer targets use `register` values 0...31. Scalar floating-point targets
+/// use `rvMMIOFloatingRegisterBase` plus the architectural f-register number,
+/// so the two architectural register banks never alias in an exit record. A
+/// narrower floating-point load is NaN-boxed into the upper bits on completion,
+/// while a floating-point store transfers only the low width bits, as required
+/// for FLH/FSH, FLW/FSW and FLD/FSD. Wider scalar floating-point memory forms
+/// are outside this 64-bit scalar MMIO contract and are rejected.
+public let rvMMIOFloatingRegisterBase = UInt64(32)
+
 public struct RVMMIOAccess {
   public let address, width, register, nextPC: UInt64
   public let write: Bool
   private let signed: Bool
+  private let floating: Bool
   public init?(
     cause: UInt64, hstatus: UInt64, stval: UInt64, htval: UInt64,
     htinst: UInt64, pc: UInt64, vsatp: UInt64, readGPR: (UInt64) -> UInt64,
@@ -41,12 +52,27 @@ public struct RVMMIOAccess {
     guard pc <= UInt64.max - length else { return nil }
     nextPC = pc + length
     if inst & 3 == 3 {
-      guard inst & 0x7f == (write ? 0x23 : 0x03) else { return nil }
+      let opcode = inst & 0x7f
       let kind = (inst >> 12) & 7
-      guard kind < (write ? 4 : 7) else { return nil }
+      let integerOpcode = write ? UInt64(0x23) : UInt64(0x03)
+      let floatingOpcode = write ? UInt64(0x27) : UInt64(0x07)
+      if opcode == integerOpcode {
+        guard kind < (write ? 4 : 7) else { return nil }
+        floating = false
+        signed = !write && kind < 4
+      } else if opcode == floatingOpcode {
+        // FLH/FSH are funct3 1, FLW/FSW funct3 2 and FLD/FSD funct3 3.
+        // FLQ/FSQ are wider than the 64-bit scalar MMIO completion word and
+        // remain architectural escape cases.
+        guard kind >= 1 && kind <= 3 else { return nil }
+        floating = true
+        signed = false
+      } else {
+        return nil
+      }
       width = 1 << (kind & 3)
-      signed = !write && kind < 4
-      register = (inst >> (write ? 20 : 7)) & 31
+      let rawRegister = (inst >> (write ? 20 : 7)) & 31
+      register = floating ? rvMMIOFloatingRegisterBase + rawRegister : rawRegister
       let base = (inst >> 15) & 31
       let imm = write ? (inst >> 25) << 5 | (inst >> 7) & 31 : inst >> 20
       if htinst == 0 {
@@ -58,13 +84,24 @@ public struct RVMMIOAccess {
     } else {
       let q = inst & 3
       let kind = inst >> 13
-      // C.LW/LD/SW/SD (prime-register) and their SP-relative forms.
-      guard q == 0 || q == 2, write ? (kind == 6 || kind == 7) : (kind == 2 || kind == 3)
-      else { return nil }
+      // C.LW/LD/SW/SD and C.FLD/FSD (prime-register), plus their SP-relative
+      // forms. On RV64 the compressed single-precision floating-point forms
+      // are RV32-only; the accepted floating-point forms are all width 8.
+      guard q == 0 || q == 2 else { return nil }
+      if write {
+        guard kind == 5 || kind == 6 || kind == 7 else { return nil }
+        floating = kind == 5
+      } else {
+        guard kind == 1 || kind == 2 || kind == 3 else { return nil }
+        floating = kind == 1
+      }
       width = kind & 1 == 0 ? 4 : 8
-      signed = !write
-      register = q == 0 ? 8 + ((inst >> 2) & 7) : (inst >> (write ? 2 : 7)) & 31
-      guard write || q != 2 || register != 0 else { return nil }
+      signed = !write && !floating
+      let rawRegister = q == 0 ? 8 + ((inst >> 2) & 7) : (inst >> (write ? 2 : 7)) & 31
+      // The x0-reserved compressed load encoding is reserved only in the
+      // integer form. F0 is an ordinary valid destination of C.FLDSP.
+      guard write || q != 2 || floating || rawRegister != 0 else { return nil }
+      register = floating ? rvMMIOFloatingRegisterBase + rawRegister : rawRegister
       let base = q == 0 ? 8 + ((inst >> 7) & 7) : 2
       let displacement: UInt64
       if q == 0 {
@@ -87,16 +124,35 @@ public struct RVMMIOAccess {
     }
     guard address % width == 0, registered(address, width) else { return nil }
   }
-  public func exit(readGPR: (UInt64) -> UInt64) -> ExitRecord {
+  /// Emit the memory effect. `readFPR` receives the raw architectural
+  /// f-register number (without `rvMMIOFloatingRegisterBase`). Floating-point
+  /// stores transfer the low width bits regardless of the register's upper
+  /// NaN-boxing bits; integer x0 still supplies architectural zero.
+  public func exit(readGPR: (UInt64) -> UInt64, readFPR: (UInt64) -> UInt64) -> ExitRecord {
     let mask = UInt64.max >> ((8 - width) * 8)
+    var data = UInt64(0)
+    if write {
+      if floating {
+        data = readFPR(register - rvMMIOFloatingRegisterBase) & mask
+      } else if register != 0 {
+        data = readGPR(register) & mask
+      }
+    }
     return ExitRecord(
       reason: .mmio, address: address, width: width, write: write,
-      data: write && register != 0 ? readGPR(register) & mask : 0, registerIndex: register)
+      data: data, registerIndex: register)
   }
   public func completeLoad(_ value: UInt64, writeGPR: (UInt64, UInt64) -> Void) {
-    guard !write, register != 0 else { return }
+    guard !write else { return }
     let mask = UInt64.max >> ((8 - width) * 8)
     let data = value & mask
+    if floating {
+      // A narrower transfer into an f-register creates a legal NaN-boxed
+      // value. FLD moves all 64 bits unchanged; FLH/FLW set the upper bits.
+      writeGPR(register, width == 8 ? data : (~UInt64(0) << (width * 8)) | data)
+      return
+    }
+    guard register != 0 else { return }
     writeGPR(register, signed && data & (1 << (width * 8 - 1)) != 0 ? data | ~mask : data)
   }
 }

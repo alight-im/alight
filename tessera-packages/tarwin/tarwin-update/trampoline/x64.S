@@ -18,7 +18,9 @@
  * process-context identifiers, global
  * translations, user performance-counter access, Key Locker and
  * user-interrupt instruction, per-thread control-file, memory-routing and
- * delivery-mask state, system-call,
+ * delivery-mask state, user-wait and user-monitor policy, ENQCMD
+ * process-address-space identity, MPX supervisor bounds ownership and APX
+ * extended integer lanes, system-call,
  * vendor-exact
  * compatibility-entry/SYSENTER and segment-base control, AMD SVM host-state
  * ownership, and the descriptor tables belong to the old kernel and are
@@ -902,6 +904,48 @@ tarwin_soft_reboot_trampoline_long:
     mov $0x98a, %ecx                /* IA32_UINTR_TT */
     wrmsr
 .Luser_interrupt_file_reset_done:
+    /* User-wait and user-monitor policy is operating-system power, latency
+     * and mitigation control rather than thread context.  WAITPKG makes
+     * IA32_UMWAIT_CONTROL the replaced kernel's C-state/time-bound policy;
+     * zero is the control-free handoff.  Where architectural capabilities
+     * enumerate the user-monitor microcode controls, IGN_UMONITOR is set
+     * because a disarmed monitor is fail-closed, MON_UMON_MITG is clear
+     * because that is the architectural default, and every unrelated option
+     * bit is preserved exactly. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Luser_wait_control_reset_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %edx, %r15d                 /* ARCH_CAPABILITIES enumeration evidence */
+    test $0x20, %ecx                /* WAITPKG */
+    jz .Lumwait_control_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xe1, %ecx                 /* IA32_UMWAIT_CONTROL */
+    wrmsr
+.Lumwait_control_reset_done:
+    test $0x20000000, %r15d         /* IA32_ARCH_CAPABILITIES exists */
+    jz .Luser_wait_control_reset_done
+    mov $0x10a, %ecx                /* IA32_ARCH_CAPABILITIES */
+    rdmsr
+    and $0x60000000, %eax           /* user-monitor control enumeration */
+    jz .Luser_wait_control_reset_done
+    mov %eax, %r14d
+    mov $0x123, %ecx                /* IA32_MCU_OPT_CTRL */
+    rdmsr
+    test $0x20000000, %r14d         /* IGN_UMONITOR is implemented */
+    jz .Lignore_umonitor_done
+    or $0x40, %eax                  /* disarmed is the fail-closed handoff */
+.Lignore_umonitor_done:
+    test $0x40000000, %r14d         /* MON_UMON_MITG is implemented */
+    jz .Lumon_mitigation_done
+    and $0xffffff7f, %eax           /* architectural default: no mitigation */
+.Lumon_mitigation_done:
+    wrmsr
+.Luser_wait_control_reset_done:
     mov %cr4, %rax
     /* FRED (32), LAM_SUP (28), LASS (27), UINTR (25), PKS (24), CET (23),
      * PKE (22), SMAP (21), SMEP (20), KL (19), PCIDE (17), FSGSBASE (16),
@@ -1060,6 +1104,92 @@ tarwin_soft_reboot_trampoline_long:
     mov %r10d, %edx
     xor %ecx, %ecx
     xsetbv
+    /* ENQCMD's PASID is live per-thread process-address-space identity rather
+     * than frame-layout control.  The supervisor XSAVE component decides how
+     * context operations preserve it, while direct access to IA32_PASID is
+     * part of the ENQCMD mechanism itself.  Zero is the architectural initial
+     * component state: no PASID is valid until the entered kernel publishes
+     * one for a thread it owns. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lpasid_state_erased
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x20000000, %ecx          /* ENQCMD */
+    jz .Lpasid_state_erased
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xd93, %ecx                /* IA32_PASID */
+    wrmsr
+.Lpasid_state_erased:
+    /* MPX's supervisor bounds configuration is privileged memory-naming
+     * control outside the user XSAVE lane file.  Require both the instruction
+     * mechanism and the complete BNDREGS/BNDCSR component pair so a partly
+     * implemented machine never receives a write to a surface it does not
+     * architecturally have.  Zero disables the mechanism, requests no
+     * preservation and names no supervisor bounds directory. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lmpx_supervisor_state_erased
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x4000, %ebx              /* MPX */
+    jz .Lmpx_supervisor_state_erased
+    mov %r13d, %eax
+    and $0x18, %eax                 /* BNDREGS and BNDCSR user components */
+    cmp $0x18, %eax
+    jne .Lmpx_supervisor_state_erased
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xd90, %ecx                /* IA32_BNDCFGS */
+    wrmsr
+.Lmpx_supervisor_state_erased:
+    /* APX R16...R31 are additional general-purpose thread lanes, not vector
+     * state covered below and not ordinary integer registers erased at the
+     * final branch.  The complete machine contract is CPUID.7.1:EDX APX_F
+     * together with XSAVE component 19.  With every user component open,
+     * zero each extended register through its exact REX2 encoding; the
+     * encodings are bytes because the x64.v3 assembler mode does not name
+     * APX operands.  A 32-bit self-XOR zero-extends the complete architectural
+     * 64-bit destination.  Machines without the complete pair skip the
+     * instructions rather than decoding them. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lapx_state_erased
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test %eax, %eax                 /* CPUID leaf 7 has subleaf one */
+    jz .Lapx_state_erased
+    mov $7, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x200000, %edx            /* CPUID.7.1:EDX bit 21: APX_F */
+    jz .Lapx_state_erased
+    test $0x80000, %r13d            /* XCR0 component 19: R16...R31 */
+    jz .Lapx_state_erased
+    .byte 0xd5,0x50,0x31,0xc0       /* xor %r16d,%r16d */
+    .byte 0xd5,0x50,0x31,0xc9       /* xor %r17d,%r17d */
+    .byte 0xd5,0x50,0x31,0xd2       /* xor %r18d,%r18d */
+    .byte 0xd5,0x50,0x31,0xdb       /* xor %r19d,%r19d */
+    .byte 0xd5,0x50,0x31,0xe4       /* xor %r20d,%r20d */
+    .byte 0xd5,0x50,0x31,0xed       /* xor %r21d,%r21d */
+    .byte 0xd5,0x50,0x31,0xf6       /* xor %r22d,%r22d */
+    .byte 0xd5,0x50,0x31,0xff       /* xor %r23d,%r23d */
+    .byte 0xd5,0x55,0x31,0xc0       /* xor %r24d,%r24d */
+    .byte 0xd5,0x55,0x31,0xc9       /* xor %r25d,%r25d */
+    .byte 0xd5,0x55,0x31,0xd2       /* xor %r26d,%r26d */
+    .byte 0xd5,0x55,0x31,0xdb       /* xor %r27d,%r27d */
+    .byte 0xd5,0x55,0x31,0xe4       /* xor %r28d,%r28d */
+    .byte 0xd5,0x55,0x31,0xed       /* xor %r29d,%r29d */
+    .byte 0xd5,0x55,0x31,0xf6       /* xor %r30d,%r30d */
+    .byte 0xd5,0x55,0x31,0xff       /* xor %r31d,%r31d */
+.Lapx_state_erased:
     /* AVX is part of Tarwin's admitted x64 machine floor, but retain the
      * architectural CPUID/component gate: a malformed machine is never a
      * reason for the quiesced jump to fault.  VXORPS with a 256-bit

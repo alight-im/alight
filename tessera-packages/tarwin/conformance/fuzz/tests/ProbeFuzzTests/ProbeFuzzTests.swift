@@ -15,8 +15,10 @@ import Testing
     "image:accepted:rv64:canonical", "image:refused:entry", "image:refused:damaged",
     "image:signing-input",
     // Attachment: each rule of section 27.4 refuses on its own.
-    "outcome:attach:attached", "attach:refused:resource", "attach:refused:hook",
-    "attach:refused:cost", "attach:refused:maps", "attach:refused:quota", "attach:refused:pin",
+    "outcome:attach:attached", "attach:refused:resource", "attach:refused:network",
+    "attach:refused:network-spurious",
+    "attach:refused:hook", "attach:refused:cost", "attach:refused:maps", "attach:refused:quota",
+    "attach:refused:pin",
     "attach:refused:verify", "attach:refused:publish", "attach:hit:budget", "attach:hit:verdict",
     "attach:hit:completed:true", "attach:hit:completed:false",
     // Helpers: every kind of wrong argument faults and fails the hit.

@@ -12,6 +12,8 @@ private struct TestRVProcessor: RVProcessor {
   var devices: [UInt64] = []
   var resolveResult = false
   var vmidInvalidations = 0
+  var captureVectorResult = true
+  var loadVectorResult = true
 
   mutating func read(_ field: UInt32) -> UInt64 { fields[field] ?? 0 }
 
@@ -52,11 +54,13 @@ private struct TestRVProcessor: RVProcessor {
   }
 
   mutating func captureVector(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    guard captureVectorResult else { return false }
     for index in words.indices { words[index] = fields[UInt32(0x2000 + index)] ?? 0 }
     return true
   }
 
   mutating func loadVector(from words: UnsafeBufferPointer<UInt64>) -> Bool {
+    guard loadVectorResult else { return false }
     for index in words.indices { fields[UInt32(0x2000 + index)] = words[index] }
     return true
   }
@@ -175,6 +179,92 @@ private func exitRecord(_ outcome: RVRunOutcome) -> ExitRecord? {
   _ = cpu.run(&processor, interruptFile: &file, slice: 100) { _ in }
   #expect(registers[7] == UInt64.max - 127)
   #expect(cpu.pc == 4)
+}
+
+@Test func rvRunPathReportsFloatingPointStoreMMIOFromArchitecturalState() {
+  var (cpu, processor, file, registers) = fixture()
+  defer { registers.deallocate() }
+  processor.fields[UInt32(0x2000 + 6)] = 0xdead_beef_8123_4567
+  processor.fields[RVHypervisorField.cause] = 23
+  processor.fields[RVHypervisorField.hstatus] = 0xc0
+  processor.fields[RVHypervisorField.stval] = 0x1000
+  processor.fields[RVHypervisorField.htval] = 0x400
+  // fsw f6, 0(x0). The store transfers the low word and ignores the upper
+  // NaN-boxing bits of the architectural f-register image.
+  processor.fields[RVHypervisorField.htinst] = 0x0060_2027
+  processor.devices = [0x1000]
+
+  let record = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(record?.reason == .mmio && record?.write == true)
+  #expect(record?.width == 4 && record?.registerIndex == rvMMIOFloatingRegisterBase + 6)
+  #expect(record?.data == 0x8123_4567 && record?.address == 0x1000)
+  #expect(processor.fields[UInt32(0x2000 + 6)] == 0xdead_beef_8123_4567)
+}
+
+@Test func rvRunPathCompletesFloatingPointLoadAsOneAtomicImage() {
+  var (cpu, processor, file, registers) = fixture()
+  defer { registers.deallocate() }
+  processor.fields[UInt32(0x2000 + 4)] = 0x1111_2222_3333_4444
+  processor.fields[UInt32(0x2000 + RVVectorState.fcsr)] = 0x1f
+  processor.fields[RVHypervisorField.cause] = 21
+  processor.fields[RVHypervisorField.hstatus] = 0xc0
+  processor.fields[RVHypervisorField.stval] = 0x2000
+  processor.fields[RVHypervisorField.htval] = 0x800
+  // flw f3, 0(x0).
+  processor.fields[RVHypervisorField.htinst] = 0x0000_2187
+  processor.devices = [0x2000]
+
+  let record = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(record?.reason == .mmio && record?.write == false)
+  #expect(record?.width == 4 && record?.registerIndex == rvMMIOFloatingRegisterBase + 3)
+  let suppliedFloatingLoad = cpu.completion.supply(0x8123_4567)
+  #expect(suppliedFloatingLoad)
+  processor.fields[RVHypervisorField.cause] = 0
+  _ = cpu.run(&processor, interruptFile: &file, slice: 100) { _ in }
+
+  #expect(processor.fields[UInt32(0x2000 + 3)] == 0xffff_ffff_8123_4567)
+  #expect(processor.fields[UInt32(0x2000 + 4)] == 0x1111_2222_3333_4444)
+  #expect(processor.fields[UInt32(0x2000 + RVVectorState.fcsr)] == 0x1f)
+  #expect(cpu.pc == 4)
+}
+
+@Test func rvRunPathFailsClosedWhenFloatingPointStateCannotBeCapturedOrLoaded() {
+  var (cpu, processor, file, registers) = fixture()
+  defer { registers.deallocate() }
+  processor.captureVectorResult = false
+  processor.fields[RVHypervisorField.cause] = 23
+  processor.fields[RVHypervisorField.hstatus] = 0xc0
+  processor.fields[RVHypervisorField.stval] = 0x1000
+  processor.fields[RVHypervisorField.htval] = 0x400
+  processor.fields[RVHypervisorField.htinst] = 0x0060_2027
+  processor.devices = [0x1000]
+
+  if case .failed = cpu.run(&processor, interruptFile: &file, slice: 100, effect: { _ in }) {
+  } else {
+    Issue.record("a floating-point store without architectural state must not become an MMIO effect")
+  }
+  #expect(!cpu.completion.owed)
+
+  var second = fixture()
+  defer { second.registers.deallocate() }
+  second.processor.fields[RVHypervisorField.cause] = 21
+  second.processor.fields[RVHypervisorField.hstatus] = 0xc0
+  second.processor.fields[RVHypervisorField.stval] = 0x2000
+  second.processor.fields[RVHypervisorField.htval] = 0x800
+  second.processor.fields[RVHypervisorField.htinst] = 0x0000_2187
+  second.processor.devices = [0x2000]
+  _ = exitRecord(second.cpu.run(&second.processor, interruptFile: &second.file, slice: 100) { _ in })
+  let suppliedSecondLoad = second.cpu.completion.supply(0x8123_4567)
+  #expect(suppliedSecondLoad)
+  second.processor.loadVectorResult = false
+  second.processor.fields[RVHypervisorField.cause] = 0
+  if case .failed = second.cpu.run(
+    &second.processor, interruptFile: &second.file, slice: 100, effect: { _ in }
+  ) {
+  } else {
+    Issue.record("a floating-point load image that cannot be installed must fail the vCPU")
+  }
+  #expect(second.cpu.pc == 0)
 }
 
 @Test func rvRunPathEmulatesStimecmpAtomicallyAndExportsIt() {

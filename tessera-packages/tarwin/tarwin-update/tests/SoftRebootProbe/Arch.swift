@@ -575,6 +575,25 @@ func busyWait(nanoseconds wait: UInt64) {
         stackAdjust: probe_evidence(108), misc: probe_evidence(109),
         postedInterrupt: probe_evidence(110), targetTable: probe_evidence(111),
         flag: probe_evidence(112))
+      // APX extends the integer lane file beyond R15. The old kernel poisons
+      // every extended register while the complete component mask is open,
+      // then narrows XCR0; zero can therefore come only from physical erasure,
+      // never merely from closing component 19.
+      && SoftRebootTrampolineEntryControl.x64APXRegisterStateNeutral(
+        extendedRegisterOr: probe_evidence(113))
+      // UMWAIT policy and user-monitor microcode controls are power, latency
+      // and mitigation decisions of the replaced kernel. Support words make
+      // absence exact rather than letting zero padding masquerade as policy.
+      && SoftRebootTrampolineEntryControl.x64UserWaitControlNeutral(
+        umwaitControl: probe_evidence(114),
+        ignoreUserMonitor: probe_evidence(116), ignoreUserMonitorSupport: probe_evidence(115),
+        monitorMitigation: probe_evidence(118), monitorMitigationSupport: probe_evidence(117))
+      // PASID is live shared-addressing identity and IA32_BNDCFGS names a
+      // privileged supervisor bounds directory; neither is erased by narrowing
+      // XSAVE component control.
+      && SoftRebootTrampolineEntryControl.x64PASIDStateNeutral(pasid: probe_evidence(119))
+      && SoftRebootTrampolineEntryControl.x64MPXSupervisorControlNeutral(
+        boundsConfiguration: probe_evidence(120))
       // Branch-trace generation shares the debug-store area proof above;
       // IA32_DEBUGCTL itself, architectural LBR control/depth, OR-reduced
       // implemented entries and the Last Event Record are explicit

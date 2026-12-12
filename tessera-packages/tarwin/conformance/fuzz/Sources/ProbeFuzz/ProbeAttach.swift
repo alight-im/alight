@@ -45,6 +45,8 @@ extension ProbeFuzz {
     var evaluation = FuzzEvaluation(outcome: "attach")
     let flags = bytes.u8()
     let resource = flags & 1 == 0
+    let network = flags & 8 == 0
+    let spuriousNetwork = flags & 16 != 0
     let verified: UInt64 = flags & 2 == 0 ? 77 : 0
     let publishes = flags & 4 == 0
     let module = UInt64(bytes.u8())
@@ -104,8 +106,15 @@ extension ProbeFuzz {
       }
     }
     let insideQuota = total.map { $0 <= quota } ?? false
+    let filter = hook == .packet || hook == .endpoint
+    // The state machine's boolean is the complete authority fact after the
+    // object boundary: Probe for every hook, conjoined with Network exactly
+    // for a traffic-filter hook. The exactness is part of the shape: Network
+    // authority supplied for an observing hook is refusal evidence, not a
+    // harmless extra capability.
+    let authority = resource && (!filter || network) && (filter || !spuriousNetwork)
     let requestSound =
-      resource && module != 0 && token != 0 && hook == declaredHook && cost >= 1
+      authority && module != 0 && token != 0 && hook == declaredHook && cost >= 1
       && cost <= instructionLimit && mapsMatch && insideQuota
     let pinsSucceed = failingPin >= Int(mapCount)
 
@@ -119,7 +128,7 @@ extension ProbeFuzz {
     var attachment = ProbeAttachment()
     func run(_ attachment: inout ProbeAttachment) -> Bool {
       attachment.attach(
-        resource,
+        authority,
         ProbeAttachmentRequest(
           module: module, hookToken: token, hook: hook, declaredHook: declaredHook,
           worstCaseCost: cost, mapCount: mapCount, cpus: cpus, byteQuota: quota),
@@ -165,6 +174,8 @@ extension ProbeFuzz {
       evaluation.require(attachment.image == 0 && attachment.mapPinCount == 0, "failed-attach-left-published")
       let reason =
         !resource ? "resource"
+        : filter && !network ? "network"
+        : !filter && spuriousNetwork ? "network-spurious"
         : hook != declaredHook ? "hook"
         : cost == 0 || cost > instructionLimit ? "cost"
         : !mapsMatch ? "maps"
@@ -177,6 +188,8 @@ extension ProbeFuzz {
     evaluation.edge("outcome:attach:attached")
     evaluation.edge("attach:maps:\(min(mapCount, 3)):\(mapCount == 64)")
     evaluation.require(resource, "attached-without-resource")
+    evaluation.require(!filter || network, "attached-filter-without-network")
+    evaluation.require(filter || !spuriousNetwork, "attached-observer-with-network")
     evaluation.require(hook == declaredHook && token != 0 && module != 0, "attached-wrong-hook")
     evaluation.require(cost >= 1 && cost <= instructionLimit, "attached-over-instruction-limit")
     evaluation.require(mapsMatch, "attached-maps-differ")
@@ -268,6 +281,9 @@ extension ProbeFuzz {
       seed(maps: [array, table, perCPU, ring]),
       seed(maps: []),
       seed(flags: 1, maps: [array]),  // no Probe resource
+      seed(flags: 8, hook: 8, maps: []),  // no Network resource for a packet filter
+      seed(flags: 8, hook: 9, maps: []),  // no Network resource for an endpoint filter
+      seed(flags: 16, hook: 0, maps: [array]),  // Network authority supplied for a tracepoint
       seed(flags: 2, maps: [array, table]),  // signature not verified
       seed(flags: 4, maps: [array, table]),  // hook already taken
       seed(hook: 0, declared: 1, maps: [array]),  // signed for another hook

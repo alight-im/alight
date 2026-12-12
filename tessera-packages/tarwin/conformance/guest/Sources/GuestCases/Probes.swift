@@ -44,11 +44,18 @@ private func request(
 /// declared shape (or of `presented` when the service presents another).
 private func attach(
   _ attachment: inout ProbeAttachment, _ request: ProbeAttachmentRequest, pins: inout Pins,
-  resource: Bool = true, presented: ProbeMapShape = array, sameObject: Bool = false,
-  verifies: Bool = true, publishes: Bool = true
+  resource: Bool = true, network: Bool = true, spuriousNetwork: Bool = false,
+  presented: ProbeMapShape = array,
+  sameObject: Bool = false, verifies: Bool = true, publishes: Bool = true
 ) -> Bool {
+  let filter = request.hook == .packet || request.hook == .endpoint
+  // The state machine consumes the complete authority fact its object
+  // boundary has proved: Probe for every hook, conjoined with Network for a
+  // packet or endpoint filter. The shape is exact: Network authority offered
+  // to an observing hook is refusal evidence, not an ignorable extra object.
+  let authority = resource && (!filter || network) && (filter || !spuriousNetwork)
   attachment.attach(
-    resource, request,
+    authority, request,
     { _ in array },
     { index in ProbeMapObject(object: sameObject ? 30 : 30 &+ index, shape: presented) },
     { object in
@@ -213,6 +220,16 @@ private func verifierRefuses(_ checks: inout Observations) {
     !attach(&attachment, request(), pins: &pins, resource: false) && untouched(attachment, pins)
       && pins.mapPins == 0,
     "without the Probe resource nothing attaches")
+  checks.expect(
+    !attach(&attachment, request(hook: .packet), pins: &pins, network: false)
+      && !attach(&attachment, request(hook: .endpoint), pins: &pins, network: false)
+      && untouched(attachment, pins) && pins.mapPins == 0,
+    "without the Network resource no packet or endpoint filter attaches")
+  checks.expect(
+    !attach(&attachment, request(hook: .tracepoint), pins: &pins, spuriousNetwork: true)
+      && !attach(&attachment, request(hook: .audit), pins: &pins, spuriousNetwork: true)
+      && untouched(attachment, pins) && pins.mapPins == 0,
+    "network authority supplied to an observing hook does not attach")
   checks.expect(
     !attach(&attachment, request(cost: limit &+ 1), pins: &pins) && untouched(attachment, pins),
     "a manifest cost one past the bound does not attach")

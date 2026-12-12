@@ -18,7 +18,7 @@ func verifiedProbeTestCurrentFrame() -> UnsafeMutableRawPointer? { nil }
     Issue.record("no helper vector page below aligned text")
     return
   }
-  for raw in 0..<UInt64(7) {
+  for raw in 0..<ProbeHelperVector.slots {
     let helper = ProbeHelper(rawValue: raw)!
     var word: UInt64 = 0
     for byte in 0..<8 {
@@ -26,9 +26,12 @@ func verifiedProbeTestCurrentFrame() -> UnsafeMutableRawPointer? { nil }
     }
     #expect(word == probeHelperEntryAddress(helper))
   }
-  #expect(vector.loadUnaligned(fromByteOffset: 56, as: UInt64.self).littleEndian == 0x1122_3344_5566_7700)
-  #expect(vector.loadUnaligned(fromByteOffset: 64, as: UInt64.self).littleEndian == 0x9000)
-  #expect(vector[72...].allSatisfy { $0 == 0 })
+  let guardOffset = Int(ProbeHelperVector.guardSlot * ProbeHelperVector.slotBytes)
+  let failureOffset = Int(ProbeHelperVector.failureSlot * ProbeHelperVector.slotBytes)
+  let zeroOffset = failureOffset + Int(ProbeHelperVector.slotBytes)
+  #expect(vector.loadUnaligned(fromByteOffset: guardOffset, as: UInt64.self).littleEndian == 0x1122_3344_5566_7700)
+  #expect(vector.loadUnaligned(fromByteOffset: failureOffset, as: UInt64.self).littleEndian == 0x9000)
+  #expect(vector[zeroOffset...].allSatisfy { $0 == 0 })
   #expect(installedProbeHelperVectorIsExact(belowText: text, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000))
 
   vector[8] ^= 1

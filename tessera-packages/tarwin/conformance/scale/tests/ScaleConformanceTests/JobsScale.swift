@@ -9,7 +9,7 @@ import Testing
 
 private func scalePolicy(processes: UInt32) -> JobPolicy {
   JobPolicy(
-    memoryLimit: .max, jetsamBand: 0, qosCeiling: .max, cpuLimitPpb: 1_000_000_000,
+    memoryLimit: .max, jetsamBand: 0, qosCeiling: 5, cpuLimitPpb: 1_000_000_000,
     cpuWindowNS: 1, ioCeiling: .max, maximumProcesses: processes,
     maximumThreadsPerProcess: 65_536, maximumHandlesPerProcess: 1_048_576,
     entitlementCeiling: .max, killOnClose: false)!

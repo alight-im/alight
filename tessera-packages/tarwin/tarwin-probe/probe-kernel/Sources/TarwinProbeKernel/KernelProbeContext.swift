@@ -20,15 +20,17 @@ public struct KernelProbeContext<M: ProbeCallMachine> {
     unsafe self.space = space
   }
 
-  /// The attach, with the `Probe` resource pinned as `resource`: every
-  /// step up to the object that owns the claimed but not yet hit-visible
-  /// attachment. `attachProbe` performs the final arming commit only after
-  /// installing the object's handle.
+  /// The attach, with the `Probe` resource pinned as `resource` and, for a
+  /// packet or endpoint filter, the `Network` resource pinned as `network`:
+  /// every step up to the object that owns the claimed but not yet
+  /// hit-visible attachment. `attachProbe` performs the final arming commit
+  /// only after installing the object's handle.
   // Invariant: `space` and `calls.process` are pinned storage the
   // initializers were promised; the slot is this call's alone from `take`
   // to `publish` or `give`; headers are read while pinned.
   private func attach(
-    resource: UnsafePointer<ObjectHeader>, hook: ProbeHook, point identifier: UInt64,
+    resource: UnsafePointer<ObjectHeader>, network: UnsafePointer<ObjectHeader>?,
+    hook: ProbeHook, point identifier: UInt64,
     image address: UInt64, imageBytes: UInt64, names: InlineArray<64, UInt64>, mapCount: Int
   ) -> Made {
     let space = unsafe self.space
@@ -37,6 +39,13 @@ public struct KernelProbeContext<M: ProbeCallMachine> {
     let signatureBytes = Int(ProbeDeviceSignatureLayout.bytes)
     guard unsafe space.pointee.resources.pointee.authorizes(resource.pointee, kind: .probe) else {
       return .refused(.accessDenied)
+    }
+    if probeHookUsesNetworkAuthority(hook) {
+      guard let network = unsafe network,
+        unsafe space.pointee.resources.pointee.authorizes(network.pointee, kind: .network)
+      else { return .refused(.accessDenied) }
+    } else if unsafe network != nil {
+      return .refused(.invalidArgument)
     }
     guard let point = unsafe space.pointee.hooks.pointee.point(identifier),
       unsafe point.pointee.hook == hook
@@ -94,53 +103,105 @@ public struct KernelProbeContext<M: ProbeCallMachine> {
         manifest.mapCount == UInt64(mapCount),
         let header = unsafe space.pointee.makeHeader(slot, ownerJob: calls.process.pointee.job)
       else { break work }
-      let attached = unsafe attachSignedProbeImage(
-        TarwinCall.probeAttach, &attachment, at: point.pointee,
-        resource: resource.pointee, resources: space.pointee.resources.pointee,
-        probeObject: header.pointee, module: UInt64(slot + 1),
-        imageLength: UInt64(length), imageRead: read,
-        architecture: policy.architecture, hardening: policy.hardening, train: policy.train,
-        cpus: policy.cpus, byteQuota: policy.byteQuota,
-        attachmentMap: { index in
-          // The map's memory object is pinned and its owner built here;
-          // whatever the attachment then refuses is undone below.
-          guard index < UInt64(mapCount),
-            let shape = manifest.map(index, read: { read(layout.manifestOffset + $0) }),
-            let plan = ProbeMapBackingPlan(
-              shape: shape, cpus: policy.cpus, byteQuota: policy.byteQuota)
-          else { return nil }
-          let lead = shape.kind == .ring ? UInt64(KernelProbeSpace.ringSlotsOffset) : 0
-          let found = unsafe resolve(
-            &inner, names[Int(index)], kind: TarwinKind.memory,
-            need: TarwinRights.read | TarwinRights.write
-          ) { memory -> UInt64 in
-            guard let pinned = unsafe machine.pinProbeMap(memory, bytes: plan.bytes + lead) else {
+      let attached: Bool
+      if probeHookUsesNetworkAuthority(hook), let network = unsafe network {
+        attached = unsafe attachSignedProbeFilter(
+          TarwinCall.probeAttach, &attachment, at: point.pointee,
+          resource: resource.pointee, network: network.pointee,
+          resources: space.pointee.resources.pointee,
+          probeObject: header.pointee, module: UInt64(slot + 1),
+          imageLength: UInt64(length), imageRead: read,
+          architecture: policy.architecture, hardening: policy.hardening, train: policy.train,
+          cpus: policy.cpus, byteQuota: policy.byteQuota,
+          attachmentMap: { index in
+            // The map's memory object is pinned and its owner built here;
+            // whatever the attachment then refuses is undone below.
+            guard index < UInt64(mapCount),
+              let shape = manifest.map(index, read: { read(layout.manifestOffset + $0) }),
+              let plan = ProbeMapBackingPlan(
+                shape: shape, cpus: policy.cpus, byteQuota: policy.byteQuota)
+            else { return nil }
+            let lead = shape.kind == .ring ? UInt64(KernelProbeSpace.ringSlotsOffset) : 0
+            let found = unsafe resolve(
+              &inner, names[Int(index)], kind: TarwinKind.memory,
+              need: TarwinRights.read | TarwinRights.write
+            ) { memory -> UInt64 in
+              guard let pinned = unsafe machine.pinProbeMap(memory, bytes: plan.bytes + lead) else {
+                return 0
+              }
+              let object = unsafe memory.pointee.koid
+              if unsafe space.pointee.bind(
+                slot, Int(index), shape: shape, object: object, memory: pinned, machine: machine)
+              {
+                return object
+              }
+              machine.unpinProbeMap(pinned.token)
               return 0
             }
-            let object = unsafe memory.pointee.koid
-            if unsafe space.pointee.bind(
-              slot, Int(index), shape: shape, object: object, memory: pinned, machine: machine)
-            {
-              return object
+            switch found {
+            case .refused(let outcome):
+              refusal = outcome
+              return nil
+            case .value(let object):
+              return object == 0 ? nil : ProbeMapObject(object: object, shape: shape)
             }
-            machine.unpinProbeMap(pinned.token)
-            return 0
-          }
-          switch found {
-          case .refused(let outcome):
-            refusal = outcome
-            return nil
-          case .value(let object):
-            return object == 0 ? nil : ProbeMapObject(object: object, shape: shape)
-          }
-        },
-        pinMap: { unsafe space.pointee.boundMap(slot, object: $0) },
-        unpinMap: { _ in },
-        verifyAndPin: { _, _ in
-          unsafe space.pointee.load(
-            slot, layout: layout, hook: hook, maps: mapCount, machine: machine)
-        },
-        unpin: { _ in unsafe space.pointee.unload(slot, machine: machine) })
+          },
+          pinMap: { unsafe space.pointee.boundMap(slot, object: $0) },
+          unpinMap: { _ in },
+          verifyAndPin: { _, _ in
+            unsafe space.pointee.load(
+              slot, layout: layout, hook: hook, maps: mapCount, machine: machine)
+          },
+          unpin: { _ in unsafe space.pointee.unload(slot, machine: machine) })
+      } else {
+        attached = unsafe attachSignedProbeImage(
+          TarwinCall.probeAttach, &attachment, at: point.pointee,
+          resource: resource.pointee, resources: space.pointee.resources.pointee,
+          probeObject: header.pointee, module: UInt64(slot + 1),
+          imageLength: UInt64(length), imageRead: read,
+          architecture: policy.architecture, hardening: policy.hardening, train: policy.train,
+          cpus: policy.cpus, byteQuota: policy.byteQuota,
+          attachmentMap: { index in
+            // The map's memory object is pinned and its owner built here;
+            // whatever the attachment then refuses is undone below.
+            guard index < UInt64(mapCount),
+              let shape = manifest.map(index, read: { read(layout.manifestOffset + $0) }),
+              let plan = ProbeMapBackingPlan(
+                shape: shape, cpus: policy.cpus, byteQuota: policy.byteQuota)
+            else { return nil }
+            let lead = shape.kind == .ring ? UInt64(KernelProbeSpace.ringSlotsOffset) : 0
+            let found = unsafe resolve(
+              &inner, names[Int(index)], kind: TarwinKind.memory,
+              need: TarwinRights.read | TarwinRights.write
+            ) { memory -> UInt64 in
+              guard let pinned = unsafe machine.pinProbeMap(memory, bytes: plan.bytes + lead) else {
+                return 0
+              }
+              let object = unsafe memory.pointee.koid
+              if unsafe space.pointee.bind(
+                slot, Int(index), shape: shape, object: object, memory: pinned, machine: machine)
+              {
+                return object
+              }
+              machine.unpinProbeMap(pinned.token)
+              return 0
+            }
+            switch found {
+            case .refused(let outcome):
+              refusal = outcome
+              return nil
+            case .value(let object):
+              return object == 0 ? nil : ProbeMapObject(object: object, shape: shape)
+            }
+          },
+          pinMap: { unsafe space.pointee.boundMap(slot, object: $0) },
+          unpinMap: { _ in },
+          verifyAndPin: { _, _ in
+            unsafe space.pointee.load(
+              slot, layout: layout, hook: hook, maps: mapCount, machine: machine)
+          },
+          unpin: { _ in unsafe space.pointee.unload(slot, machine: machine) })
+      }
       if attached { unsafe made = header }
     }
     guard let made = unsafe made else {
@@ -168,13 +229,14 @@ extension KernelProbeContext: ProbeAttachContext {
   // reference is dropped exactly once.
   public mutating func attachProbe(
     resource: UInt64, hook: UInt64, point: UInt64, image: UInt64, imageBytes: UInt64,
-    maps: UInt64, mapCount: UInt64
+    maps: UInt64, mapCount: UInt64, network: UInt64
   ) -> ProbeAttachOutcome {
     let machine = calls.machine
     let space = unsafe self.space
     unsafe space.pointee.settle(machine: machine)
     guard hook <= UInt64(UInt8.max), let family = ProbeHook(rawValue: UInt8(hook)), point != 0,
-      mapCount <= 64, imageBytes > ProbeDeviceSignatureLayout.bytes
+      mapCount <= 64, imageBytes > ProbeDeviceSignatureLayout.bytes,
+      probeHookUsesNetworkAuthority(family) == (network != 0)
     else { return .invalidArgument }
     // The map names, copied once. A map named twice matches no manifest.
     var names = InlineArray<64, UInt64>(repeating: 0)
@@ -201,15 +263,27 @@ extension KernelProbeContext: ProbeAttachContext {
     let header: UnsafePointer<ObjectHeader>
     let found = unsafe resolve(
       &outer, resource, kind: TarwinKind.resource, need: TarwinRights.inspect
-    ) {
-      unsafe context.attach(
-        resource: $0, hook: family, point: point, image: image, imageBytes: imageBytes,
-        names: names, mapCount: count)
+    ) { probeHeader -> Resolved<Made> in
+      guard probeHookUsesNetworkAuthority(family) else {
+        return .value(
+          unsafe context.attach(
+            resource: probeHeader, network: nil, hook: family, point: point, image: image,
+            imageBytes: imageBytes, names: names, mapCount: count))
+      }
+      var networkResolution = context.calls
+      return unsafe resolve(
+        &networkResolution, network, kind: TarwinKind.resource, need: TarwinRights.inspect
+      ) { networkHeader in
+        unsafe context.attach(
+          resource: probeHeader, network: networkHeader, hook: family, point: point, image: image,
+          imageBytes: imageBytes, names: names, mapCount: count)
+      }
     }
     switch found {
     case .refused(let outcome): return outcome
     case .value(.refused(let outcome)): return outcome
-    case .value(.made(let made)): unsafe header = made
+    case .value(.value(.refused(let outcome))): return outcome
+    case .value(.value(.made(let made))): unsafe header = made
     }
     // Installation of the object's handle is the transaction commit. The
     // hook point was claimed while the image, maps and object were built but

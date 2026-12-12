@@ -46,6 +46,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
 @Test func registryNamesAreUniqueAndUseKnownSuites() {
   let ids = hostSuiteEntries.map(\.id)
   #expect(Set(ids).count == ids.count)
+  #expect(hostSuiteDuplicateEntryIDs(hostSuiteEntries).isEmpty)
   let executions = hostSuiteEntries.map { entry in
     switch entry.execution {
     case .swiftTest(let packagePath, let filter): return "swift-test:\(packagePath):\(filter)"
@@ -144,6 +145,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     "integration.hosted-kernel-extended-conformance",
     "platform.composition-boundaries", "boot.w0-boundaries",
     "boot.section6-chain", "boot.section6-scenarios", "boot.section6-probes",
+    "harness.compile-queue",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
   #expect(scripts.contains { $0.id == "platform.entry-assembly" && $0.suite == "platform" && $0.requirements.isEmpty })
@@ -699,6 +701,31 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     return
   }
   Issue.record("unknown suite must be a usage error")
+}
+
+@Test func duplicateRegistryEntriesRefuseSelectionInsteadOfShadowing() {
+  let first = HostSuiteEntry(
+    "harness.duplicate", suite: "harness", package: "first", filter: "FirstTests",
+    relatedCases: [])
+  let second = HostSuiteEntry(
+    "harness.duplicate", suite: "harness", package: "second", filter: "SecondTests",
+    relatedCases: [])
+  let registry = [first, second]
+  #expect(hostSuiteDuplicateEntryIDs(registry) == ["harness.duplicate"])
+  guard case .usage(let message) = parseHostSuiteArguments(
+    ["/tarwin", "/out", "--entry", "harness.duplicate"], registry: registry)
+  else {
+    Issue.record("a duplicate entry selection must not run either registration")
+    return
+  }
+  #expect(message == "duplicate host-suite entries: harness.duplicate")
+  guard case .usage(let allMessage) = parseHostSuiteArguments(
+    ["/tarwin", "/out", "--all"], registry: registry)
+  else {
+    Issue.record("--all must not deduplicate a corrupt registry silently")
+    return
+  }
+  #expect(allMessage == message)
 }
 
 @Test func scaleSelectionRunsTheMassiveScaleTarget() {

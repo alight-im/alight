@@ -3153,17 +3153,31 @@ public struct TcpConnection: ~Copyable {
         return true
       }
     }
+    let acceptable =
+      len == 0
+      ? offset == 0 || (offset > 0 && offset < Int(rc.window))
+      : rc.window > 0 && offset < Int(rc.window) && offset + len > 0
     if state == .timeWait {
+      if p.flags & 4 != 0 {
+        // TIME-WAIT is a synchronized state, so RFC 9293's reset receive
+        // action still applies under RFC 5961 validation: only the exact
+        // receive edge tears the incarnation down, other in-window probes
+        // challenge, and out-of-window noise is silent. This must run
+        // before the TIME-WAIT fast path below, which otherwise consumes
+        // every segment while only looking for a retransmitted FIN.
+        if offset == 0 {
+          abort()
+        } else if acceptable {
+          acknowledgeChallenge(at: now)
+        }
+        return true
+      }
       if p.flags & 0x17 == 17, p.sequence &+ UInt32(len) == rc.next {
         timeWait(now)
         acknowledgeImmediately()
       }
       return true
     }
-    let acceptable =
-      len == 0
-      ? offset == 0 || (offset > 0 && offset < Int(rc.window))
-      : rc.window > 0 && offset < Int(rc.window) && offset + len > 0
     if !acceptable {
       if p.flags & 4 == 0 {
         // RFC 5961's SYN challenge applies irrespective of sequence number;

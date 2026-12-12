@@ -2089,6 +2089,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "TarwinProbeKernelTests", relatedCases: probeCases + syscallCases,
     additionalSuites: ["system-calls"]),
   HostSuiteEntry(
+    "probes.libtessera-native", suite: "probes", package: "libtessera",
+    filter: "ProbeKernelTests",
+    relatedCases: ["probes.signed-native", "probes.resource", "probes.maps-and-rings"],
+    additionalSuites: ["system-calls"]),
+  HostSuiteEntry(
     "syscall.diagnostics", suite: "probes", package: "tarwin-syscall/diagnostics",
     filter: "TarwinDiagnosticsKernelTests",
     relatedCases: ["trace.log-filter-ring", "trace.per-cpu-events", "trace.user-ring"] + syscallCases,
@@ -2394,10 +2399,23 @@ func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {
   [entry.suite] + entry.additionalSuites
 }
 
-func hostSuiteEntry(id: String) -> HostSuiteEntry? {
-  hostSuiteEntries.first { $0.id == id }
+func hostSuiteEntry(id: String, registry: [HostSuiteEntry] = hostSuiteEntries) -> HostSuiteEntry? {
+  registry.first { $0.id == id }
 }
 
-func hostSuiteEntries(suite: String) -> [HostSuiteEntry] {
-  hostSuiteEntries.filter { $0.suite == suite || $0.additionalSuites.contains(suite) }
+func hostSuiteEntries(suite: String, registry: [HostSuiteEntry] = hostSuiteEntries) -> [HostSuiteEntry] {
+  registry.filter { $0.suite == suite || $0.additionalSuites.contains(suite) }
+}
+
+/// Registration-order identifiers whose entries are ambiguous. An identifier
+/// is a capability name: running the first registrant would silently hide the
+/// second implementation rather than measuring both or choosing one by rule.
+func hostSuiteDuplicateEntryIDs(_ registry: [HostSuiteEntry]) -> [String] {
+  var seen = Set<String>()
+  var duplicates = Set<String>()
+  var ordered: [String] = []
+  for entry in registry where !seen.insert(entry.id).inserted {
+    if duplicates.insert(entry.id).inserted { ordered.append(entry.id) }
+  }
+  return ordered
 }

@@ -155,6 +155,58 @@ final class TcpConnectionTests: XCTestCase {
     XCTAssertFalse(c.pump(at: 120_000_000_100) { _ in false })
     XCTAssertEqual(c.state, .closed)
   }
+  func testTimeWaitExactResetClosesAndOtherProbesAreSilent() {
+    func timeWaited() -> TcpConnection {
+      let path = TcpPath(
+        local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 33092, remotePort: 80,
+        mtu: 1500)!
+      var connection = TcpConnection(path: path, initialSequence: 4, receiveBytes: 4)!
+      XCTAssertTrue(connection.connect(at: 0) { _ in true })
+      XCTAssertTrue(
+        connection.input(
+          tcpSegment(wire(88, [], flags: 18, ack: 5, window: 0))!, at: 2) { _ in true })
+      XCTAssertTrue(
+        connection.input(
+          tcpSegment(wire(89, [], flags: 16, ack: 5, window: 64))!, at: 2) { _ in true })
+      XCTAssertTrue(connection.finish(at: 2) { _ in true })
+      XCTAssertTrue(
+        connection.input(
+          tcpSegment(wire(89, [], flags: 17, ack: 5, window: 64))!, at: 2) { _ in true })
+      XCTAssertTrue(
+        connection.input(
+          tcpSegment(wire(90, [], flags: 16, ack: 6, window: 64))!, at: 2) { _ in true })
+      XCTAssertEqual(connection.state, .timeWait)
+      XCTAssertTrue(connection.pump(at: 2) { _ in true })
+      return connection
+    }
+    func reset(_ connection: inout TcpConnection, sequence: UInt32, at now: UInt64) -> Int {
+      XCTAssertTrue(
+        connection.input(
+          tcpSegment(wire(sequence, [], flags: 20, ack: 6, window: 64))!, at: now) { _ in true })
+      var count = 0
+      _ = connection.pump(at: now) { bytes in
+        if tcpSegment(bytes)?.flags == 16 { count += 1 }
+        return true
+      }
+      return count
+    }
+
+    var exact = timeWaited()
+    XCTAssertEqual(reset(&exact, sequence: 90, at: 3), 0)
+    XCTAssertEqual(exact.state, .reset)
+
+    // TIME-WAIT follows the closed receive window after the peer's FIN,
+    // so a non-edge reset is outside that window rather than a challenge
+    // case. Both it and a farther probe must leave the incarnation intact.
+    var probe = timeWaited()
+    XCTAssertEqual(reset(&probe, sequence: 91, at: 3), 0)
+    XCTAssertEqual(probe.state, .timeWait)
+
+    var outside = timeWaited()
+    XCTAssertEqual(reset(&outside, sequence: 95, at: 3), 0)
+    XCTAssertEqual(outside.state, .timeWait)
+  }
+
   func testExactEdgeResetAbortsButInWindowResetOnlyChallenges() {
     func opened() -> TcpConnection {
       let syn = tcpSegment(wire(70, [], flags: 18, ack: 1_001, window: 60_000))!

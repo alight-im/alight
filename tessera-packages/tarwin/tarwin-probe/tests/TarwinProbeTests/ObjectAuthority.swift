@@ -134,6 +134,132 @@ private func destroy(_ object: UnsafeMutablePointer<ObjectHeader>) {
   #expect(prehandledReleased)
 }
 
+@Test func networkAuthorityIsExactlyTheTwoTrafficFilterHooks() {
+  for hook in [
+    ProbeHook.tracepoint, .entry, .exit, .scheduler, .sysEnter, .sysExit, .block, .fileEvent,
+    .audit,
+  ] {
+    #expect(!probeHookUsesNetworkAuthority(hook))
+  }
+  #expect(probeHookUsesNetworkAuthority(.packet))
+  #expect(probeHookUsesNetworkAuthority(.endpoint))
+}
+
+@Test func filterAttachAuthorityIsTheRegisteredProbeAndNetworkObjects() {
+  let ids = KoidSource()
+  let probe = probeAuthorityObject(ids)
+  let network = probeAuthorityObject(ids)
+  let debug = probeAuthorityObject(ids)
+  let counterfeit = probeAuthorityObject(ids)
+  let lifetime = object(ids, kind: TarwinKind.probe, rights: ProbeObjectRights.maximum)
+  defer {
+    for object in [probe, network, debug, counterfeit, lifetime] {
+      #expect(object.pointee.release() == .destroy)
+      destroy(object)
+    }
+  }
+  let storage = UnsafeMutableBufferPointer<ResourceSlot>.allocate(
+    capacity: TarwinResourceKind.kindCount)
+  storage.initialize(repeating: ResourceSlot())
+  defer {
+    storage.deinitialize()
+    storage.deallocate()
+  }
+  guard var directory = ResourceDirectory(slots: storage) else {
+    Issue.record("resource directory rejected empty storage")
+    return
+  }
+  #expect(directory.register(probe.pointee, kind: .probe) == .created)
+  #expect(directory.register(network.pointee, kind: .network) == .created)
+  #expect(directory.register(debug.pointee, kind: .debug) == .created)
+
+  var verifies = 0
+  var imageReads = 0
+  var publishes = 0
+  func reset() {
+    verifies = 0
+    imageReads = 0
+    publishes = 0
+  }
+  func attempt(
+    _ bytes: [UInt8], resource: borrowing ObjectHeader, network networkResource: borrowing ObjectHeader,
+    hook: ProbeHook, attachment: inout ProbeAttachment
+  ) -> Bool {
+    attachSignedProbeFilter(
+      TarwinCall.probeAttach, &attachment,
+      resource: resource, network: networkResource, resources: directory,
+      probeObject: lifetime.pointee,
+      module: 8, hookToken: 44, hook: hook,
+      imageLength: UInt64(bytes.count), imageRead: { index in
+        imageReads += 1
+        return bytes[Int(index)]
+      },
+      architecture: .aarch64, hardening: probeHardening(for: .aarch64),
+      train: ProbeTrainVersion(year: 26, month: 11, week: 1),
+      cpus: 1, byteQuota: 0,
+      attachmentMap: { _ in nil }, pinMap: { _ in 1 }, unpinMap: { _ in },
+      verifyAndPin: { module, hookToken in
+        verifies += 1
+        return module == 8 && hookToken == 44 ? 55 : 0
+      },
+      publish: { _, _ in
+        publishes += 1
+        return true
+      }, unpin: { _ in })
+  }
+
+  for hook in [ProbeHook.packet, .endpoint] {
+    let bytes = makeProbeELF(hook: hook)
+
+    reset()
+    var valid = ProbeAttachment()
+    #expect(
+      attempt(
+        bytes, resource: probe.pointee, network: network.pointee, hook: hook, attachment: &valid))
+    #expect(valid.image == 55 && verifies == 1 && imageReads != 0 && publishes == 1)
+    #expect(valid.objectKoid == lifetime.pointee.koid)
+
+    reset()
+    var wrongProbe = ProbeAttachment()
+    #expect(
+      !attempt(
+        bytes, resource: debug.pointee, network: network.pointee, hook: hook,
+        attachment: &wrongProbe))
+    #expect(imageReads == 0 && verifies == 0 && publishes == 0 && wrongProbe.image == 0)
+
+    for wrongNetwork in [probe, debug, counterfeit] {
+      reset()
+      var refused = ProbeAttachment()
+      #expect(
+        !attempt(
+          bytes, resource: probe.pointee, network: wrongNetwork.pointee, hook: hook,
+          attachment: &refused))
+      #expect(imageReads == 0 && verifies == 0 && publishes == 0 && refused.image == 0)
+    }
+
+    // The observing-hook boundary is fail-closed for filter hooks even when
+    // both singleton resources are held; filter authority has one entry.
+    reset()
+    var observingBoundary = ProbeAttachment()
+    #expect(
+      !attachSignedProbeImage(
+        TarwinCall.probeAttach, &observingBoundary,
+        resource: probe.pointee, resources: directory,
+        probeObject: lifetime.pointee,
+        module: 8, hookToken: 44, hook: hook,
+        imageLength: UInt64(bytes.count), imageRead: { index in
+          imageReads += 1
+          return bytes[Int(index)]
+        },
+        architecture: .aarch64, hardening: probeHardening(for: .aarch64),
+        train: ProbeTrainVersion(year: 26, month: 11, week: 1),
+        cpus: 1, byteQuota: 0,
+        attachmentMap: { _ in nil }, pinMap: { _ in 1 }, unpinMap: { _ in },
+        verifyAndPin: { _, _ in 55 }, publish: { _, _ in true }, unpin: { _ in }))
+    #expect(imageReads == 0 && verifies == 0 && publishes == 0 && observingBoundary.image == 0)
+  }
+}
+
 @Test func probeLastHandleCloseDetachesOnlyTheExactProbeObject() {
   var attachment = ProbeAttachment()
   attachment.image = 91

@@ -38,6 +38,43 @@ public func attachSignedProbeImage(
   return attached
 }
 
+/// §27.4 attachment of a packet or endpoint filter to a registered hook
+/// point, up to the point claim. In addition to the Probe resource checked by
+/// every probe attachment, the exact registered Network resource must be
+/// pinned for the same transaction because the hook decides network traffic:
+/// a packet filter can pass, drop, redirect or mark it, and an endpoint
+/// filter can pass or drop endpoint delivery. The transaction shape is the
+/// same as an observing hook's: claim first, then visibility only through
+/// `armSignedProbeImage` after the system call's handle installation commits.
+public func attachSignedProbeFilter(
+  _ call: UInt64, _ attachment: inout ProbeAttachment,
+  at point: borrowing ProbeHookPoint,
+  resource: borrowing ObjectHeader, network: borrowing ObjectHeader,
+  resources: borrowing ResourceDirectory,
+  probeObject: borrowing ObjectHeader,
+  module: UInt64,
+  imageLength: UInt64, imageRead: (UInt64) -> UInt8,
+  architecture: ProbeArchitecture, hardening: UInt64, train: ProbeTrainVersion,
+  cpus: UInt64, byteQuota: UInt64,
+  attachmentMap: (UInt64) -> ProbeMapObject?,
+  pinMap: (UInt64) -> UInt64, unpinMap: (UInt64) -> Void,
+  verifyAndPin: (UInt64, UInt64) -> UInt64, unpin: (UInt64) -> Void
+) -> Bool {
+  let identifier = point.identifier
+  return attachSignedProbeFilter(
+    call, &attachment,
+    resource: resource, network: network, resources: resources,
+    probeObject: probeObject,
+    module: module, hookToken: identifier, hook: point.hook,
+    imageLength: imageLength, imageRead: imageRead,
+    architecture: architecture, hardening: hardening, train: train,
+    cpus: cpus, byteQuota: byteQuota,
+    attachmentMap: attachmentMap, pinMap: pinMap, unpinMap: unpinMap,
+    verifyAndPin: verifyAndPin,
+    publish: { token, image in token == identifier && point.claim(image: image) },
+    unpin: unpin)
+}
+
 /// Complete one claimed attachment's transaction by arming its hook point.
 /// This is the first point at which hits can enter the image. The owning
 /// system-call composition invokes it exactly once, only after the rest of

@@ -1376,6 +1376,89 @@ _start:
     btr $25, %rax                   /* UINTR: measurement permission ends */
     mov %rax, %cr4
 .Lprobe_uintr_done:
+    /* User-wait and user-monitor controls are operating-system policy rather
+     * than vector or interrupt state.  Sample WAITPKG's UMWAIT control and,
+     * where architectural capabilities enumerate the microcode controls,
+     * normalized support and value words for IGN_UMONITOR/MON_UMON_MITG.
+     * Absent surfaces keep zero padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_user_wait_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ebx, %r12d                 /* MPX evidence */
+    mov %ecx, %r14d                 /* WAITPKG/ENQCMD evidence */
+    mov %edx, %r15d                 /* ARCH_CAPABILITIES enumeration evidence */
+    test $0x20, %r14d               /* WAITPKG */
+    jz .Lprobe_umwait_sampled
+    mov $0xe1, %ecx                 /* IA32_UMWAIT_CONTROL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 912(%rip)  /* 114: UMWAIT control */
+.Lprobe_umwait_sampled:
+    test $0x20000000, %r15d         /* IA32_ARCH_CAPABILITIES exists */
+    jz .Lprobe_monitor_control_done
+    mov $0x10a, %ecx                /* IA32_ARCH_CAPABILITIES */
+    rdmsr
+    mov %eax, %r13d                 /* user-monitor control support bits */
+    test $0x60000000, %r13d
+    jz .Lprobe_monitor_control_done
+    mov $0x123, %ecx                /* IA32_MCU_OPT_CTRL */
+    rdmsr
+    mov %eax, %r9d
+    test $0x20000000, %r13d         /* IGN_UMONITOR support */
+    jz .Lprobe_ignore_umonitor_sampled
+    mov $1, %rax
+    mov %rax, probe_evidence_words + 920(%rip)  /* 115: ignore support */
+    mov %r9d, %eax
+    shr $6, %eax
+    and $1, %eax
+    mov %rax, probe_evidence_words + 928(%rip)  /* 116: IGN_UMONITOR */
+.Lprobe_ignore_umonitor_sampled:
+    test $0x40000000, %r13d         /* MON_UMON_MITG support */
+    jz .Lprobe_monitor_control_done
+    mov $1, %rax
+    mov %rax, probe_evidence_words + 936(%rip)  /* 117: mitigation support */
+    mov %r9d, %eax
+    shr $7, %eax
+    and $1, %eax
+    mov %rax, probe_evidence_words + 944(%rip)  /* 118: MON_UMON_MITG */
+.Lprobe_monitor_control_done:
+    /* ENQCMD's PASID is live per-thread address-space identity.  It is
+     * directly addressable even though context preservation has a supervisor
+     * XSAVE component. */
+    test $0x20000000, %r14d         /* ENQCMD */
+    jz .Lprobe_pasid_sampled
+    mov $0xd93, %ecx                /* IA32_PASID */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 952(%rip)  /* 119: PASID */
+.Lprobe_pasid_sampled:
+    /* IA32_BNDCFGS exists as the complete MPX machine contract only with the
+     * instruction evidence and both user XSAVE components. */
+    test $0x4000, %r12d             /* MPX */
+    jz .Lprobe_user_wait_done
+    xor %eax, %eax
+    cpuid
+    cmp $0xd, %eax
+    jb .Lprobe_user_wait_done
+    mov $0xd, %eax
+    xor %ecx, %ecx
+    cpuid
+    and $0x18, %eax                 /* BNDREGS and BNDCSR */
+    cmp $0x18, %eax
+    jne .Lprobe_user_wait_done
+    mov $0xd90, %ecx                /* IA32_BNDCFGS */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 960(%rip)  /* 120: MPX supervisor control */
+.Lprobe_user_wait_done:
     /* Vector-register data is entry evidence independent of the component
      * controls above.  Capture the legacy x87 environment before touching
      * vector state.  FNSTENV also masks x87 exceptions after storing, but
@@ -1439,6 +1522,47 @@ _start:
     mov %r11d, %edx
     xor %ecx, %ecx
     xsetbv
+    /* APX R16...R31 are live integer lanes outside the legacy register proof.
+     * Measure them only in this explicitly temporary all-component window and
+     * only when leaf 7 subleaf one enumerates APX_F while the user component
+     * bitmap enumerates component 19.  The OR encodings are exact REX2 bytes:
+     * the assembler mode used for this probe need not name APX operands, and
+     * a machine without the contract never decodes them. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_apx_sampled
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test %eax, %eax                 /* subleaf one exists */
+    jz .Lprobe_apx_sampled
+    mov $7, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x200000, %edx            /* APX_F */
+    jz .Lprobe_apx_sampled
+    test $0x80000, %r13d            /* XCR0 component 19 */
+    jz .Lprobe_apx_sampled
+    xor %r10d, %r10d
+    .byte 0xd5,0x49,0x09,0xc2       /* or %r16,%r10 */
+    .byte 0xd5,0x49,0x09,0xca       /* or %r17,%r10 */
+    .byte 0xd5,0x49,0x09,0xd2       /* or %r18,%r10 */
+    .byte 0xd5,0x49,0x09,0xda       /* or %r19,%r10 */
+    .byte 0xd5,0x49,0x09,0xe2       /* or %r20,%r10 */
+    .byte 0xd5,0x49,0x09,0xea       /* or %r21,%r10 */
+    .byte 0xd5,0x49,0x09,0xf2       /* or %r22,%r10 */
+    .byte 0xd5,0x49,0x09,0xfa       /* or %r23,%r10 */
+    .byte 0xd5,0x4d,0x09,0xc2       /* or %r24,%r10 */
+    .byte 0xd5,0x4d,0x09,0xca       /* or %r25,%r10 */
+    .byte 0xd5,0x4d,0x09,0xd2       /* or %r26,%r10 */
+    .byte 0xd5,0x4d,0x09,0xda       /* or %r27,%r10 */
+    .byte 0xd5,0x4d,0x09,0xe2       /* or %r28,%r10 */
+    .byte 0xd5,0x4d,0x09,0xea       /* or %r29,%r10 */
+    .byte 0xd5,0x4d,0x09,0xf2       /* or %r30,%r10 */
+    .byte 0xd5,0x4d,0x09,0xfa       /* or %r31,%r10 */
+    mov %r10, probe_evidence_words + 904(%rip)  /* 113: APX extended-register OR */
+.Lprobe_apx_sampled:
     /* XSAVE's fixed legacy region exposes the physical x87/MMX storage lane
      * even though FNINIT has tagged every register empty.  Request only
      * component zero so the frame is the fixed 576-byte legacy/header form;
@@ -2014,6 +2138,48 @@ function probe_enter_trampoline
     mov $0x17d1, %ecx               /* IA32_HW_FEEDBACK_CONFIG */
     wrmsr
 .Lprobe_hfi_poison_done:
+    /* Positive user-wait and user-monitor policy residue immediately before
+     * the jump.  UMWAIT receives the C0.2 disable plus a nonzero maximum-time
+     * bit; where the monitor controls are enumerated, IGN_UMONITOR is cleared
+     * and MON_UMON_MITG set.  The trampoline must restore the control-free,
+     * disarmed, architectural-default handoff without disturbing unrelated
+     * microcode options. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_user_wait_poison_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ecx, %r14d                 /* WAITPKG evidence */
+    mov %edx, %r15d                 /* ARCH_CAPABILITIES enumeration evidence */
+    test $0x20, %r14d               /* WAITPKG */
+    jz .Lprobe_umwait_poison_done
+    mov $0x80000001, %eax           /* C0.2 disabled, nonzero maximum time */
+    xor %edx, %edx
+    mov $0xe1, %ecx                 /* IA32_UMWAIT_CONTROL */
+    wrmsr
+.Lprobe_umwait_poison_done:
+    test $0x20000000, %r15d         /* IA32_ARCH_CAPABILITIES exists */
+    jz .Lprobe_user_wait_poison_done
+    mov $0x10a, %ecx                /* IA32_ARCH_CAPABILITIES */
+    rdmsr
+    and $0x60000000, %eax
+    jz .Lprobe_user_wait_poison_done
+    mov %eax, %r13d
+    mov $0x123, %ecx                /* IA32_MCU_OPT_CTRL */
+    rdmsr
+    test $0x20000000, %r13d         /* IGN_UMONITOR implemented */
+    jz .Lprobe_ignore_umonitor_poisoned
+    and $0xffffffbf, %eax           /* monitoring armed: nonzero risk residue */
+.Lprobe_ignore_umonitor_poisoned:
+    test $0x40000000, %r13d         /* MON_UMON_MITG implemented */
+    jz .Lprobe_umon_mitigation_poisoned
+    or $0x80, %eax                  /* nonzero cache-flush mitigation policy */
+.Lprobe_umon_mitigation_poisoned:
+    wrmsr
+.Lprobe_user_wait_poison_done:
     /* Positive vector-state-control residue.  Tarwin's admitted machine has
      * XSAVE and AVX, so the data lane can be poisoned under XCR0=7 and every
      * valid optional component before the final narrowing below.  CR0.EM/TS
@@ -2057,6 +2223,70 @@ function probe_enter_trampoline
     mov %r11d, %edx
     xor %ecx, %ecx
     xsetbv
+    /* ENQCMD PASID, MPX supervisor bounds configuration and APX extended
+     * integer lanes are independent live thread or memory-naming residue.
+     * Poison them while the complete user-component mask is open; the final
+     * narrowing below then makes survival observable only if the trampoline
+     * physically erases or resets the state rather than merely closing XSAVE
+     * components. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_vector_residue_poison_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ebx, %r12d                 /* MPX evidence */
+    mov %ecx, %r14d                 /* ENQCMD evidence */
+    mov %eax, %r15d                 /* leaf-7 subleaf count */
+    mov %edx, %r9d                  /* subleaf-zero feature evidence */
+    test $0x20000000, %r14d         /* ENQCMD */
+    jz .Lprobe_pasid_poison_done
+    mov $0x80000053, %eax           /* valid PASID 0x53 */
+    xor %edx, %edx
+    mov $0xd93, %ecx                /* IA32_PASID */
+    wrmsr
+.Lprobe_pasid_poison_done:
+    test $0x4000, %r12d             /* MPX */
+    jz .Lprobe_mpx_poison_done
+    mov %r13d, %eax
+    and $0x18, %eax                 /* BNDREGS and BNDCSR */
+    cmp $0x18, %eax
+    jne .Lprobe_mpx_poison_done
+    mov $0x1001, %eax               /* enabled, canonical nonzero directory */
+    xor %edx, %edx
+    mov $0xd90, %ecx                /* IA32_BNDCFGS */
+    wrmsr
+.Lprobe_mpx_poison_done:
+    test %r15d, %r15d               /* leaf-7 subleaf one exists */
+    jz .Lprobe_vector_residue_poison_done
+    mov $7, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x200000, %edx            /* APX_F */
+    jz .Lprobe_vector_residue_poison_done
+    test $0x80000, %r13d            /* XCR0 component 19: R16...R31 */
+    jz .Lprobe_vector_residue_poison_done
+    /* movabs $0x123456789abcdef0,%r16 through %r31, exact REX2 bytes.
+     * Every architectural 64-bit lane is nonzero, so closing component 19
+     * cannot itself produce the entered kernel's zero reduction. */
+    .byte 0xd5,0x18,0xb8,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x18,0xb9,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x18,0xba,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x18,0xbb,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x18,0xbc,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x18,0xbd,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x18,0xbe,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x18,0xbf,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x19,0xb8,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x19,0xb9,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x19,0xba,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x19,0xbb,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x19,0xbc,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x19,0xbd,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x19,0xbe,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+    .byte 0xd5,0x19,0xbf,0xf0,0xde,0xbc,0x9a,0x78,0x56,0x34,0x12
+.Lprobe_vector_residue_poison_done:
     xor %eax, %eax
     cpuid
     cmp $7, %eax

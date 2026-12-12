@@ -1045,6 +1045,63 @@ import Testing
     #expect(!neutral(flag: 1))
   }
 
+  /// APX's R16...R31 reduction is exact zero residue outside the ordinary
+  /// integer-register file.
+  @Test func x64APXRegisterStateNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64APXRegisterStateNeutral(extendedRegisterOr: 0))
+    for residue in [UInt64(1), 0x1000, 1 << 63, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64APXRegisterStateNeutral(
+          extendedRegisterOr: residue))
+    }
+  }
+
+  /// User-wait policy is zero control, user monitoring is disarmed where the
+  /// machine enumerates that control, monitor mitigation is architectural
+  /// default and absent mechanisms carry zero padding.
+  @Test func x64UserWaitControlNeutralStateIsExact() {
+    func neutral(
+      umwait: UInt64 = 0, ignore: UInt64 = 1, ignoreSupport: UInt64 = 1,
+      mitigation: UInt64 = 0, mitigationSupport: UInt64 = 1
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.x64UserWaitControlNeutral(
+        umwaitControl: umwait,
+        ignoreUserMonitor: ignore, ignoreUserMonitorSupport: ignoreSupport,
+        monitorMitigation: mitigation, monitorMitigationSupport: mitigationSupport)
+    }
+    #expect(neutral())
+    #expect(neutral(ignore: 0, ignoreSupport: 0, mitigationSupport: 0))
+    #expect(!neutral(umwait: 1))
+    #expect(!neutral(umwait: 1 << 31))
+    #expect(!neutral(ignore: 0))
+    #expect(!neutral(ignore: 2))
+    #expect(!neutral(ignore: 1, ignoreSupport: 0))
+    #expect(!neutral(mitigation: 1))
+    #expect(!neutral(mitigation: 1, mitigationSupport: 0))
+  }
+
+  /// ENQCMD's PASID is live process-address-space identity and only zero is
+  /// the unowned initial component state.
+  @Test func x64PASIDStateNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64PASIDStateNeutral(pasid: 0))
+    for residue in [UInt64(1), 0x53, 0x8000_0053, UInt64.max] {
+      #expect(!SoftRebootTrampolineEntryControl.x64PASIDStateNeutral(pasid: residue))
+    }
+  }
+
+  /// MPX supervisor bounds configuration is privileged memory ownership:
+  /// enable, preservation and every directory-address bit must be zero.
+  @Test func x64MPXSupervisorControlNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.x64MPXSupervisorControlNeutral(
+        boundsConfiguration: 0))
+    for residue in [UInt64(1), 2, 0x1000, 0x1001, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64MPXSupervisorControlNeutral(
+          boundsConfiguration: residue))
+    }
+  }
+
   /// Branch-trace generation, architectural LBR composition and explicit
   /// control-flow records are independently observable. Zero depth padding is
   /// neutral only for a machine without the architectural feature; with the

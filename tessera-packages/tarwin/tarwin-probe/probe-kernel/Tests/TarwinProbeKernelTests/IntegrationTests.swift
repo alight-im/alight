@@ -51,7 +51,7 @@ private struct IntegratedProbeClient {
     return attach.call(
       TarwinCall.probeAttach,
       [install(host.probe, rights: TarwinRights.transfer | TarwinRights.inspect), 1, point, imageAt,
-        UInt64(image.count), Host.userBase, 0])
+        UInt64(image.count), Host.userBase, 0, 0])
   }
 
   mutating func close(_ name: UInt64) -> CallResult {
@@ -111,7 +111,7 @@ private struct FullyComposedProbeClient {
     return provider.call(
       TarwinCall.probeAttach,
       [install(host.probe, rights: TarwinRights.transfer | TarwinRights.inspect), 1, point, imageAt,
-        UInt64(image.count), Host.userBase, 0])
+        UInt64(image.count), Host.userBase, 0, 0])
   }
 
   mutating func close(_ name: UInt64) -> CallResult {
@@ -165,7 +165,7 @@ final class ProbeKernelIntegrationTests: XCTestCase {
     let point = host.hooks.pointee.register(.tracepoint)!
     var client = FullyComposedProbeClient(host)
 
-    XCTAssertEqual(client.provider.argumentCount(for: TarwinCall.probeAttach), 7)
+    XCTAssertEqual(client.provider.argumentCount(for: TarwinCall.probeAttach), 8)
     XCTAssertEqual(client.provider.argumentCount(for: TarwinCall.handleClose), 1)
     XCTAssertNil(client.provider.argumentCount(for: TarwinCall.processExit))
 

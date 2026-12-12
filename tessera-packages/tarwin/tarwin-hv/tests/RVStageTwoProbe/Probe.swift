@@ -59,7 +59,17 @@ public func runRVProbe(
             cause: bank[33], hstatus: bank[36], stval: bank[34], htval: bank[35],
             htinst: bank[37], pc: bank[32], vsatp: bank[38], readGPR: { bank[Int($0)] },
             fetch: fetch, registered: { $0 >= 0x400000 && $0 < 0x401000 && $1 <= 0x401000 - $0 })
-          if let access { return access.exit(readGPR: { bank[Int($0)] }) }
+          if let access {
+            // This fixed probe's guest text uses only integer MMIO. Never
+            // substitute zero for floating-point state if a regression makes
+            // a floating-point form decode here.
+            guard access.register < rvMMIOFloatingRegisterBase else {
+              return ExitRecord(
+                reason: .exception, address: bank[34], width: 0, write: false, data: 0,
+                registerIndex: 0)
+            }
+            return access.exit(readGPR: { bank[Int($0)] }, readFPR: { _ in 0 })
+          }
           return ExitRecord(
             reason: bank[33] == 10 ? .hypercall : .exception,
             address: bank[34], width: 0, write: false, data: 0, registerIndex: 0)
@@ -93,7 +103,8 @@ public func runRVProbe(
     guard run(21), map(&ram, dataIPA, dataPA, 3) else { return 0 }
     bank[32] += 4
     guard run(23, mmio: true), let store = access, store.write, store.width == 4,
-      store.address == 0x400000, store.exit(readGPR: { bank[Int($0)] }).data == 0x1234_5678,
+      store.address == 0x400000,
+      store.exit(readGPR: { bank[Int($0)] }, readFPR: { _ in 0 }).data == 0x1234_5678,
       store.nextPC - bank[32] == 2
     else { return 0 }
     bank[32] = store.nextPC

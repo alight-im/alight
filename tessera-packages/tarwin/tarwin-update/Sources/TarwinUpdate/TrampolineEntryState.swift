@@ -1163,6 +1163,73 @@ public enum SoftRebootTrampolineEntryControl {
       && postedInterrupt == 0 && targetTable == 0 && flag == 0
   }
 
+  /// x64: whether inherited APX extended general-purpose register state is
+  /// neutral.
+  ///
+  /// `extendedRegisterOr` is the scalar OR reduction of architectural
+  /// registers R16 through R31 at the entered kernel's first instruction,
+  /// zero-padded where the complete APX instruction and XSAVE-component
+  /// machine contract does not exist. The ordinary integer-register proof
+  /// ends at R15; APX's extended lanes are additional live thread state.
+  /// Closing their XSAVE component decides only what later context operations
+  /// preserve and does not initialize the physical registers. Zero is the
+  /// architectural initial state of a newly initialized component and the
+  /// unowned handoff.
+  public static func x64APXRegisterStateNeutral(extendedRegisterOr: UInt64) -> Bool {
+    extendedRegisterOr == 0
+  }
+
+  /// x64: whether inherited user-wait and user-monitor control is neutral.
+  ///
+  /// `umwaitControl` is the `IA32_UMWAIT_CONTROL` sample where WAITPKG
+  /// exists, and zero padding where it does not. `ignoreUserMonitor` and
+  /// `monitorMitigation` are the isolated IGN_UMONITOR and MON_UMON_MITG
+  /// samples of `IA32_MCU_OPT_CTRL`; each support word is nonzero exactly
+  /// when architecture enumerates the corresponding control. The wait-control
+  /// word must be zero, the supported ignore control must be one because
+  /// disarmed user monitoring is the fail-closed handoff, and the supported
+  /// mitigation control must be zero because that is the architectural
+  /// default rather than the replaced kernel's cache-flush policy. Unsupported
+  /// controls contribute exact zero padding. Unrelated microcode-option bits
+  /// are platform/machine state outside this proof and are preserved by the
+  /// trampoline rather than sampled here.
+  public static func x64UserWaitControlNeutral(
+    umwaitControl: UInt64,
+    ignoreUserMonitor: UInt64, ignoreUserMonitorSupport: UInt64,
+    monitorMitigation: UInt64, monitorMitigationSupport: UInt64
+  ) -> Bool {
+    umwaitControl == 0
+      && (ignoreUserMonitorSupport == 0
+        ? ignoreUserMonitor == 0 : ignoreUserMonitor == 1)
+      && (monitorMitigationSupport == 0
+        ? monitorMitigation == 0 : monitorMitigation == 0)
+  }
+
+  /// x64: whether inherited ENQCMD process-address-space identity is neutral.
+  ///
+  /// `pasid` is the `IA32_PASID` sample at the entered kernel's first
+  /// instruction where CPUID enumerates ENQCMD, and zero padding where it
+  /// does not. The register's valid bit and twenty identifier bits are live
+  /// per-thread addressing identity, not merely XSAVE frame layout. Zero is
+  /// the architectural initial component state and means no PASID is valid
+  /// until the entered kernel publishes one for a thread it owns.
+  public static func x64PASIDStateNeutral(pasid: UInt64) -> Bool {
+    pasid == 0
+  }
+
+  /// x64: whether inherited MPX supervisor bounds configuration is neutral.
+  ///
+  /// `boundsConfiguration` is the `IA32_BNDCFGS` sample at the entered
+  /// kernel's first instruction where both the MPX instruction mechanism and
+  /// its two user XSAVE components exist, and zero padding where the complete
+  /// architectural contract does not. Enable, preserve and the upper address
+  /// bits naming the supervisor bounds directory are privileged memory-naming
+  /// control. Zero is the architectural reset handoff: the mechanism is
+  /// disabled, preservation is not requested and no directory is named.
+  public static func x64MPXSupervisorControlNeutral(boundsConfiguration: UInt64) -> Bool {
+    boundsConfiguration == 0
+  }
+
   /// x64: whether inherited performance-monitor and statistical-profiling
   /// control is neutral.
   ///

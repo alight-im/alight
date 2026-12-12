@@ -5,15 +5,17 @@ import TarwinSyscall
 public enum ProbeAttachOutcome: Equatable {
   /// The name of the new Probe handle.
   case ok(UInt64)
-  /// A hook family or point that does not exist or do not go together, more
-  /// than 64 maps or one named twice, memory of the caller that cannot be
-  /// read, or an image that is not a canonical probe of this kernel for
-  /// this point with these maps.
+  /// A hook family or point that does not exist or do not go together, an
+  /// authority-handle shape that does not match the hook family, more than
+  /// 64 maps or one named twice, memory of the caller that cannot be read, or
+  /// an image that is not a canonical probe of this kernel for this point
+  /// with these maps.
   case invalidArgument
   case invalidHandle
   case wrongType
-  /// The handle is not the `Probe` resource or lacks a right, or the image
-  /// is not signed by this device's key in the probe role.
+  /// The handle is not the `Probe` resource or lacks a right, a filter's
+  /// second handle is not the `Network` resource or lacks a right, or the
+  /// image is not signed by this device's key in the probe role.
   case accessDenied
   /// The hook point already has a probe, attached or still draining.
   case alreadyExists
@@ -35,15 +37,16 @@ public protocol ProbeAttachContext {
     -> Bool
   mutating func attachProbe(
     resource: UInt64, hook: UInt64, point: UInt64, image: UInt64, imageBytes: UInt64,
-    maps: UInt64, mapCount: UInt64
+    maps: UInt64, mapCount: UInt64, network: UInt64
   ) -> ProbeAttachOutcome
 }
 
-/// The `Probe.attach` system call (Tarwin §27.4): seven words, the `Probe`
+/// The `Probe.attach` system call (Tarwin §27.4): eight words, the `Probe`
 /// resource, the hook family, the hook point, the address and length of
-/// the signed image followed by its detached signature, and the address
-/// and count of the map handle names. The first result word is the new
-/// handle.
+/// the signed image followed by its detached signature, the address
+/// and count of the map handle names, and the filter authority handle. The
+/// eighth word is zero for an observing hook and the `Network` resource for
+/// a packet or endpoint filter. The first result word is the new handle.
 ///
 /// The implementation transaction is claim-first, visibility-last: authority,
 /// authentication, verification, pinning and the exclusive hook claim happen
@@ -56,7 +59,7 @@ public struct ProbeAttachCalls<C: ProbeAttachContext>: CallProvider {
   public init(context: C) { self.context = context }
 
   public func argumentCount(for number: UInt64) -> UInt32? {
-    number == TarwinCall.probeAttach ? 7 : nil
+    number == TarwinCall.probeAttach ? 8 : nil
   }
   public mutating func copyUserWords(
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
@@ -75,7 +78,7 @@ public struct ProbeAttachCalls<C: ProbeAttachContext>: CallProvider {
     guard words.count == Int(count) else { return Self.error(1) }
     let outcome = unsafe context.attachProbe(
       resource: words[0], hook: words[1], point: words[2], image: words[3],
-      imageBytes: words[4], maps: words[5], mapCount: words[6])
+      imageBytes: words[4], maps: words[5], mapCount: words[6], network: words[7])
     switch outcome {
     case .ok(let first): return CallResult(first: first)
     case .invalidArgument: return Self.error(1)

@@ -480,6 +480,54 @@ final class TcpConnectionLifecycleTests: XCTestCase {
     XCTAssertEqual(challenge(at: 102).count, 1)
   }
 
+  func testTimeWaitResetValidationMatchesSynchronizedStates() {
+    func timeWaitHarness() -> ConnectionHarness {
+      let harness = ConnectionHarness(iss: 1_000)
+      establishActiveOpen(harness)
+      _ = harness.capture { emit in
+        XCTAssertTrue(harness.core.close(now: 2, emit: emit))
+      }
+      let finAckBytes = wireSegment(sequence: 5_001, acknowledgment: 1_002, flags: [.ack])
+      _ = withView(finAckBytes) { view in
+        harness.capture { emit in _ = harness.core.input(view, ipMark: nil, now: 3, emit: emit) }
+      }
+      XCTAssertEqual(harness.core.state, .finWait2)
+      let peerFinBytes = wireSegment(sequence: 5_001, acknowledgment: 1_002, flags: [.fin, .ack])
+      _ = withView(peerFinBytes) { view in
+        harness.capture { emit in
+          let events = harness.core.input(view, ipMark: nil, now: 4, emit: emit)
+          XCTAssertTrue(events.peerFinished)
+        }
+      }
+      XCTAssertEqual(harness.core.state, .timeWait)
+      return harness
+    }
+
+    let exact = timeWaitHarness()
+    let exactBytes = wireSegment(sequence: 5_002, acknowledgment: 1_002, flags: [.rst, .ack])
+    let exactAnswer = withView(exactBytes) { view in
+      exact.capture { emit in
+        let events = exact.core.input(view, ipMark: nil, now: 5, emit: emit)
+        XCTAssertTrue(events.resetReceived)
+      }
+    }
+    XCTAssertEqual(exact.core.state, .closed)
+    XCTAssertTrue(exactAnswer.isEmpty)
+
+    let probe = timeWaitHarness()
+    let probeBytes = wireSegment(sequence: 5_003, acknowledgment: 1_002, flags: [.rst, .ack])
+    let challenge = withView(probeBytes) { view in
+      probe.capture { emit in
+        let events = probe.core.input(view, ipMark: nil, now: 5, emit: emit)
+        XCTAssertFalse(events.resetReceived)
+      }
+    }
+    XCTAssertEqual(probe.core.state, .timeWait)
+    XCTAssertEqual(challenge.count, 1)
+    XCTAssertEqual(challenge[0].transmit.sequence, TcpSequenceNumber(1_002))
+    XCTAssertEqual(challenge[0].transmit.acknowledgment, TcpSequenceNumber(5_002))
+  }
+
   func testAcknowledgmentScopeRejectsTooOldBlindData() {
     let harness = ConnectionHarness(iss: 1_000)
     establishActiveOpen(harness, window: 4)

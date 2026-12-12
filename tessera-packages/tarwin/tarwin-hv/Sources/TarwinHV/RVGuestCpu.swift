@@ -123,6 +123,59 @@ extension RVProcessor {
   }
 }
 
+private typealias RVFloatingPointImageWords = (
+  UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+  UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+  UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+  UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+  UInt64, UInt64
+)
+
+private func zeroFloatingPointImage() -> RVFloatingPointImageWords {
+  return (
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0
+  )
+}
+
+extension RVProcessor {
+  /// Read one f-register through the complete architectural image. The public
+  /// register-set surface deliberately has no narrower port, while MMIO must
+  /// never expose a torn or independently ordered partial floating-point
+  /// state. Capturing the 34-word stopped image, patching at most one
+  /// register, and loading that same image back is the atomic composition
+  /// boundary for scalar floating-point device accesses. These helpers are
+  /// for the serialized control path only; they are not an invitation for a
+  /// caller to mutate state behind the vCPU object.
+  mutating func readFloatingRegister(_ index: UInt64) -> UInt64? {
+    guard index < 32 else { return nil }
+    var image = zeroFloatingPointImage()
+    var result: UInt64? = nil
+    withUnsafeMutableBytes(of: &image) { raw in
+      let words = raw.bindMemory(to: UInt64.self)
+      guard words.count == RVVectorState.wordCount, captureVector(into: words) else { return }
+      result = words[Int(index)]
+    }
+    return result
+  }
+
+  mutating func writeFloatingRegister(_ index: UInt64, _ value: UInt64) -> Bool {
+    guard index < 32 else { return false }
+    var image = zeroFloatingPointImage()
+    var written = false
+    withUnsafeMutableBytes(of: &image) { raw in
+      let words = raw.bindMemory(to: UInt64.self)
+      guard words.count == RVVectorState.wordCount, captureVector(into: words) else { return }
+      words[Int(index)] = value
+      written = loadVector(from: UnsafeBufferPointer(words))
+    }
+    return written
+  }
+}
+
 /// Immutable machine facts of one rv64 virtual CPU.
 public struct RVGuestConfiguration: Sendable {
   /// This vCPU's index in the machine.
@@ -687,7 +740,18 @@ public struct RVGuestCpu {
           reason: .exception, address: address, width: 0, write: cause == 23,
           data: cause, registerIndex: 0), length: 0)
     }
-    let record = decoded.exit(readGPR: { register($0) })
+    var floatingStoreData = UInt64(0)
+    if decoded.write && decoded.register >= rvMMIOFloatingRegisterBase {
+      guard decoded.register < rvMMIOFloatingRegisterBase + 32,
+        let word = p.readFloatingRegister(decoded.register - rvMMIOFloatingRegisterBase)
+      else {
+        failed = true
+        return .failed
+      }
+      floatingStoreData = word
+    }
+    let record = decoded.exit(
+      readGPR: { register($0) }, readFPR: { _ in floatingStoreData })
     access = decoded
     let length = decoded.nextPC &- pc
     guard length == 2 || length == 4 else { return .failed }
@@ -878,8 +942,19 @@ public struct RVGuestCpu {
         return .exit(record)
       }
       if let access {
+        var floatingWriteFailed = false
         access.completeLoad(value) { register, word in
-          setRegister(register, word)
+          if register >= rvMMIOFloatingRegisterBase && register < rvMMIOFloatingRegisterBase + 32 {
+            if !p.writeFloatingRegister(register - rvMMIOFloatingRegisterBase, word) {
+              floatingWriteFailed = true
+            }
+          } else {
+            setRegister(register, word)
+          }
+        }
+        guard !floatingWriteFailed else {
+          failed = true
+          return .failed
         }
       } else if let target = systemRegisterTarget {
         setRegister(UInt64(target), value)

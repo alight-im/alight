@@ -6,6 +6,10 @@ public struct ExitRecord {
   public let width: UInt64
   public let write: Bool
   public let data: UInt64
+  /// The architecture-specific register target of the exit. rv64 scalar MMIO
+  /// uses zero through thirty-one for an integer register and
+  /// `rvMMIOFloatingRegisterBase` plus the architectural number for an
+  /// f-register; the byte lanes themselves always travel in `data`.
   public let registerIndex: UInt64
   /// Architectural scalar/string metadata for an x64 port-I/O exit. It is
   /// absent for every other exit kind.

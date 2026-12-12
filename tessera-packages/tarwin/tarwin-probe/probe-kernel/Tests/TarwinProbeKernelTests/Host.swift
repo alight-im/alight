@@ -34,9 +34,12 @@ final class Host: @unchecked Sendable {
   var nextToken: UInt64 = 1
   var sealed: Set<UnsafeMutableRawPointer> = []
   var standing: ProbeImageStanding? = nil
+  var userImageAccesses = 0
+  var imageStandingChecks = 0
   var armedInstructionMeters: UInt64 = 0
   let debug: UnsafePointer<ObjectHeader>
   let probe: UnsafePointer<ObjectHeader>
+  let network: UnsafePointer<ObjectHeader>
 
   private let condition = NSCondition()
   private var ends: [WaitEnd?]
@@ -81,8 +84,10 @@ final class Host: @unchecked Sendable {
     armedInstructionMeters = cpuCount >= 64 ? UInt64.max : (UInt64(1) << UInt64(cpuCount)) - 1
     let debugHeader = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     let probeHeader = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    let networkHeader = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     debug = UnsafePointer(debugHeader)
     probe = UnsafePointer(probeHeader)
+    network = UnsafePointer(networkHeader)
     let jobs = 4
     let events = 8
     func queue() -> UnsafePointer<AddressQueue> {
@@ -121,7 +126,9 @@ final class Host: @unchecked Sendable {
     let slots = slab(ResourceSlot.self, TarwinResourceKind.kindCount)
     slots.initialize(repeating: ResourceSlot())
     resources.initialize(to: ResourceDirectory(slots: slots)!)
-    for (header, kind) in [(debugHeader, TarwinResourceKind.debug), (probeHeader, .probe)] {
+    for (header, kind) in [
+      (debugHeader, TarwinResourceKind.debug), (probeHeader, .probe), (networkHeader, .network),
+    ] {
       header.initialize(
         to: ObjectHeader(
           source: koids.pointee, ownerJob: 1, kind: TarwinKind.resource,
@@ -149,6 +156,7 @@ final class Host: @unchecked Sendable {
         locks: slab(ProbeMapLock.self, pool * 64), cells: cells, images: images)!)
     storage.append(UnsafeMutableRawPointer(mutating: debug))
     storage.append(UnsafeMutableRawPointer(mutating: probe))
+    storage.append(UnsafeMutableRawPointer(mutating: network))
   }
 
   deinit {
@@ -252,7 +260,8 @@ final class Host: @unchecked Sendable {
       return Int(address - Host.userBase)
     }
     func loadUserByte(from address: UInt64) -> UInt8? {
-      index(address, 1).map { UnsafeRawPointer(host.words).load(fromByteOffset: $0, as: UInt8.self) }
+      if address >= Host.userBase + 64 * 8 { host.userImageAccesses += 1 }
+      return index(address, 1).map { UnsafeRawPointer(host.words).load(fromByteOffset: $0, as: UInt8.self) }
     }
     func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool {
       guard let at = index(address, 1) else { return false }
@@ -260,7 +269,8 @@ final class Host: @unchecked Sendable {
       return true
     }
     func loadUserWord(from address: UInt64) -> UInt64? {
-      index(address, 8).map {
+      if address >= Host.userBase + 64 * 8 { host.userImageAccesses += 1 }
+      return index(address, 8).map {
         UnsafeRawPointer(host.words).loadUnaligned(fromByteOffset: $0, as: UInt64.self)
       }
     }
@@ -325,6 +335,7 @@ final class Host: @unchecked Sendable {
     func probeImageStanding(image: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer)
       -> ProbeImageStanding
     {
+      host.imageStandingChecks += 1
       if let standing = host.standing { return standing }
       let sum = image.reduce(UInt8(0)) { $0 &+ $1 }
       return signature.allSatisfy { $0 == sum } ? .authentic : .refused
@@ -409,6 +420,11 @@ struct Client {
   mutating func probeResource() -> UInt64 {
     install(host.probe, rights: TarwinRights.transfer | TarwinRights.inspect)
   }
+  /// The `Network` resource as the network service holds it.
+  mutating func networkResource(inspect: Bool = true) -> UInt64 {
+    install(
+      host.network, rights: inspect ? TarwinRights.transfer | TarwinRights.inspect : TarwinRights.transfer)
+  }
   /// A handle to a new memory object of `bytes` bytes.
   mutating func memory(bytes: Int, rights: UInt64 = TarwinRights.defaultCreated)
     -> (name: UInt64, object: UnsafePointer<ObjectHeader>)
@@ -420,7 +436,7 @@ struct Client {
   /// and the map names placed in the caller's memory.
   mutating func attach(
     resource: UInt64, hook: ProbeHook, point: UInt64, image: [UInt8], maps: [UInt64] = [],
-    length: UInt64? = nil
+    length: UInt64? = nil, network: UInt64 = 0
   ) -> CallResult {
     let mapsAt = Host.userBase
     let imageAt = Host.userBase + 64 * 8
@@ -432,7 +448,7 @@ struct Client {
       TarwinCall.probeAttach,
       [
         resource, UInt64(hook.rawValue), point, imageAt, length ?? UInt64(image.count), mapsAt,
-        UInt64(maps.count),
+        UInt64(maps.count), network,
       ])
   }
   mutating func close(_ name: UInt64, file: StaticString = #filePath, line: UInt = #line) {

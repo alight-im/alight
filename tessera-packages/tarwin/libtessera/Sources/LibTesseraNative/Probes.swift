@@ -3,8 +3,9 @@ import Synchronization
 import TarwinABI
 
 // Tarwin.md section 27: a probe is a signed module attached to a kernel
-// hook. Attaching needs the `Probe` resource, which the trace service and
-// the network service hold, so `Probe.attach` is train-private (EX-003).
+// hook. Attaching needs the `Probe` resource; attaching a packet or endpoint
+// filter also needs the `Network` resource's packet-filter authority, so
+// `Probe.attach` is train-private (EX-003).
 // What a probe reports reaches its service through rings in memory the two
 // share; reading one enters the kernel never (LT-035). A map is a Memory
 // object the service creates and passes to the attach (LT-042).
@@ -154,7 +155,9 @@ public enum ProbeMapLayout {
 
 extension LibTessera {
   /// Attaches a signed probe to the hook point `point` of family `hook`.
-  /// `probe` is the `Probe` resource, held with `Inspect`. `image` is the
+  /// `probe` is the `Probe` resource, held with `Inspect`. For a packet or
+  /// endpoint filter, `network` is the `Network` resource, also held with
+  /// `Inspect`; for every other hook it must be `.invalid`. `image` is the
   /// probe image immediately followed by its detached device signature
   /// (`ProbeLimits.signatureBytes`); the kernel copies it once and checks
   /// the signature over its copy. `maps` are Memory objects, held with
@@ -164,9 +167,11 @@ extension LibTessera {
   /// is attached.
   ///
   /// `InvalidArgument` when the hook point does not exist or is of another
-  /// family, or the image is not a probe of this kernel and train for this
-  /// point with exactly these maps. `AccessDenied` when `probe` is not the
-  /// `Probe` resource or the device key did not sign the image.
+  /// family, when a filter has no network authority handle or another hook
+  /// supplies one, or the image is not a probe of this kernel and train for
+  /// this point with exactly these maps. `AccessDenied` when `probe` is not
+  /// the `Probe` resource, when a filter's `network` is not the `Network`
+  /// resource, or the device key did not sign the image.
   /// `AlreadyExists` while the point has a probe, attached or still
   /// draining. `Busy` when another attach is checking a signature; ask
   /// again. `TooManyHandles` when no probe object or handle is free or the
@@ -176,11 +181,13 @@ extension LibTessera {
   /// is closed.
   public mutating func probeAttach(
     probe: Handle, image: UnsafeRawBufferPointer, hook: ProbeHook, point: UInt64,
-    maps: UnsafeBufferPointer<Handle>
+    maps: UnsafeBufferPointer<Handle>, network: Handle = .invalid
   ) throws(TesseraError) -> Handle {
     // An image is never empty, so a buffer no longer than a signature
     // holds none.
-    guard image.count > ProbeLimits.signatureBytes, point != 0, maps.count <= ProbeLimits.maps
+    let filter = hook == .packetFilter || hook == .endpointFilter
+    guard image.count > ProbeLimits.signatureBytes, point != 0, maps.count <= ProbeLimits.maps,
+      filter == network.isValid
     else { throw TesseraError(.invalidArgument) }
     // A map named twice can never match a manifest, whose maps are distinct
     // objects.
@@ -192,10 +199,10 @@ extension LibTessera {
     }
     return Handle(
       raw: try callWide(
-        TarwinCall.probeAttach, count: 7,
+        TarwinCall.probeAttach, count: 8,
         (
           probe.raw, hook.rawValue, point, address(image.baseAddress), UInt64(image.count),
-          address(maps.baseAddress), UInt64(maps.count), 0, 0, 0, 0, 0
+          address(maps.baseAddress), UInt64(maps.count), network.raw, 0, 0, 0, 0
         )
       ).first)
   }

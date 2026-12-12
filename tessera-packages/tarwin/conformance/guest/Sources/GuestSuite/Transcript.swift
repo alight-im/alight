@@ -202,7 +202,26 @@ public func guestSuiteRun(
   guard let keys = planKeys(plan) else { finish("incomplete") }
   var executed = 0
   for key in keys {
-    guard let found = cases.first(where: { matches(key, $0.key) }) else { continue }
+    // A duplicate inventory entry is ambiguous authority rather than a race
+    // the first registrant wins. It is a failed frame for the planned key,
+    // so the transcript proves inventory corruption instead of selecting one
+    // implementation and silently hiding the other.
+    var found: GuestCase? = nil
+    var registrations = 0
+    for candidate in cases where matches(key, candidate.key) {
+      registrations &+= 1
+      if registrations == 1 { found = candidate }
+    }
+    if registrations > 1 {
+      var context = CaseContext(
+        collection: collection, architecture: guestArchitecture, build: build, key: Array(key),
+        machineProcessors: machineProcessors, actors: actors)
+      context.capture.note("FAILED duplicate guest-case registration")
+      frame(context.key, passed: false, context.capture.bytes)
+      executed &+= 1
+      continue
+    }
+    guard let found else { continue }
     var context = CaseContext(
       collection: collection, architecture: guestArchitecture, build: build, key: Array(key),
       machineProcessors: machineProcessors, actors: actors)
