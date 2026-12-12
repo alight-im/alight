@@ -22,13 +22,19 @@ Implemented pieces:
   rewrite of only unreachable failed-transaction tail sectors, and the bounded,
   mount-bound in-place I/O of committed reserved extents (which remains
   available to a writer fenced by a later failed publication, as TRFS
-  requires);
+  requires). A later mount opens an extent only through the record layer's
+  exact proof that the selected head names it, receiving a fresh mount-bound
+  lease rather than inheriting the dead mount incarnation's capability;
 - authenticated demand reads that validate the backward-reference bound and
   scrub the whole output page on media failure or digest mismatch, so a failed
   read cannot disclose even a prefix;
 - mount-and-generation mutation epochs for writeback state, so forking the
   same digest or reopening after an uncertain flush cannot revive an old
   mutable writer;
+- exact whole-extent advisory discard for a committed reserved extent owned
+  by the active mount, including a writer fenced by a later failed
+  publication, without weakening the rule that snapshot or metadata sectors
+  below the committed high-water mark are never discarded;
 - deterministic power-cut injection before, during or after numbered writes,
   flushes and durable writes, including torn sector prefixes and lost
   completions after a device operation may have reached media.

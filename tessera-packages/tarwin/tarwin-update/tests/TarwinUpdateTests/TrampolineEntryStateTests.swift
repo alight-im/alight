@@ -1628,14 +1628,20 @@ import Testing
   }
 
   /// rv64's unrelated environment and floating-point/vector state survive;
-  /// pointer masking, control-flow enforcement, supervisor user access,
-  /// executable-memory data reads, user endianness, landing-pad expectation
-  /// and the armed double-trap edge are trampoline-owned residue.
+  /// pointer masking, cache-maintenance access, I/O-fence ordering,
+  /// control-flow enforcement, supervisor user access, executable-memory
+  /// data reads, user endianness, landing-pad expectation and the armed
+  /// double-trap edge are trampoline-owned residue.
   @Test func rv64NeutralStateIsExact() {
-    let configuration: UInt64 = 1 | (1 << 4) | (1 << 6)
+    let configuration: UInt64 = (1 << 1) | (1 << 8) | (1 << 34)
     let status: UInt64 = 0x6600  // FS=Dirty and VS=Dirty, as kernel entry establishes.
     #expect(
       SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: configuration, sstatus: status))
+    for control in [UInt64(1), 1 << 4, 1 << 5, 1 << 6, 1 << 7] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.rv64Neutral(
+          senvcfg: configuration | control, sstatus: status))
+    }
     #expect(
       !SoftRebootTrampolineEntryControl.rv64Neutral(
         senvcfg: configuration | 0x4, sstatus: status))

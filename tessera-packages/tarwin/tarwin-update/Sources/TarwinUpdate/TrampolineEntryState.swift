@@ -1938,10 +1938,17 @@ public enum SoftRebootTrampolineEntryControl {
   /// the CPU bring-up order of §6.7. `senvcfg.PMM` (bits 33 and 32) is the
   /// user pointer-masking mode Tarwin never enables: inherited masking would
   /// make user/kernel address-half proofs mean something other than the
-  /// architectural addresses the new kernel validated. `sstatus.SUM` (bit
-  /// 18) is supervisor access to user memory, the same class of replaced
-  /// access policy as aarch64 PAN and x64 SMAP; only a user-copy primitive
-  /// may open it after the entered kernel installs its own state.
+  /// architectural addresses the new kernel validated. `senvcfg.CBIE`
+  /// (bits 5 and 4), `CBCFE` (bit 6) and `CBZE` (bit 7) are user cache-block
+  /// invalidate, clean/flush and zero access policy. Any nonzero value is
+  /// the replaced kernel still exposing cache-maintenance instructions to a
+  /// user population the entered kernel has not admitted. `senvcfg.FIOM`
+  /// (bit 0) is the user-mode I/O-fence memory-ordering interpretation;
+  /// it likewise cannot be inherited as dormant user device-access policy.
+  /// `sstatus.SUM` (bit 18) is supervisor access to user memory, the same
+  /// class of replaced access policy as aarch64 PAN and x64 SMAP; only
+  /// a user-copy primitive may open it after the entered kernel installs its
+  /// own state.
   /// `sstatus.MXR` (bit 19) changes execute-only memory into readable data
   /// memory, `sstatus.UBE` (bit 6) changes user memory endianness away from
   /// Tarwin's fixed little-endian rv64 contract where implemented.
@@ -1952,8 +1959,9 @@ public enum SoftRebootTrampolineEntryControl {
   /// republishes landing pads. A surviving SDT would instead make the first
   /// trap escalate to machine mode as a double trap rather than reach the
   /// replacement kernel's trap composition. Every one of those access,
-  /// endianness, control-flow and trap-critical controls must be clear at
-  /// the first entered instruction.
+  /// endianness, cache-maintenance access, memory-ordering, control-flow
+  /// and trap-critical controls must be clear at the first entered
+  /// instruction.
   ///
   /// The two `sstatus` vector-state fields are exact boot state rather than
   /// zero residue: FS and VS must both be Dirty (the mask `0x6600`) at
@@ -1965,7 +1973,7 @@ public enum SoftRebootTrampolineEntryControl {
   /// outside this predicate because they are architectural mode or transient
   /// state owned elsewhere.
   public static func rv64Neutral(senvcfg: UInt64, sstatus: UInt64) -> Bool {
-    senvcfg & (0xc | 0x3_0000_0000) == 0 && sstatus & 0x18c0040 == 0
+    senvcfg & (0xfd | 0x3_0000_0000) == 0 && sstatus & 0x18c0040 == 0
       && sstatus & 0x6600 == 0x6600
   }
 

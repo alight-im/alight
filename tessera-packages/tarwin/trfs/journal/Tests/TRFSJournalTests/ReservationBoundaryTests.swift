@@ -110,6 +110,113 @@ final class TRFSJournalReservationBoundaryTests: XCTestCase {
     }
   }
 
+  func testRemountOpensOnlyACommittedRecordedExtentUnderAFreshMount() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 10)
+      var committer = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 7)!
+      XCTAssertTrue(unsafe committer.formatBlank())
+      XCTAssertTrue(committer.beginTransaction())
+      let created = committer.reserveExtent(sectors: 2)!
+      XCTAssertTrue(unsafe committer.commit(head: .empty))
+
+      let rebooted = media.reboot()
+      var remounted = unsafe TRFSJournalCommitter(media: rebooted, scratch: scratch, mount: 8)!
+      guard case .selected(let anchor) = unsafe remounted.recover() else {
+        return XCTFail("committed extent volume did not recover")
+      }
+      XCTAssertEqual(anchor.firstUnused, 4)
+
+      // The journal does not interpret namespace records. A negative record
+      // proof keeps the extent closed, including the fork case where committed
+      // sectors are outside allocation but the selected head does not name them.
+      XCTAssertNil(remounted.openReservedExtent(
+        first: created.first, sectors: created.sectors, recordedInHead: { _, _ in false }))
+
+      var proofCalls = 0
+      let opened = remounted.openReservedExtent(
+        first: created.first, sectors: created.sectors,
+        recordedInHead: { first, count in
+          proofCalls += 1
+          return first == created.first && count == created.sectors
+        })
+      XCTAssertEqual(proofCalls, 1)
+      XCTAssertEqual(opened, TRFSJournalExtentLease(first: 2, sectors: 2, mount: 8))
+
+      sectorBytes(88).withUnsafeBytes { input in
+        XCTAssertFalse(unsafe remounted.writeReservedSector(2, lease: created, from: input))
+        XCTAssertTrue(unsafe remounted.writeReservedSector(2, lease: opened!, from: input))
+      }
+      XCTAssertTrue(remounted.discardReservedExtent(opened!))
+      XCTAssertEqual(rebooted.discards.count, 1)
+      XCTAssertEqual(rebooted.discards[0].0, 2)
+      XCTAssertEqual(rebooted.discards[0].1, 2)
+
+      // Caller proof cannot widen the journal-owned storage admission:
+      // malformed, high-water-crossing and uncommitted-tail shapes remain
+      // closed. Whether exact extent coordinates are recorded is the proof
+      // callback's half of the boundary.
+      for shape in [(UInt64(0), UInt64(2)), (2, 3), (4, 1)] {
+        XCTAssertNil(remounted.openReservedExtent(
+          first: shape.0, sectors: shape.1, recordedInHead: { _, _ in true }),
+          "shape \(shape) opened without committed whole-extent bounds")
+      }
+    }
+  }
+
+  func testReservedExtentDiscardIsExactMountBoundAndSurvivesWriterFencing() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 8)
+      var committer = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 7)!
+      XCTAssertTrue(unsafe committer.formatBlank())
+      media.discards.removeAll()
+
+      XCTAssertTrue(committer.beginTransaction())
+      let lease = committer.reserveExtent(sectors: 2)!
+      XCTAssertEqual(lease, TRFSJournalExtentLease(first: 2, sectors: 2, mount: 7))
+
+      // Before publication the reservation is only uncommitted tail space:
+      // no device discard may describe it as a boot-scoped committed extent.
+      XCTAssertFalse(committer.discardReservedExtent(lease))
+      XCTAssertEqual(media.discards.count, 0)
+      XCTAssertTrue(unsafe committer.commit(head: .empty))
+
+      XCTAssertFalse(committer.discardReservedExtent(
+        TRFSJournalExtentLease(first: 2, sectors: 2, mount: 8)))
+      XCTAssertFalse(committer.discardReservedExtent(
+        TRFSJournalExtentLease(first: 1, sectors: 2, mount: 7)))
+      XCTAssertFalse(committer.discardReservedExtent(
+        TRFSJournalExtentLease(first: 2, sectors: 0, mount: 7)))
+      XCTAssertFalse(committer.discardReservedExtent(
+        TRFSJournalExtentLease(first: 4, sectors: 2, mount: 7)))
+      XCTAssertEqual(media.discards.count, 0)
+
+      XCTAssertTrue(committer.discardReservedExtent(lease))
+      XCTAssertEqual(media.discards.count, 1)
+      XCTAssertEqual(media.discards[0].0, 2)
+      XCTAssertEqual(media.discards[0].1, 2)
+
+      // Fencing stops publication, not access to the already committed lease.
+      // The device command remains exact rather than becoming a general write
+      // or discard authority below the high-water mark.
+      media.durableWritesThenFails = true
+      XCTAssertTrue(committer.beginTransaction())
+      XCTAssertFalse(unsafe committer.commit(head: .empty))
+      XCTAssertTrue(committer.fenced)
+      XCTAssertTrue(committer.discardReservedExtent(lease))
+      XCTAssertEqual(media.discards.count, 2)
+      XCTAssertEqual(media.discards[1].0, 2)
+      XCTAssertEqual(media.discards[1].1, 2)
+
+      let rebooted = media.reboot()
+      var remounted = unsafe TRFSJournalCommitter(media: rebooted, scratch: scratch, mount: 8)!
+      guard case .selected = unsafe remounted.recover() else {
+        return XCTFail("fenced extent volume did not recover")
+      }
+      XCTAssertFalse(remounted.discardReservedExtent(lease))
+      XCTAssertEqual(rebooted.discards.count, 0)
+    }
+  }
+
   func testUncertainFlushCompletionFencesEvenThoughDataReachedStableStorage() {
     withScratch { scratch in
       let media = MemoryMedia(sectors: 8)

@@ -23,9 +23,11 @@ import Testing
     "attach:hit:completed:true", "attach:hit:completed:false",
     // Helpers: every kind of wrong argument faults and fails the hit.
     "elements:refused:map", "elements:refused:width", "elements:refused:element",
-    "elements:refused:offset", "elements:refused:cpu", "helpers:cpu-outside-table",
+    "elements:refused:offset", "elements:refused:cpu", "elements:filter-load:served",
+    "elements:filter-store-faulted", "helpers:cpu-outside-table",
     "helpers:hit:clean", "helpers:hit:faulted", "hash:insert:added", "hash:insert:replaced",
-    "hash:insert:full:true", "hash:erase:true", "hash:erase:false", "hash:refused:map",
+    "hash:insert:full:true", "hash:erase:true", "hash:erase:false", "hash:filter-lookup:true",
+    "hash:refused:map",
     "hash:refused:filter", "ring:emit:written:true", "ring:emit:dropped:full",
     "ring:emit:dropped:hostile", "ring:emit:refused:words", "ring:emit:refused:map",
     "ring:emit:refused:filter", "ring:step:progress", "ring:step:empty",

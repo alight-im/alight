@@ -373,9 +373,9 @@ drivers/virtio/Sources/VirtioBlockService" ;;
         -c "$here/boot/loader-fixture.S" -o "$dir/loader-fixture.o"
     probe_image tally scheduler "$here/probes/tally.swift" \
         --map array:64:8 --map percpu:8:8 --map hash:64:24 --map ring:64:24
-    probe_image guard packet "$here/probes/guard.swift"
+    probe_image guard packet "$here/probes/guard.swift" --map array:4:8
     probe_image route packet "$here/probes/route.swift"
-    probe_image deliver endpoint "$here/probes/deliver.swift"
+    probe_image deliver endpoint "$here/probes/deliver.swift" --map hash:8:24
     probe_image trivial tracepoint "$here/probes/trivial.swift"
     probe_image wide scheduler "$here/probes/wide.swift" \
         --map ring:64:9 --map ring:64:256

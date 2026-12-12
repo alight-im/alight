@@ -815,8 +815,10 @@ func busyWait(nanoseconds wait: UInt64) {
         privilege: .supervisor, satp: probe_evidence(2), sstatus: probe_evidence(3),
         a0: probe_evidence(0), a1: probe_evidence(1), bootHartID: state(.bootProcessor),
         tbibPhysical: block))
-      // senvcfg bits 33...32 (PMM), 3 (SSE) and 2 (LPE), together with
-      // sstatus.UBE/SUM/MXR/SPELP/SDT, are the pointer-masking, control-flow,
+      // senvcfg bits 33...32 (PMM), 7 (CBZE), 6 (CBCFE), 5...4 (CBIE),
+      // 3 (SSE), 2 (LPE) and 0 (FIOM), together with
+      // sstatus.UBE/SUM/MXR/SPELP/SDT, are the pointer-masking,
+      // cache-maintenance access, I/O-fence ordering, control-flow,
       // supervisor user-access, executable-read, endianness and trap-edge
       // state the reserved trampoline must leave clear.
       && SoftRebootTrampolineEntryControl.rv64Neutral(

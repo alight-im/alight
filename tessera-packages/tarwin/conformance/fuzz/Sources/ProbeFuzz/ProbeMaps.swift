@@ -132,6 +132,15 @@ extension ProbeFuzz {
     }
     var model = [UInt8](repeating: 0, count: size)
     evaluation.require(storage.snapshot() == storage.expected(model), "map-not-zeroed")
+    // The service that owns the Memory object may fill lookup state before or
+    // while a probe uses it. Give every element nonzero content after proving
+    // adoption zeroed the object, so a filter's read is checked against real
+    // data rather than accidentally passing on an all-zero map.
+    for index in 0..<size {
+      let byte = UInt8(truncatingIfNeeded: index &* 37 &+ 11)
+      storage.region[index] = byte
+      model[index] = byte
+    }
     let pinned = Pinned(map)
     let lock = Pinned(ProbeMapLock())
     guard
@@ -155,7 +164,10 @@ extension ProbeFuzz {
         let shaped =
           mapIndex == 0 && [1, 2, 4, 8].contains(width) && element < capacity
           && offset < elementSize && width <= elementSize - offset && (!perCPU || cpu < cpus)
-        let valid = shaped && writesMaps(hook)
+        // Reading is not one of section 27.3's mutating effects: every hook,
+        // including both filters, reads its declared array or per-CPU array.
+        // Only stores are confined to observing hooks.
+        let valid = shaped && (!stores || writesMaps(hook))
         let at = shaped ? Int(((perCPU ? cpu : 0) * capacity + element) * elementSize + offset) : 0
         let before = frame.pointee.faults
         var loaded: UInt64 = 0
@@ -174,13 +186,14 @@ extension ProbeFuzz {
           evaluation.require(!faulted, "valid-map-access-faulted")
           evaluation.require(stores || loaded == little(model, at, Int(width)), "map-load-differs")
           evaluation.edge("elements:\(stores ? "store" : "load"):\(width):\(perCPU)")
-        } else if shaped && !stores {
-          // A filter reads no map under section 27.3's effects; whether the
-          // read is a fault or a served value, it is the stored value.
-          evaluation.require(faulted ? loaded == 0 : loaded == little(model, at, Int(width)), "map-load-differs")
-          evaluation.edge("elements:filter-load:\(faulted)")
+          if !stores && !writesMaps(hook) {
+            evaluation.edge("elements:filter-load:served")
+          }
         } else {
-          evaluation.require(faulted && loaded == 0, "invalid-map-access-served")
+          evaluation.require(faulted && (stores || loaded == 0), "invalid-map-access-served")
+          if shaped && stores && !writesMaps(hook) {
+            evaluation.edge("elements:filter-store-faulted")
+          }
           let reason =
             !shaped
             ? (mapIndex != 0
@@ -259,6 +272,17 @@ extension ProbeFuzz {
       return evaluation
     }
     var model: [UInt64: UInt64] = [:]
+    // A filter's lookup table is useful because its owner filled it outside
+    // the probe hit. Populate one recurrent key through the map-owner side
+    // before the hit; operation key 5 below then distinguishes a served
+    // filter read from a mutation that accidentally became visible.
+    let ownerKey = UInt64(5) &* 0x9e37_79b9_7f4a_7c15
+    let ownerValue: UInt64 = 0x5eed_0000_0000_0005
+    let ownerInsert = pinned.pointer.pointee.operate(
+      hook: .tracepoint, key: ownerKey, value: ownerValue,
+      hash: probeKeyedHash(ownerKey, key: key), operation: .insert)
+    evaluation.require(ownerInsert.status == .inserted, "hash-update-refused")
+    if ownerInsert.status == .inserted { model[ownerKey] = ownerValue }
     let window = Int(min(capacity, 64))
     let operations = Int(bytes.u8())
     let hit = harness.hit(hook: hook, cpu: 1, returning: 0) { frame in
@@ -272,10 +296,14 @@ extension ProbeFuzz {
         let probeKey =
           selected < 200 ? UInt64(selected) &* 0x9e37_79b9_7f4a_7c15 : boundaries[Int(selected) % boundaries.count]
         let value = UInt64(bytes.u8()) << 56 | UInt64(step)
-        let valid = mapIndex == 0 && writesMaps(hook)
+        let operation = kind % 3
+        // Lookup is read-only and is therefore valid at every hook, including
+        // the filters. Insert and erase remain mutating operations of the
+        // observing hooks alone.
+        let valid = mapIndex == 0 && (operation == 0 || writesMaps(hook))
         let before = frame.pointee.faults
         let reply: UInt64
-        switch kind % 3 {
+        switch operation {
         case 0: reply = frame.pointee.hashLookup(mapIndex, probeKey, ~value)
         case 1: reply = frame.pointee.hashInsert(mapIndex, probeKey, value)
         default: reply = frame.pointee.hashErase(mapIndex, probeKey)
@@ -287,10 +315,13 @@ extension ProbeFuzz {
           continue
         }
         evaluation.require(!faulted, "valid-map-access-faulted")
-        switch kind % 3 {
+        switch operation {
         case 0:
           evaluation.require(reply == model[probeKey] ?? ~value, "hash-lookup-differs")
           evaluation.edge("hash:lookup:\(model[probeKey] != nil)")
+          if !writesMaps(hook) {
+            evaluation.edge("hash:filter-lookup:\(model[probeKey] != nil)")
+          }
         case 1:
           if reply == 1 {
             evaluation.edge("hash:insert:\(model[probeKey] != nil ? "replaced" : "added")")
@@ -334,11 +365,10 @@ extension ProbeFuzz {
       }
     }
     evaluation.require(canonical && pinned.pointer.pointee.canonicallyEncoded(), "hash-not-canonical")
-    if writesMaps(hook) {
-      evaluation.require(stored == model && !duplicate, "hash-lookup-differs")
-    } else {
-      evaluation.require(stored.isEmpty && !image[band..<(band + size)].contains { $0 != 0 }, "filter-hook-touched-map")
-    }
+    // Reads leave no representation of their own. Whatever the hook, the
+    // canonical table is exactly the owner/model mutation history: a filter's
+    // failed insert or erase neither adds nor removes an entry.
+    evaluation.require(stored == model && !duplicate, writesMaps(hook) ? "hash-lookup-differs" : "filter-hook-touched-map")
     evaluation.outcome = "hash:\(evaluation.failures.isEmpty ? "held" : "broken")"
     evaluation.edge("outcome:hash")
     evaluation.edge("hash:fill:\(model.count * 4 / Int(capacity))")

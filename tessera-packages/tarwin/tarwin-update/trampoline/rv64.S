@@ -8,8 +8,9 @@
  * in the kernel entry state of section 6.6: S-mode, satp = 0, interrupts
  * disabled, a0 = hart identifier, a1 = physical address of the boot
  * information block.  Trap-vector, supervisor-scratch, interrupt-enable,
- * control-flow, hypervisor, state-enable, memory-access/endianness and
- * supervisor-access control of the kernel being replaced is neutralized
+ * control-flow, hypervisor, state-enable, memory-access/endianness,
+ * cache-maintenance/I/O-fence and supervisor-access control of the kernel
+ * being replaced is neutralized
  * before the branch, scalar floating-point and vector lane state is erased,
  * the FS/VS fields are restored to tarboot's exact eager Dirty handoff, and
  * the branch history and return-stack predictions trained before the jump
@@ -50,30 +51,36 @@ tarwin_soft_reboot_trampoline:
      * timer source by quiesce. */
     csrw stvec, zero
     csrw sscratch, zero
-    /* senvcfg bits 33...32 (PMM), 3 (SSE) and 2 (LPE) are the user
-     * pointer-masking and supervisor control-flow enables of the kernel being
-     * replaced.  sstatus.SUM is its supervisor access to user memory, MXR its
-     * permission to read executable memory as data, UBE its user-memory
-     * endianness policy, SPELP its dormant expected-landing-pad state and
-     * SDT its armed double-trap edge.  Clear them before the jump: the
-     * entered kernel proves pointer masking disabled and enables and proves
-     * its own access, endianness and Zicfiss/Zicfilp state before kernel
-     * code runs.  A call made with the old control-flow state would push
-     * onto the old kernel's shadow stack, while inherited SUM, MXR, UBE or
-     * PMM would change the meaning of the first user-memory access,
-     * instruction data read or address proof.  A nonzero SPELP is not made
-     * inert by clearing LPE: it is the replaced kernel's expectation state
-     * and becomes live again when the entered kernel republishes landing
-     * pads.  A nonzero SDT is worse than an inert residue: the first trap of
-     * the replacement kernel would escalate as a machine-mode double trap
-     * instead of reaching the trap composition that kernel publishes.
-     * Tarwin's rv64 profile is little-endian and makes the CSR and
-     * control-flow mechanisms mandatory; PMM and UBE are WARL, and writing
-     * zero is architecturally legal whether or not the machine implements
-     * the wider mode. */
+    /* senvcfg bits 33...32 (PMM), 7 (CBZE), 6 (CBCFE), 5...4 (CBIE),
+     * 3 (SSE), 2 (LPE) and 0 (FIOM) are the user pointer-masking,
+     * cache-maintenance access, control-flow and memory-ordering enables of
+     * the kernel being replaced.  sstatus.SUM is its supervisor access to
+     * user memory, MXR its permission to read executable memory as data,
+     * UBE its user-memory endianness policy, SPELP its dormant
+     * expected-landing-pad state and SDT its armed double-trap edge.  Clear
+     * them before the jump: the entered kernel proves pointer masking and
+     * cache-maintenance access disabled, and enables and proves its own
+     * access, endianness and Zicfiss/Zicfilp state before kernel code runs.
+     * A call made with the old control-flow state would push onto the old
+     * kernel's shadow stack, while inherited SUM, MXR, UBE or PMM would
+     * change the meaning of the first user-memory access, instruction data
+     * read or address proof.  An inherited nonzero CBIE/CBCFE/CBZE grant
+     * would expose cache block invalidate, clean/flush or zero instructions
+     * to a user population the entered kernel has not admitted, and FIOM
+     * would make later user-mode I/O fence ordering obey the old kernel's
+     * memory-ordering policy.  A nonzero SPELP is not made inert by
+     * clearing LPE: it is the replaced kernel's expectation state and
+     * becomes live again when the entered kernel republishes
+     * landing pads.  A nonzero SDT is worse than an inert residue: the
+     * first trap of the replacement kernel would escalate as a machine-mode
+     * double trap instead of reaching the trap composition that kernel
+     * publishes.  Tarwin's rv64 profile is little-endian and makes the CSR
+     * and control-flow mechanisms mandatory; PMM, UBE and the cache-access
+     * fields are WARL, and writing zero is architecturally legal whether or
+     * not the machine implements the wider mode or instruction group. */
     li t3, 0x18c0040              /* UBE, SUM, MXR, SPELP and SDT */
     csrc sstatus, t3
-    li t3, 0x30000000c
+    li t3, 0x3000000fd            /* PMM, CBZE/CBCFE/CBIE, SSE, LPE and FIOM */
     csrc senvcfg, t3
     /* sstatus.FS and VS are exact boot state rather than residue to erase:
      * tarboot hands a kernel to its entry with both fields Dirty, making

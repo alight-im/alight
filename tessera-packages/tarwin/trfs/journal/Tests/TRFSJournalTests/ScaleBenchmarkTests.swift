@@ -87,6 +87,35 @@ final class TRFSJournalScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large, small * 20 + 10_000_000)
   }
 
+  func testReservedExtentOpenCostDoesNotGrowWithExtentOrHistory() {
+    func measure(extent: UInt64, highWater: UInt64) -> UInt64 {
+      let sectors = TRFSJournalCommittedSectors(
+        volumeSectors: 20_000_000, highWater: highWater)!
+      var opened = 0
+      let start = ContinuousClock.now
+      for _ in 0..<100_000 {
+        if sectors.openReservedExtent(
+          first: 2, sectors: extent, mount: 1, recordedInHead: { _, _ in true }) != nil
+        {
+          opened += 1
+        }
+      }
+      let elapsed = ContinuousClock.now - start
+      print(
+        "TRFS reserved-extent open at extent \(extent), high-water \(highWater): "
+          + "\(elapsed) for \(opened) openings")
+      XCTAssertEqual(opened, 100_000)
+      return UInt64(
+        elapsed.components.seconds * 1_000_000_000
+          + elapsed.components.attoseconds / 1_000_000_000)
+    }
+
+    let small = measure(extent: 1, highWater: 3)
+    let large = measure(extent: 100_000, highWater: 15_000_000)
+    print("TRFS reserved-extent open nanoseconds: small \(small), large \(large)")
+    XCTAssertLessThan(large, small * 20 + 10_000_000)
+  }
+
   func testReservedSlotIOCostDoesNotGrowWithExtentOrHistory() {
     func measure(extent: UInt64, history: UInt64) -> UInt64 {
       let volumeSectors = UInt64(20_000_000)

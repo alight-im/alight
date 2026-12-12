@@ -170,6 +170,23 @@ public struct TRFSJournalCommitter<M: TRFSJournalMedia> {
     return lease
   }
 
+  /// Open a committed reserved extent recorded by the current head and bind
+  /// it to this mount incarnation. `recordedInHead` is the record layer's
+  /// exact proof that the selected committed head names `first` and `count`
+  /// as one extent; the journal checks only the storage-ordering facts it
+  /// owns. This is how a later boot uses a previous boot's swap extent without
+  /// inheriting the dead mount's lease or opening uncommitted tail space. A
+  /// forked head that does not record the extent leaves it closed while its
+  /// sectors remain permanently outside ordinary allocation.
+  public func openReservedExtent(
+    first: UInt64,
+    sectors count: UInt64,
+    recordedInHead: (UInt64, UInt64) -> Bool
+  ) -> TRFSJournalExtentLease? {
+    sectors.openReservedExtent(
+      first: first, sectors: count, mount: mount, recordedInHead: recordedInHead)
+  }
+
   /// Read one sector of a committed reserved extent for this mount
   /// incarnation. Extent contents are outside every snapshot, so this read is
   /// intentionally outside the transaction protocol; the caller is responsible
@@ -203,6 +220,20 @@ public struct TRFSJournalCommitter<M: TRFSJournalMedia> {
       unsafe bytes.baseAddress != nil
     else { return false }
     return unsafe media.writeSector(sector, from: bytes)
+  }
+
+  /// Tell the device that one committed reserved extent holds nothing this
+  /// mount still needs. This is the boot-scoped discard a swap extent uses
+  /// before its first frame: exact whole extent bounds, the active mount's
+  /// lease and advisory media semantics. Like reserved-sector mutation it is
+  /// deliberately still available to a fenced writer, because the lease stays
+  /// committed allocation and no later writer can receive those sectors. A
+  /// false answer is either admission failure or the media declining the
+  /// advisory command; neither changes the extent's logical reservation.
+  @discardableResult
+  public func discardReservedExtent(_ lease: TRFSJournalExtentLease) -> Bool {
+    guard sectors.admitsReservedDiscard(lease, mount: mount) else { return false }
+    return media.discard(lease.first, count: lease.sectors)
   }
 
   /// Rewind an unpublished transaction. This is not deallocation of committed

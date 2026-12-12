@@ -64,10 +64,11 @@ _start:
     csrr t1, sstatus
     sd t1, 24(t0)
     /* The environment configuration the entered kernel inherited; bits
-     * 33...32 (PMM), 3 (SSE) and 2 (LPE) must be clear after the reserved
-     * trampoline, as must sstatus.UBE, SUM, MXR, SPELP and SDT in the sample
-     * above.  The same sample must carry FS and VS Dirty, tarboot's eager
-     * vector boot contract. */
+     * 33...32 (PMM), 7 (CBZE), 6 (CBCFE), 5...4 (CBIE), 3 (SSE), 2 (LPE)
+     * and 0 (FIOM) must be clear after the reserved trampoline, as must
+     * sstatus.UBE, SUM, MXR, SPELP and SDT in the sample above.  The same
+     * sample must carry FS and VS Dirty, tarboot's eager vector boot
+     * contract. */
     csrr t1, senvcfg
     sd t1, 32(t0)
     /* The hypervisor controls the entered kernel inherited.  These are
@@ -333,11 +334,13 @@ address_of probe_train, probe_train_table
  * clearable register is poisoned. The wrapper first opens supervisor
  * user-memory access, executable-memory data reads, user big-endian mode,
  * expected-landing-pad state and the double-trap edge where each WARL
- * control is writable, requests the PMM mode that masks sixteen bits and
- * poisons the hypervisor and state-enable controls with architecturally
- * writable nonzero state, so the entered kernel's clear or exact-baseline
- * evidence is positive where each WARL field is implemented rather than
- * observation of reset state.
+ * control is writable, requests the PMM mode that masks sixteen bits,
+ * grants every user cache-maintenance operation and selects the nonzero
+ * I/O-fence ordering control where each field is implemented, and poisons
+ * the hypervisor and state-enable controls with architecturally writable
+ * nonzero state, so the entered kernel's clear or exact-baseline evidence
+ * is positive where each WARL field is implemented rather than observation
+ * of reset state.
  * Apart from the machine-state evidence words written through a5, it uses
  * no memory and never returns, so poisoning sp cannot corrupt the kernel
  * that made the jump. */
@@ -359,8 +362,8 @@ function probe_enter_trampoline
     csrs sstatus, t1
     li t1, 0x6600
     csrc sstatus, t1                /* FS/VS off: positive lazy-state residue */
-    li t1, 0x300000000
-    csrs senvcfg, t1                /* PMM = 11 where implemented */
+    li t1, 0x3000000f1            /* PMM=11, cache access and FIOM */
+    csrs senvcfg, t1
     li t1, 0x2007010e0             /* VSXL=2 with trap/access/SPV residue */
     csrw hstatus, t1
     li t1, 0x9000100000000000      /* Sv48x4 with VMID 1 */

@@ -82,6 +82,28 @@ public struct TRFSJournalCommittedSectors {
     return lease
   }
 
+  /// Open a reserved extent recorded by the committed head for a fresh mount
+  /// incarnation. The journal does not interpret namespace records: as with
+  /// head verification in recovery, the record layer supplies the exact
+  /// proof callback. This routine still contributes the storage-ordering
+  /// half of admission — well-formed nonzero bounds wholly below the
+  /// committed high-water mark — before binding those bounds to `mount`.
+  /// That admission is constant-time; the cost of authenticating the record
+  /// proof belongs to the record layer's index, not this arithmetic. A
+  /// forked head that does not name the extent must therefore keep it
+  /// closed even though its sectors remain committed allocation forever.
+  public func openReservedExtent(
+    first: UInt64,
+    sectors count: UInt64,
+    mount: UInt64,
+    recordedInHead: (UInt64, UInt64) -> Bool
+  ) -> TRFSJournalExtentLease? {
+    let lease = TRFSJournalExtentLease(first: first, sectors: count, mount: mount)
+    guard lease.wellFormed, lease.end <= highWater, recordedInHead(first, count)
+    else { return nil }
+    return lease
+  }
+
   /// The proposed high-water mark of the open transaction. Publication uses
   /// this value in the anchor; nothing below the current committed highWater
   /// is ever part of the proposal.
@@ -153,6 +175,19 @@ public struct TRFSJournalCommittedSectors {
     _ sector: UInt64, lease: TRFSJournalExtentLease, mount: UInt64
   ) -> Bool {
     admitsReservedAccess(sector, lease: lease, mount: mount)
+  }
+
+  /// Whether the whole committed reserved extent may be discarded for this
+  /// mount. The range is below the committed high-water mark by construction,
+  /// so the general discard rule cannot express it. Its sectors are outside
+  /// every snapshot and the discard is only the boot-scoped statement that
+  /// their previous contents mean nothing to this mount; the lease remains
+  /// committed allocation either way. The lease is the caller's evidence of
+  /// the extent's exact coordinates; whole-lease admission keeps an advisory
+  /// device command confined to that evidence rather than widening it toward
+  /// metadata, file data or the uncommitted tail.
+  public func admitsReservedDiscard(_ lease: TRFSJournalExtentLease, mount: UInt64) -> Bool {
+    lease.wellFormed && lease.mount == mount && lease.end <= highWater
   }
 
   /// The generic overwrite rule used by media composition before an in-place

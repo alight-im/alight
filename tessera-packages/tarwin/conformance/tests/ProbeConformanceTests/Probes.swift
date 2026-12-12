@@ -485,3 +485,85 @@ private func probeHitIs(_ actual: ProbeHitResult, _ expected: ProbeHitResult) ->
     #expect(Bool(false), "mark encoding did not round-trip")
   }
 }
+
+@Test func filterProbesReadArrayMapsExactlyButCannotStore() {
+  // PR-053 resolves section 27.3's effect column as a limit on mutation,
+  // not on inspection: a packet or endpoint filter reads the lookup arrays
+  // its manifest declares, while only observing hooks may store to them.
+  var backing = [UInt8](repeating: 0, count: 32)
+  backing.withUnsafeMutableBytes { memory in
+    let shape = ProbeMapShape(kind: .arrayMap, capacity: 4, elementSize: 8)
+    guard var map = ProbeElementMap(shape: shape, cpus: 1, byteQuota: 32, slots: memory) else {
+      Issue.record("valid array map backing was refused")
+      return
+    }
+    #expect(memory.allSatisfy { $0 == 0 })
+    for index in memory.indices {
+      memory[index] = UInt8(truncatingIfNeeded: 31 &+ index &* 5)
+    }
+
+    for hook in [ProbeHook.packet, .endpoint] {
+      var output: [UInt8] = []
+      let loaded = map.load(
+        hook: hook, cpu: 0, index: 2, elementOffset: 1, width: 4,
+        write: { _, byte in output.append(byte) })
+      #expect(loaded)
+      #expect(output == Array(memory[17..<21]))
+
+      let before = Array(memory)
+      var callbacks = 0
+      let stored = map.store(
+        hook: hook, cpu: 0, index: 2, elementOffset: 1, width: 4,
+        read: { _ in
+          callbacks += 1
+          return 0xff
+        })
+      #expect(!stored)
+      // Validation precedes even the first input byte: a forbidden filter
+      // store is no partial mutation and no hidden side effect.
+      #expect(callbacks == 0)
+      #expect(Array(memory) == before)
+    }
+
+    let observingStore = map.store(
+      hook: .tracepoint, cpu: 0, index: 2, elementOffset: 1, width: 4,
+      read: { _ in 0x77 })
+    #expect(observingStore)
+    #expect(memory[17] == 0x77 && memory[20] == 0x77)
+  }
+}
+
+@Test func filterProbesReadHashMapsExactlyButCannotMutate() {
+  // The hash table is the network service's lookup object: filter reads are
+  // exact, bounded and read-only, but insert and erase stay observing-hook
+  // mutations even when their arguments are otherwise perfectly valid.
+  var backing = [UInt8](repeating: 0, count: 5 * 24)
+  backing.withUnsafeMutableBytes { memory in
+    guard var map = ProbeHashMap(capacity: 5, byteQuota: UInt64(memory.count), slots: memory) else {
+      Issue.record("valid hash-table backing was refused")
+      return
+    }
+    let inserted = map.operate(hook: .tracepoint, key: 41, value: 901, hash: 2, operation: .insert)
+    #expect(inserted.status == .inserted)
+
+    for hook in [ProbeHook.packet, .endpoint] {
+      let found = map.operate(hook: hook, key: 41, value: 0, hash: 2, operation: .lookup)
+      #expect(found.status == .found)
+      #expect(found.value == 901)
+      let missing = map.operate(hook: hook, key: 42, value: 0, hash: 3, operation: .lookup)
+      #expect(missing.status == .absent)
+
+      let before = Array(memory)
+      let insert = map.operate(hook: hook, key: 42, value: 1, hash: 3, operation: .insert)
+      let erase = map.operate(hook: hook, key: 41, value: 0, hash: 2, operation: .erase)
+      #expect(insert.status == .absent)
+      #expect(erase.status == .absent)
+      #expect(Array(memory) == before)
+    }
+
+    let observingErase = map.operate(hook: .audit, key: 41, value: 0, hash: 2, operation: .erase)
+    #expect(observingErase.status == .removed)
+    let afterErase = map.operate(hook: .packet, key: 41, value: 0, hash: 2, operation: .lookup)
+    #expect(afterErase.status == .absent)
+  }
+}

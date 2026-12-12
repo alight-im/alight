@@ -20,8 +20,13 @@ public protocol TRFSJournalMedia {
   /// after the data and metadata it names have already been flushed.
   // Invariant: as `writeSector`.
   @unsafe func writeSectorDurable(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool
-  /// Advisory. The journal never discards a sector below the committed
-  /// high-water mark; formatting uses this before the first anchor exists.
+  /// Advisory. Snapshot and metadata sectors below the committed high-water
+  /// mark are never discarded, and ordinary discard ranges remain wholly in
+  /// the uncommitted tail; formatting uses this before the first anchor
+  /// exists. The one below-high-water form is the exact whole committed
+  /// reserved extent whose boot-scoped contents the owning mount has declared
+  /// meaningless, because those sectors are outside every snapshot while
+  /// remaining committed allocation.
   @discardableResult func discard(_ first: UInt64, count: UInt64) -> Bool
 }
 

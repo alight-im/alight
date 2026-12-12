@@ -11,9 +11,9 @@ import TarwinSync
 import TarwinSyscall
 
 // On-target cases of the §34.1 Probes suite that enter compiled probes
-// (§27.2 rules 3 and 4). build.sh has the probe compiler verify and link
-// `probes/tally.swift` and `probes/guard.swift` for the machine's
-// architecture; here the kernel's dispatcher maps each text below a helper
+// (§27.2 rules 3 and 4). build.sh has the probe compiler verify and link the
+// probe sources of `guest/probes` for the machine's architecture; here the
+// kernel's dispatcher maps each text below a helper
 // vector, enters it through the entry trampoline with the hook's context,
 // and the helpers the image calls act on real maps.
 //
@@ -215,6 +215,104 @@ private struct TallyMaps {
 
   func ringWord(slot: UInt64, word: Int) -> UInt64 {
     ringBytes.loadUnaligned(fromByteOffset: Int(slot) &* 24 &+ word &* 8, as: UInt64.self)
+  }
+}
+
+private let filterPolicyShape = ProbeMapShape(kind: .arrayMap, capacity: 4, elementSize: 8)
+
+/// The lookup array `probes/guard.swift` declares. Element 1 belongs to the
+/// attaching network service rather than to the probe: the case rewrites it
+/// between hits and the compiled filter must decide from the bytes it reads.
+private struct FilterPolicyMaps {
+  let policyBytes: UnsafeMutableRawBufferPointer
+  let bindings: UnsafeMutablePointer<ProbeMapBinding>
+
+  init?(_ blocks: inout Blocks) {
+    guard let plan = ProbeMapBackingPlan(shape: filterPolicyShape, cpus: kernelCpus, byteQuota: 1 << 20)
+    else { return nil }
+    policyBytes = blocks.guarded(Int(plan.bytes))
+    guard
+      let policyMap = ProbeElementMap(
+        shape: filterPolicyShape, cpus: kernelCpus, byteQuota: plan.bytes, slots: policyBytes)
+    else { return nil }
+    let elements = blocks.place(policyMap)
+    let lock = blocks.place(ProbeMapLock())
+    bindings = blocks.take(
+      MemoryLayout<ProbeMapBinding>.stride, alignment: MemoryLayout<ProbeMapBinding>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 1)
+    bindings.initialize(to: ProbeMapBinding(map: .elements(elements), lock: UnsafePointer(lock)))
+    setPolicy(17)
+  }
+
+  var bound: UnsafeBufferPointer<ProbeMapBinding> {
+    UnsafeBufferPointer(start: bindings, count: 1)
+  }
+
+  var guardsIntact: Bool { guardIntact(policyBytes) }
+
+  func policy() -> UInt64 {
+    policyBytes.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
+  }
+
+  func setPolicy(_ value: UInt64) {
+    policyBytes.baseAddress?.storeBytes(of: value, toByteOffset: 8, as: UInt64.self)
+  }
+}
+
+private let endpointPolicyShape = ProbeMapShape(
+  kind: .hashTable, capacity: 8, elementSize: ProbeHashMap.entryBytes)
+private let endpointPolicyKey: UInt64 = 77
+private let endpointPolicyHashKey0: UInt64 = 0x703d_2f1e_4b5a_6978
+private let endpointPolicyHashKey1: UInt64 = 0x8796_a5b4_c3d2_e1f0
+
+/// The hash lookup table `probes/deliver.swift` declares. The endpoint
+/// service owns key 77; the probe reads it, and only owner-side operations
+/// outside a hit change it.
+private struct EndpointPolicyMaps {
+  let policyBytes: UnsafeMutableRawBufferPointer
+  let table: UnsafeMutablePointer<ProbeHashMap>
+  let bindings: UnsafeMutablePointer<ProbeMapBinding>
+
+  init?(_ blocks: inout Blocks) {
+    guard let plan = ProbeMapBackingPlan(shape: endpointPolicyShape, cpus: 1, byteQuota: 1 << 20)
+    else { return nil }
+    policyBytes = blocks.guarded(Int(plan.bytes))
+    guard
+      let policyTable = ProbeHashMap(
+        capacity: endpointPolicyShape.capacity, byteQuota: plan.bytes, slots: policyBytes)
+    else { return nil }
+    table = blocks.place(policyTable)
+    let lock = blocks.place(ProbeMapLock())
+    bindings = blocks.take(
+      MemoryLayout<ProbeMapBinding>.stride, alignment: MemoryLayout<ProbeMapBinding>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 1)
+    bindings.initialize(
+      to: ProbeMapBinding(
+        map: .hash(table, key: (endpointPolicyHashKey0, endpointPolicyHashKey1)),
+        lock: UnsafePointer(lock)))
+    guard setBlocked(false) else { return nil }
+  }
+
+  var bound: UnsafeBufferPointer<ProbeMapBinding> {
+    UnsafeBufferPointer(start: bindings, count: 1)
+  }
+
+  var guardsIntact: Bool { guardIntact(policyBytes) }
+
+  func setBlocked(_ blocked: Bool) -> Bool {
+    let reply = table.pointee.operate(
+      hook: .tracepoint, key: endpointPolicyKey, value: blocked ? 1 : 0,
+      hash: probeKeyedHash(endpointPolicyKey, key: (endpointPolicyHashKey0, endpointPolicyHashKey1)),
+      operation: .insert)
+    return reply.status == .inserted || reply.status == .found
+  }
+
+  func blocked() -> UInt64 {
+    table.pointee.operate(
+      hook: .tracepoint, key: endpointPolicyKey, value: 0,
+      hash: probeKeyedHash(endpointPolicyKey, key: (endpointPolicyHashKey0, endpointPolicyHashKey1)),
+      operation: .lookup
+    ).value
   }
 }
 
@@ -938,9 +1036,10 @@ private func helperIsolation(_ checks: inout Observations) {
     blocks.release()
   }
   guard checks.expect(installDispatcher(&blocks), "the probe dispatcher is built"),
-    let maps = TallyMaps(&blocks), let tally = mapTally(&blocks), let filter = mapGuard(&blocks),
+    let maps = TallyMaps(&blocks), let policy = FilterPolicyMaps(&blocks),
+    let tally = mapTally(&blocks), let filter = mapGuard(&blocks),
     let tracing = loaded(&blocks, tally, hook: .scheduler, maps: maps.bound),
-    let filtering = loaded(&blocks, filter, hook: .packet, maps: noMaps)
+    let filtering = loaded(&blocks, filter, hook: .packet, maps: policy.bound)
   else {
     checks.fail("the probes and their maps are set up")
     return
@@ -1014,6 +1113,16 @@ private func helperIsolation(_ checks: inout Observations) {
     verdict(direction: .egress, proto: 17) == pass && verdict(flow: 0xabcd_0007)
       == ProbeNativeVerdict.encode(.mark(7)),
     "the compiled filter's verdict follows its hook's context lanes")
+  // The filter's declared array is live owner-filled lookup state. Rewriting
+  // its filtered protocol changes later native hits exactly, with no probe
+  // store or mutation helper involved.
+  checks.expect(policy.policy() == 17, "the filter policy map starts with protocol 17")
+  policy.setPolicy(6)
+  let tcpFiltered = verdict() == drop && verdict(proto: 17, port: 80) == pass
+  policy.setPolicy(17)
+  checks.expect(
+    tcpFiltered && verdict(proto: 17, port: 80) == drop,
+    "the compiled filter reads the current bytes of its declared lookup array")
   checks.expect(
     verdict(length: 23) == pass && verdict(proto: 17, length: 9) == pass,
     "a read past the packet's end gives zero, never the bytes that follow")
@@ -1135,7 +1244,8 @@ private func helperIsolation(_ checks: inout Observations) {
       && maps.ringWord(slot: 0, word: 1) == 3 && maps.ringWord(slot: 0, word: 2) == 0
       && verdict(proto: 17) == drop,
     "after the refused hits both probes still run to their verdicts")
-  checks.expect(maps.guardsIntact, "no hit wrote outside a map's storage")
+  checks.expect(
+    maps.guardsIntact && policy.guardsIntact, "no hit wrote outside a map's storage")
   checks.completeSegment(0)
 }
 
@@ -1514,10 +1624,11 @@ private func auditHook(_ checks: inout Observations) {
 
 /// A filter image armed at a point of its family.
 private func armed(
-  _ blocks: inout Blocks, _ which: Compiled, hook: ProbeHook, identifier: UInt64
+  _ blocks: inout Blocks, _ which: Compiled, hook: ProbeHook, identifier: UInt64,
+  maps: UnsafeBufferPointer<ProbeMapBinding>
 ) -> (point: UnsafeMutablePointer<ProbeHookPoint>, image: UInt64)? {
   guard let text = mapText(&blocks, which),
-    let image = loaded(&blocks, text, hook: hook, maps: noMaps),
+    let image = loaded(&blocks, text, hook: hook, maps: maps),
     let made = ProbeHookPoint(identifier: identifier, hook: hook)
   else { return nil }
   let point = blocks.place(made)
@@ -1534,7 +1645,8 @@ private func packetHook(_ checks: inout Observations) {
     blocks.release()
   }
   guard checks.expect(installDispatcher(&blocks), "the probe dispatcher is built"),
-    let dispatcher, let (point, image) = armed(&blocks, .route, hook: .packet, identifier: 21)
+    let dispatcher, let (point, image) = armed(
+      &blocks, .route, hook: .packet, identifier: 21, maps: noMaps)
   else {
     checks.fail("the compiled packet filter is armed at the hook's point")
     return
@@ -1633,7 +1745,9 @@ private func endpointHook(_ checks: inout Observations) {
     blocks.release()
   }
   guard checks.expect(installDispatcher(&blocks), "the probe dispatcher is built"),
-    let dispatcher, let (point, image) = armed(&blocks, .deliver, hook: .endpoint, identifier: 22)
+    let policy = EndpointPolicyMaps(&blocks),
+    let dispatcher, let (point, image) = armed(
+      &blocks, .deliver, hook: .endpoint, identifier: 22, maps: policy.bound)
   else {
     checks.fail("the compiled endpoint filter is armed at the hook's point")
     return
@@ -1684,6 +1798,21 @@ private func endpointHook(_ checks: inout Observations) {
     delivered > 0 && withheld > 0 && point.pointee.failureCount == 0,
     "pass and drop each come back from the compiled filter")
 
+  // Key 77 is live endpoint-service lookup state. The compiled filter reads
+  // it on every hit; rewriting it outside the hit withholds and then restores
+  // delivery exactly, without any mutation helper available to the filter.
+  checks.expect(policy.blocked() == 0, "the endpoint policy table starts unblocked")
+  let blockingWritten = policy.setBlocked(true)
+  let blocked = blockingWritten && !delivers(point, endpoint: 7, bytes: 60, proto: 6, flow: 0)
+  let restoringWritten = policy.setBlocked(false)
+  checks.expect(
+    blocked && restoringWritten
+      && delivers(point, endpoint: 7, bytes: 60, proto: 6, flow: 0),
+    "the compiled endpoint filter reads the current value of its declared hash lookup")
+  checks.expect(
+    point.pointee.failureCount == 0,
+    "a lookup-driven endpoint drop is a verdict, not a probe failure")
+
   // A hit that fails does not deliver.
   checks.expect(
     !delivers(point, endpoint: 7, cpu: kernelCpus) && point.pointee.failureCount == 1,
@@ -1691,7 +1820,7 @@ private func endpointHook(_ checks: inout Observations) {
 
   // An endpoint filter has two verdicts. The packet filter's text at an
   // endpoint point answers with a redirect, which is not one of them.
-  if let (other, _) = armed(&blocks, .route, hook: .endpoint, identifier: 23) {
+  if let (other, _) = armed(&blocks, .route, hook: .endpoint, identifier: 23, maps: noMaps) {
     let redirected = delivers(other, endpoint: 7, bytes: 1, proto: 9000, flow: 6)
     checks.expect(
       !redirected && other.pointee.failureCount == 1,
@@ -1711,6 +1840,7 @@ private func endpointHook(_ checks: inout Observations) {
   checks.expect(
     drained && unfiltered && !built,
     "with the filter detached the packet is delivered and no context is built")
+  checks.expect(policy.guardsIntact, "the endpoint filter wrote no byte outside its lookup table")
   checks.completeSegment(0)
 }
 
