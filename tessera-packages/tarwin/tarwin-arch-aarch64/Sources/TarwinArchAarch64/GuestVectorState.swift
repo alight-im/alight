@@ -261,9 +261,10 @@ private func armGuestVectorTransferCopy(
   /// before this wrapper returns.
   ///
   /// This is only the base vector bracket. A machine that exposes SVE2 or
-  /// SME2 to the guest must compose the corresponding scalable-vector images
-  /// around the same run; this wrapper neither infers nor replaces that
-  /// optional-state ownership. `.refused` means no guest instruction ran.
+  /// SME2 to the guest must compose the corresponding scalable-vector capture
+  /// and install brackets of `GuestScalableVectorState.swift` around the same
+  /// run; this wrapper neither infers nor replaces that optional-state
+  /// ownership. `.refused` means no guest instruction ran.
   @_semantics("tarwin.context.any")
   @unsafe public func armRunGuestWithVectorState(
     state: UnsafeMutableBufferPointer<UInt64>,
