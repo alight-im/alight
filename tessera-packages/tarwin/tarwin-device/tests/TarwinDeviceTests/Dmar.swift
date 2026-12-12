@@ -40,7 +40,7 @@ final class DmarTests: XCTestCase {
     XCTAssertNil(firmwareVtd(good, segment: 7, requester: 33) { _ in false })
     var bad: [Bytes] = [table(direct + direct), table(direct, all: true), table(direct + [1])]
     for (at, v): (Int, UInt8) in [
-      (48, 1), (36, 63), (38, 1), (50, 16), (52, 2), (53, 1), (56, 1), (62, 1), (64, 2), (65, 10),
+      (48, 1), (36, 63), (38, 1), (50, 16), (52, 2), (53, 0x10), (56, 1), (62, 1), (64, 2), (65, 10),
       (70, 32), (71, 8),
     ] {
       var t = good
@@ -61,6 +61,53 @@ final class DmarTests: XCTestCase {
       XCTAssertFalse(granted)
     }
   }
+  /// DRHD's size byte is architected evidence, not a reserved zero: size N
+  /// means a 2^(N+12)-byte register set aligned to its own size.
+  func testRegisterSetSizeSelectsTheWholeAlignedUnitWindow() {
+    var wide = table(direct)
+    wide.bytes[53] = 1
+    wide.seal()
+    let unit = firmwareVtd(wide, segment: 7, requester: 33) { _ in true }
+    XCTAssertEqual(unit?.registers, DeviceRange(base: 0xfed9_0000, length: 8192))
+
+    var misaligned = wide
+    // 0xfed9_1000 is 4 KiB-aligned but not 8 KiB-aligned.
+    misaligned.bytes[56] = 0x00
+    misaligned.bytes[57] = 0x10
+    misaligned.seal()
+    XCTAssertNil(firmwareVtd(misaligned, segment: 7, requester: 33) { _ in true })
+  }
+
+  /// Interrupt-remapping, x2APIC opt-out and platform DMA-control opt-in are
+  /// exact table facts. Firmware's DMA-remapping opt-out is not permission to
+  /// run devices without isolation, so it remains malformed evidence.
+  func testPlatformFlagsAreValidatedAndPublished() {
+    var interrupt = table(direct)
+    interrupt.bytes[37] = 1
+    interrupt.seal()
+    XCTAssertEqual(
+      firmwareVtdPlatformFacts(interrupt),
+      FirmwareVtdPlatformFacts(
+        interruptRemapping: true, x2apicOptOut: false, dmaControlPlatformOptIn: false))
+    XCTAssertNotNil(firmwareVtd(interrupt, segment: 7, requester: 33) { _ in true })
+
+    var allSupported = table(direct)
+    allSupported.bytes[37] = 7
+    allSupported.seal()
+    XCTAssertEqual(
+      firmwareVtdPlatformFacts(allSupported),
+      FirmwareVtdPlatformFacts(
+        interruptRemapping: true, x2apicOptOut: true, dmaControlPlatformOptIn: true))
+
+    for flags: UInt8 in [2, 8, 16, 128] {
+      var invalid = table(direct)
+      invalid.bytes[37] = flags
+      invalid.seal()
+      XCTAssertNil(firmwareVtdPlatformFacts(invalid))
+      XCTAssertNil(firmwareVtd(invalid, segment: 7, requester: 33) { _ in true })
+    }
+  }
+
   func testNeverReturnsAnInterruptScopeAsADmaRequester() {
     let t = table([3, 8, 0, 0, 1, 0, 4, 1], all: true)
     XCTAssertNil(firmwareVtd(t, segment: 7, requester: 33) { _ in true })

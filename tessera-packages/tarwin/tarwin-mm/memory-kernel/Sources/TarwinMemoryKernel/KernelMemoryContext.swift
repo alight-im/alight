@@ -388,16 +388,12 @@ public struct KernelMemoryCalls<M: MemoryCallMachine>: CallProvider {
       guard let context = unsafe KernelMemoryContext(calls: calls, space: space) else {
         return CallResult(status: syscallStatus(90, 1))
       }
-      let allocationNode = firstTouchAllocationNode(of: machine, in: context.memory.objects)
-      // Every ordinary backing allocation made by the synchronous call —
-      // eager population, commit, object I/O restoration and private copy
-      // materialization — is first touch by this caller. Keep the hint
-      // scoped to the serialized call so backing helpers need no placement
-      // parameter in their own public contracts.
-      let answer = context.memory.objects.withAllocationNode(allocationNode) {
-        var provider = MemorySyncCalls(context)
-        return unsafe provider.invoke(number: number, words: words)
-      }
+      // The decoded call owns its whole-operation first-touch placement
+      // scope through this context's machine evidence. Keeping that scope in
+      // the call layer covers object I/O, mapping, commit and capture users
+      // uniformly without a second nested hint here.
+      var provider = MemorySyncCalls(context)
+      let answer = unsafe provider.invoke(number: number, words: words)
       // The call's serialized edge is also the memory owner's exact threshold
       // edge. Sampling before this serialization is released means a mutation
       // cannot cross a pressure boundary and then be hidden behind another

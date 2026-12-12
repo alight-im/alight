@@ -129,9 +129,11 @@ public protocol MemoryCallContext {
   /// This is point-in-time placement evidence for one serialized backing
   /// operation, never a durable process or object attribute: migration after
   /// allocation is ordinary NUMA motion, and an operation that retries after
-  /// sleeping asks again. Channel page capture runs outside a Memory call but
-  /// still materializes backing for the sending or receiving thread, so the
-  /// call layer reads the same hint here rather than only at the system-call
+  /// sleeping asks again. The synchronous Memory provider installs this hint
+  /// for exactly one decoded call, and the kernel-assisted commit entry does
+  /// the same. Channel page capture runs outside those call scopes but still
+  /// materializes backing for the sending or receiving thread, so the call
+  /// layer reads the same hint here rather than only at the system-call
   /// boundary.
   func firstTouchMemoryNode() -> Int?
   /// The serialized memory composition state. Class-bound contexts mutate
@@ -343,23 +345,31 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     guard let n = argumentCount(for: number), words.count == Int(n) else {
       return memoryCallError(1)
     }
-    switch number {
-    case TarwinCall.memoryCreate: return create(words)
-    case TarwinCall.memoryResize: return resize(words)
-    case TarwinCall.memorySlice: return slice(words)
-    case TarwinCall.memoryRead: return readObject(words)
-    case TarwinCall.memoryWrite: return writeObject(words)
-    case TarwinCall.memoryMap: return map(words)
-    case TarwinCall.memoryUnmap: return unmap(words)
-    case TarwinCall.memoryProtect: return protect(words)
-    case TarwinCall.memoryCommit: return commit(words, commit: true)
-    case TarwinCall.memoryDecommit: return commit(words, commit: false)
-    case TarwinCall.memoryReserve: return reserve(words)
-    case TarwinCall.memoryQuery: return query(words)
-    case TarwinCall.memoryLock: return lock(words)
-    case TarwinCall.memoryUnlock: return unlock(words)
-    case TarwinCall.memorySetCachePolicy: return setCachePolicy(words)
-    default: return memoryCallError(1)
+    // A synchronous Memory call is one thread's first-touch operation even
+    // when backing is materialized several layers below the decoder: object
+    // writes, reads, commits and backing restoration allocate through the
+    // same object space. Install the caller's firmware-node evidence for
+    // exactly this serialized call. Scope restoration preserves any outer
+    // kernel operation and leaves no durable process or object affinity behind.
+    return context.withFirstTouchMemoryNode {
+      switch number {
+      case TarwinCall.memoryCreate: return create(words)
+      case TarwinCall.memoryResize: return resize(words)
+      case TarwinCall.memorySlice: return slice(words)
+      case TarwinCall.memoryRead: return readObject(words)
+      case TarwinCall.memoryWrite: return writeObject(words)
+      case TarwinCall.memoryMap: return map(words)
+      case TarwinCall.memoryUnmap: return unmap(words)
+      case TarwinCall.memoryProtect: return protect(words)
+      case TarwinCall.memoryCommit: return commit(words, commit: true)
+      case TarwinCall.memoryDecommit: return commit(words, commit: false)
+      case TarwinCall.memoryReserve: return reserve(words)
+      case TarwinCall.memoryQuery: return query(words)
+      case TarwinCall.memoryLock: return lock(words)
+      case TarwinCall.memoryUnlock: return unlock(words)
+      case TarwinCall.memorySetCachePolicy: return setCachePolicy(words)
+      default: return memoryCallError(1)
+      }
     }
   }
 
@@ -982,8 +992,13 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     var words = InlineArray<2, UInt64>(repeating: 0)
     words[0] = base
     words[1] = length
-    return withUnsafeBytes(of: &words) {
-      commit($0.assumingMemoryBound(to: UInt64.self), commit: true).status == 0
+    // Kernel-initiated commit is still backing first touched on behalf of
+    // the thread whose address space is being changed, so it uses the same
+    // scoped placement evidence as the synchronous Memory.commit surface.
+    return context.withFirstTouchMemoryNode {
+      withUnsafeBytes(of: &words) {
+        commit($0.assumingMemoryBound(to: UInt64.self), commit: true).status == 0
+      }
     }
   }
 

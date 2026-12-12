@@ -258,9 +258,16 @@ private struct HarnessStorage {
   let internalObjects = UnsafeMutableBufferPointer<MemoryComposition.InternalObject>.allocate(capacity: 8)
   let reserveWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
   let physicalWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+  let nodeCPUNode = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 1)
+  let nodeDistances = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4)
+  let nodeRanges = UnsafeMutableBufferPointer<MemoryNodeRange>.allocate(capacity: 2)
+  let nodeRankings = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4)
+  let nodeCPUs = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: 1)
+  let nodeCPUStart = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: 3)
 
   func makeContext(
-    physicalBitmap: UInt64 = 0, backingProviders: MemoryBackingProviders? = nil
+    physicalBitmap: UInt64 = 0, backingProviders: MemoryBackingProviders? = nil,
+    memoryNodes: Bool = false
   ) -> MockMemoryContext? {
     reserveWords[0] = (UInt64(1) << 6) | (UInt64(1) << 7)
     physicalWords[0] = physicalBitmap
@@ -271,10 +278,33 @@ private struct HarnessStorage {
     memoryIndex.initialize(to: MemoryObjectSpaceIndex())
     let addressIndex = UnsafeMutablePointer<UserAddressSpaceIndex>.allocate(capacity: 1)
     addressIndex.initialize(to: UserAddressSpaceIndex())
+    let frameBase = UInt64(0x100000)
+    var topology: MemoryNodeTopology?
+    if memoryNodes {
+      nodeCPUNode.initialize(repeating: 0)
+      nodeDistances.initialize(repeating: 0)
+      nodeRanges.initialize(repeating: MemoryNodeRange(base: 0, length: 0, node: 0))
+      nodeRankings.initialize(repeating: 0)
+      nodeCPUs.initialize(repeating: 0)
+      nodeCPUStart.initialize(repeating: 0)
+      nodeCPUNode[0] = 0
+      nodeDistances[0] = 10
+      nodeDistances[1] = 20
+      nodeDistances[2] = 20
+      nodeDistances[3] = 10
+      nodeRanges[0] = MemoryNodeRange(base: frameBase, length: 4 * 4096, node: 0)
+      nodeRanges[1] = MemoryNodeRange(base: frameBase + 4 * 4096, length: 4 * 4096, node: 1)
+      topology = MemoryNodeTopology(
+        nodeCount: 2, cpuCount: 1, cpuNode: nodeCPUNode, distances: nodeDistances,
+        ranges: nodeRanges, rankings: nodeRankings, nodeCPUs: nodeCPUs,
+        nodeCPUStart: nodeCPUStart)
+      guard topology != nil else { return nil }
+    }
     guard let objects = MemoryObjectSpace(
       objects: objects, entries: entries, pages: pages, bytes: bytes,
       index: memoryIndex, pageCapacity: 8, pageSize: 4096,
-      contiguousReserve: reserve, physicalMemory: physical),
+      contiguousReserve: reserve, physicalMemory: physical,
+      nodeTopology: topology, frameBase: memoryNodes ? frameBase : 0),
       let space = UserAddressSpace(
         mappings: mappings, reservations: reservations, index: addressIndex,
         architecture: .x64, userBits: 47)
@@ -690,6 +720,97 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(beyond.status, syscallStatus(6, 1))
     let wrongType = invoke(&provider, TarwinCall.memoryRead, [handle + 999, 0, 0x200, 4])
     XCTAssertEqual(wrongType.status, syscallStatus(2, 1))
+  }
+
+  /// A Memory write is the writing thread's first touch of demand-zero
+  /// backing. The provider must carry that node evidence through the whole
+  /// decoded call, including the object-space allocation several layers below
+  /// it, and restore the placement hint when the call returns.
+  func testMemoryWriteBackingUsesCallersFirstTouchMemoryNode() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(memoryNodes: true) else {
+      XCTFail("context")
+      return
+    }
+    context.firstTouchNode = 1
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(created.status, 0)
+    context.flatMemoryBox.bytes[0x100] = 0x5a
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [created.first, 0, 0x100, 1]).status, 0)
+    guard let koid = context.koidByHandle[created.first],
+      let object = context.memory.object(forKoid: koid),
+      case .frame(let frame)? = context.memory.objects.translationFrame(object, page: 0)?.location
+    else {
+      XCTFail("written backing is not resident")
+      return
+    }
+    XCTAssertEqual(context.memory.objects.frameMemoryNode(frame), 1)
+    XCTAssertEqual(context.memoryIndexPtr!.pointee.allocationNode, -1)
+  }
+
+  /// The decoded Memory.commit operation is itself first touch by the
+  /// committing thread. Its backing allocation is several layers below the
+  /// switch, so this specifically exercises the whole-call scope rather than
+  /// an allocation-site parameter.
+  func testMemoryCommitBackingUsesCallersFirstTouchMemoryNode() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(memoryNodes: true) else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(created.status, 0)
+    let base = UInt64(1) << 43
+    let mapped = invoke(
+      &provider, TarwinCall.memoryMap,
+      [created.first, 0, 4096, 3, 0, base])
+    XCTAssertEqual(mapped.status, 0)
+    XCTAssertEqual(mapped.first, base)
+    context.firstTouchNode = 1
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [base, 4096]).status, 0)
+    guard let koid = context.koidByHandle[created.first],
+      let object = context.memory.object(forKoid: koid),
+      case .frame(let frame)? = context.memory.objects.translationFrame(object, page: 0)?.location
+    else {
+      XCTFail("committed backing is not resident")
+      return
+    }
+    XCTAssertEqual(context.memory.objects.frameMemoryNode(frame), 1)
+    XCTAssertEqual(context.memoryIndexPtr!.pointee.allocationNode, -1)
+  }
+
+  /// Kernel-initiated commit of a live caller range uses the same placement
+  /// evidence as the synchronous Memory.commit call: backing is being
+  /// materialized for that caller's thread, not for an unrelated kernel
+  /// control path.
+  func testCommitRangeInCallerBackingUsesCallersFirstTouchMemoryNode() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(memoryNodes: true) else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(created.status, 0)
+    let base = UInt64(1) << 43
+    let mapped = invoke(
+      &provider, TarwinCall.memoryMap,
+      [created.first, 0, 4096, 3, 0, base])
+    XCTAssertEqual(mapped.status, 0)
+    XCTAssertEqual(mapped.first, base)
+    context.firstTouchNode = 1
+    XCTAssertTrue(provider.commitRangeInCaller(base: base, length: 4096))
+    guard let koid = context.koidByHandle[created.first],
+      let object = context.memory.object(forKoid: koid),
+      case .frame(let frame)? = context.memory.objects.translationFrame(object, page: 0)?.location
+    else {
+      XCTFail("committed backing is not resident")
+      return
+    }
+    XCTAssertEqual(context.memory.objects.frameMemoryNode(frame), 1)
+    XCTAssertEqual(context.memoryIndexPtr!.pointee.allocationNode, -1)
   }
 
   func testLargeObjectCopiesCrossFixedChunksWithoutReshaping() {

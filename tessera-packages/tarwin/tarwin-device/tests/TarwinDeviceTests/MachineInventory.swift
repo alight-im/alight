@@ -1467,6 +1467,26 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNotEqual(first.group, second.group)
   }
 
+  /// DMAR PCI sub-hierarchy coverage is resolved against the enumerated
+  /// bridge topology, not guessed from the target requester number. The
+  /// function below the scoped root port receives the unit's programming
+  /// identity while the sibling outside the hierarchy remains uncovered.
+  func testVtdSubhierarchyScopeUsesEnumeratedBridgeTopology() throws {
+    let scope = dmarPathScope(2, startBus: 0, steps: [(4, 0)])
+    let host = vtdHost(scopes: [scope])
+    var sim = SimMachine()
+    sim.add(rootPort(1, acs: true), bus: 0, device: 4)
+    sim.add(endpoint(), bus: 1, device: 2)
+    sim.add(endpoint(), bus: 0, device: 5)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let covered = pci(1, 2)
+    XCTAssertEqual(
+      inventory.iommuTranslations[covered], .vtdRequester(unit: 48, requester: 0x0110))
+    XCTAssertNotNil(try XCTUnwrap(inventory.device(covered)).group)
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 5))).group)
+  }
+
   /// If one function of a multi-function device lacks a direct endpoint
   /// scope, the whole inseparable hardware group loses coverage rather than
   /// the covered function receiving authority over the uncovered half.

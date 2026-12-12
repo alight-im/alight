@@ -210,7 +210,9 @@ private final class EndpointHarness {
     retransmitGranularityNanoseconds: UInt64 = 0,
     retransmitMaximumNanoseconds: UInt64 = 60_000_000_000,
     challengeAckNanoseconds: UInt64 = 5_000_000_000,
-    challengeAcknowledgementsPerInterval: UInt64 = 10
+    challengeAcknowledgementsPerInterval: UInt64 = 10,
+    keepAliveNanoseconds: UInt64 = 0,
+    keepAliveProbeMaximum: UInt64 = 0
   ) {
     self.initialSequence = initialSequence
     endpoint = DebugNetworkEndpoint(
@@ -221,7 +223,9 @@ private final class EndpointHarness {
         retransmitGranularityNanoseconds: retransmitGranularityNanoseconds,
         retransmitMaximumNanoseconds: retransmitMaximumNanoseconds,
         challengeAckNanoseconds: challengeAckNanoseconds,
-        challengeAcknowledgementsPerInterval: challengeAcknowledgementsPerInterval))
+        challengeAcknowledgementsPerInterval: challengeAcknowledgementsPerInterval,
+        keepAliveNanoseconds: keepAliveNanoseconds,
+        keepAliveProbeMaximum: keepAliveProbeMaximum))
   }
 
   func handshake(synAt: UInt64 = 0, establishedAt: UInt64 = 0) {
@@ -4623,4 +4627,222 @@ func networkEndpointRetransmissionFloorWinsAnInconsistentLowerMaximum() {
   harness.poll(now: 70_000_000_200)
   #expect(harness.emitted.count == 2)
   #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointKeepAliveIsSilentUntilTheIdleIntervalPasses() {
+  let harness = EndpointHarness(keepAliveNanoseconds: 1_000)
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+
+  // The completing handshake acknowledgement is peer activity at 100, so no
+  // interval of silence has passed by 1099 and one full interval has by 1100.
+  harness.poll(now: 1_099)
+  #expect(harness.emitted.isEmpty)
+  harness.poll(now: 1_100)
+  #expect(harness.emitted.count == 1)
+  guard let probe = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("keep-alive probe did not parse")
+    return
+  }
+  // RFC 1122 section 4.2.3.6's probe form: no data, one sequence position
+  // below SND.NXT so no current send window contains it, carrying the
+  // connection's exact acknowledgement state.
+  #expect(probe.tcp.payloadBytes == 0)
+  #expect(probe.tcp.flags == DebugTCPFlag.ack)
+  #expect(probe.tcp.sequence == 5001 &- 1)
+  #expect(probe.tcp.acknowledgement == 1001)
+  #expect(probe.tcp.window == 4096)
+
+  // The probe's emission re-arms one further interval rather than firing
+  // again on the same poll or accelerating.
+  harness.poll(now: 2_099)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 2_100)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted[1] == harness.emitted[0])
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+}
+
+@Test
+func networkEndpointKeepAliveDisabledByDefaultAndByZero() {
+  let harness = EndpointHarness()
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+  harness.poll(now: 1_000_000_000_000)
+  #expect(harness.emitted.isEmpty)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+}
+
+@Test
+func networkEndpointKeepAliveSilenceRestartsWithValidatedPeerInput() {
+  let harness = EndpointHarness(keepAliveNanoseconds: 1_000)
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+
+  harness.poll(now: 1_100)
+  #expect(harness.emitted.count == 1)
+
+  // Any validated synchronized-state segment — even a pure window
+  // acknowledgement storing no byte — is peer liveness evidence: the probe
+  // count and the silence clock both restart.
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack), now: 1_500)
+  harness.poll(now: 2_499)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 2_500)
+  #expect(harness.emitted.count == 2)
+}
+
+@Test
+func networkEndpointKeepAliveChallengeRefusedInputIsNotLivenessEvidence() {
+  let harness = EndpointHarness(keepAliveNanoseconds: 1_000)
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+
+  // A SYN in a synchronized state is RFC 5961 challenge evidence, not proof
+  // the peer lives: it draws the challenge acknowledgement but must not
+  // re-arm the keep-alive silence clock.
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.syn), now: 1_090)
+  #expect(harness.emitted.count == 1)
+  harness.emitted.removeAll()
+  harness.poll(now: 1_100)
+  #expect(harness.emitted.count == 1)
+  guard let probe = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("keep-alive probe after forged SYN did not parse")
+    return
+  }
+  #expect(probe.tcp.sequence == 5001 &- 1)
+  #expect(probe.tcp.payloadBytes == 0)
+}
+
+@Test
+func networkEndpointKeepAliveDoesNotProbeWhileOutputIsInFlight() {
+  let harness = EndpointHarness(keepAliveNanoseconds: 1_000)
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+
+  harness.reply = { _ in [1, 2] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 2_000)
+  #expect(harness.emitted.count == 1)
+  #expect(harness.outputInFlight())
+  harness.emitted.removeAll()
+
+  // Data in flight is itself the liveness exchange: idle probes would be
+  // wire noise beside the retransmission timer's own recovery.
+  harness.poll(now: 3_000)
+  harness.poll(now: 4_000)
+  for frame in harness.emitted {
+    guard let parsed = parseEndpointFrame(frame) else {
+      Issue.record("in-flight emission did not parse")
+      return
+    }
+    #expect(parsed.tcp.sequence != 5003 &- 1 || parsed.tcp.payloadBytes != 0)
+  }
+}
+
+@Test
+func networkEndpointKeepAliveDropsTheConnectionAfterTheProbeMaximum() {
+  let harness = EndpointHarness(keepAliveNanoseconds: 1_000, keepAliveProbeMaximum: 2)
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+
+  // Exactly two probes go out: at 1100 and 2100. When the third would be
+  // due the silence is half-open evidence and the connection is dropped
+  // with a reset, freeing the one connection for a living debugger.
+  harness.poll(now: 1_100)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 2_100)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.endpoint.phase == .established)
+  harness.poll(now: 3_100)
+  #expect(harness.emitted.count == 3)
+  guard let reset = parseEndpointFrame(harness.emitted[2]) else {
+    Issue.record("half-open drop reset did not parse")
+    return
+  }
+  #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+
+  // The one connection is free again: a new handshake establishes with no
+  // inherited silence or probe count.
+  harness.handshake(synAt: 4_000, establishedAt: 4_100)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.connects == 2)
+  harness.emitted.removeAll()
+  harness.poll(now: 5_099)
+  #expect(harness.emitted.isEmpty)
+  harness.poll(now: 5_100)
+  #expect(harness.emitted.count == 1)
+  guard let probe = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("new-connection probe did not parse")
+    return
+  }
+  #expect(probe.tcp.payloadBytes == 0)
+}
+
+@Test
+func networkEndpointKeepAliveZeroMaximumProbesForeverWithoutDropping() {
+  let harness = EndpointHarness(keepAliveNanoseconds: 1_000, keepAliveProbeMaximum: 0)
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+
+  var now: UInt64 = 1_100
+  for step in 0..<6 {
+    harness.poll(now: now)
+    #expect(harness.emitted.count == step + 1)
+    #expect(harness.endpoint.phase == .established)
+    now += 1_000
+  }
+  #expect(harness.disconnects == 0)
+}
+
+@Test
+func networkEndpointKeepAliveProbeAnsweredByResetEndsTheConnection() {
+  let harness = EndpointHarness(keepAliveNanoseconds: 1_000, keepAliveProbeMaximum: 8)
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+
+  harness.poll(now: 1_100)
+  #expect(harness.emitted.count == 1)
+
+  // A rebooted peer no longer owns the control block: its exact reset to
+  // the probe ends the connection at once rather than after the probe count.
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 0, flags: DebugTCPFlag.rst), now: 1_200)
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+}
+
+@Test
+func networkEndpointKeepAliveProbeAnsweredByAcknowledgementProvesLiveness() {
+  let harness = EndpointHarness(keepAliveNanoseconds: 1_000, keepAliveProbeMaximum: 2)
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+
+  harness.poll(now: 1_100)
+  #expect(harness.emitted.count == 1)
+
+  // The live peer's answer to the probe is its current acknowledgement
+  // state; the probe count restarts, so the two-probe maximum is never
+  // reached while the peer keeps answering.
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack), now: 1_150)
+  harness.emitted.removeAll()
+  harness.poll(now: 2_149)
+  #expect(harness.emitted.isEmpty)
+  harness.poll(now: 2_150)
+  #expect(harness.emitted.count == 1)
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack), now: 2_200)
+  harness.poll(now: 4_200)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
 }

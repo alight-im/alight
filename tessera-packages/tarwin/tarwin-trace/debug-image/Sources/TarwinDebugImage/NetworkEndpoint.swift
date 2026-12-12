@@ -8,9 +8,10 @@
 // RFC 5961 challenge-acknowledgement hardening, RFC 6298 round-trip
 // measurement with Karn's retransmission exclusion, a bounded retransmission
 // timeout ceiling, the RFC's SYN-loss reinitialization rule, an exact MSS
-// advertisement in the synchronizing acknowledgement and canonical refusal
-// of wire forms the endpoint did not negotiate. The network stack of the
-// stopped kernel is never touched.
+// advertisement in the synchronizing acknowledgement, RFC 1122 keep-alive
+// probes with bounded silence evidence for half-open connection cleanup and
+// canonical refusal of wire forms the endpoint did not negotiate. The
+// network stack of the stopped kernel is never touched.
 
 public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// The endpoint's only station identity. It must be a nonzero unicast MAC
@@ -71,6 +72,25 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// Maximum number of challenge acknowledgements emitted in one accounting
   /// interval. The default is RFC 5961's example of ten in five seconds.
   public let challengeAcknowledgementsPerInterval: UInt64
+  /// Idle interval after which the endpoint probes an otherwise silent
+  /// established connection with the RFC 1122 section 4.2.3.6 keep-alive
+  /// form: a no-data acknowledgement one sequence position below SND.NXT,
+  /// which a live peer answers with a current-state acknowledgement and a
+  /// rebooted peer answers with a reset. Zero — the default — disables the
+  /// mechanism entirely, as the RFC requires of every default. The interval
+  /// is per-emission rather than cumulative: each probe re-arms one further
+  /// interval of silence. The RFC names two hours the least default when an
+  /// implementation enables the mechanism itself; the composition owns the
+  /// choice because only it knows whether a stateful middlebox sits on the
+  /// debug network's path.
+  public let keepAliveNanoseconds: UInt64
+  /// Number of consecutive unanswered keep-alive probes after which the
+  /// connection is dropped as half-open evidence, freeing the one connection
+  /// for a living debugger. Zero — the default — probes indefinitely and
+  /// never drops on silence alone, exactly as the RFC permits an
+  /// implementation to leave the connection up. The count restarts with
+  /// every validated segment the peer sends.
+  public let keepAliveProbeMaximum: UInt64
 
   public init(
     localMAC: DebugMacAddress, localIPv4: UInt32, port: UInt16,
@@ -81,7 +101,9 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
     icmpErrorNanoseconds: UInt64 = 1_000_000_000,
     fragmentReassemblyNanoseconds: UInt64 = 15_000_000_000,
     challengeAckNanoseconds: UInt64 = 5_000_000_000,
-    challengeAcknowledgementsPerInterval: UInt64 = 10
+    challengeAcknowledgementsPerInterval: UInt64 = 10,
+    keepAliveNanoseconds: UInt64 = 0,
+    keepAliveProbeMaximum: UInt64 = 0
   ) {
     self.localMAC = localMAC
     self.localIPv4 = localIPv4
@@ -95,6 +117,8 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
     self.fragmentReassemblyNanoseconds = fragmentReassemblyNanoseconds
     self.challengeAckNanoseconds = challengeAckNanoseconds
     self.challengeAcknowledgementsPerInterval = challengeAcknowledgementsPerInterval
+    self.keepAliveNanoseconds = keepAliveNanoseconds
+    self.keepAliveProbeMaximum = keepAliveProbeMaximum
   }
 }
 
@@ -312,6 +336,16 @@ public struct DebugNetworkEndpoint: ~Copyable {
   /// measurement on this connection.
   private var retransmitAfterSynLoss = false
 
+  /// Keep-alive silence evidence. `keepAliveSilenceSince` is the clock value
+  /// of the newest peer activity — connection establishment or any validated
+  /// synchronized-state segment — or of the newest probe emission, so one
+  /// field times both the first probe and the per-emission re-arming.
+  /// `keepAliveProbesSent` counts only probes with no intervening peer
+  /// activity. Both are connection state: a later connection inherits
+  /// neither silence nor a probe count from a dead one.
+  private var keepAliveSilenceSince: UInt64 = 0
+  private var keepAliveProbesSent: UInt64 = 0
+
   private static let maximumFrameBytes: UInt64 = 1514
   private static let tcpHeaderAndIPv4AndEthernetBytes: UInt64 = 14 + 20 + 20
   private static let maximumRetries: UInt64 = 8
@@ -423,6 +457,77 @@ public struct DebugNetworkEndpoint: ~Copyable {
       emitStoredFrame(now: now, emitFrame: emitFrame)
     }
     drainOutput(now: now, stream: &stream, emitFrame: emitFrame)
+    serviceKeepAlive(now: now, stream: &stream, disconnect: disconnect, emitFrame: emitFrame)
+  }
+
+  /// RFC 1122 section 4.2.3.6 keep-alive service for an otherwise silent
+  /// connection. A probe is due only while nothing else can be in flight —
+  /// no tracked frame, no stream or recovered output awaiting transmission,
+  /// no pending close or acknowledgement — because a connection that is
+  /// transferring anything already receives its liveness evidence from the
+  /// transfer itself. Silence is measured from the newest validated peer
+  /// activity, and each probe re-arms one further interval. After the
+  /// configured count of consecutive unanswered probes the connection is
+  /// half-open evidence rather than a living stream: it is dropped exactly
+  /// like retransmission-exhaustion silence, so the endpoint's one
+  /// connection becomes available to a living debugger again. Probing
+  /// forever is the RFC-conformant zero-maximum behavior and never drops on
+  /// silence alone.
+  private mutating func serviceKeepAlive(
+    now: UInt64,
+    stream: inout DebugOutputBuffer,
+    disconnect: () -> Void,
+    emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+  ) {
+    let interval = configuration.keepAliveNanoseconds
+    guard interval != 0, phase == .established || phase == .closeWait,
+      !hasInFlight, pendingOutputBytes == 0, stream.count == 0,
+      !finPending, !acknowledgementPending,
+      now &- keepAliveSilenceSince >= interval
+    else { return }
+    let maximum = configuration.keepAliveProbeMaximum
+    if maximum != 0, keepAliveProbesSent >= maximum {
+      reportDisconnect(disconnect)
+      stream.removeAll()
+      sendReset(emitFrame: emitFrame)
+      return
+    }
+    sendKeepAliveProbe(now: now, emitFrame: emitFrame)
+  }
+
+  /// Emit the RFC 1122 keep-alive probe: a no-data acknowledgement whose
+  /// sequence number is one position below SND.NXT, deliberately inside no
+  /// current send window. A live peer answers with its current
+  /// acknowledgement state; a peer that rebooted and no longer owns the
+  /// connection answers with a reset; silence answers nothing. The probe
+  /// consumes no sequence space and is never retransmitted — a lost probe
+  /// is indistinguishable from continued silence, and the next interval's
+  /// probe is the retransmission. Its emission is not peer activity for the
+  /// silence count but does re-arm the per-emission interval.
+  private mutating func sendKeepAliveProbe(
+    now: UInt64,
+    emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+  ) {
+    var frame = InlineArray<1514, UInt8>(repeating: 0)
+    writeDebugEthernetHeader(
+      destination: peerMAC, source: configuration.localMAC,
+      etherType: DebugEtherType.ipv4
+    ) { frame[Int($0)] = $1 }
+    _ = writeDebugTCPHeader(
+      sourcePort: configuration.port, destinationPort: peerPort,
+      sequence: localNext &- 1, acknowledgement: peerNext,
+      flags: DebugTCPFlag.ack, window: Self.receiveWindow,
+      source: configuration.localIPv4, destination: peerIPv4,
+      payloadBytes: 0, payload: { _ in 0 }
+    ) { frame[Int($0) + 34] = $1 }
+    _ = writeDebugIPv4Header(
+      source: configuration.localIPv4, destination: peerIPv4, proto: 6,
+      identification: 0, timeToLive: 64,
+      payloadBytes: DebugNetworkLayout.tcpHeaderBytes
+    ) { frame[Int($0) + 14] = $1 }
+    keepAliveSilenceSince = now
+    if keepAliveProbesSent != UInt64.max { keepAliveProbesSent += 1 }
+    emitFrame(max(Self.tcpHeaderAndIPv4AndEthernetBytes, 60)) { frame[Int($0)] }
   }
 
   /// Close the debugger's side after the byte pump detached. Already queued
@@ -496,6 +601,19 @@ public struct DebugNetworkEndpoint: ~Copyable {
     rttSmoothedX8 = 0
     rttVariationX4 = 0
     retransmitAfterSynLoss = false
+    keepAliveSilenceSince = 0
+    keepAliveProbesSent = 0
+  }
+
+  /// Record liveness evidence of the peer. Only validated connection input
+  /// — the completing handshake acknowledgement and synchronized-state
+  /// segments past every control, reset and acknowledgement-scope refusal —
+  /// reaches here: a challenge-refused or damaged segment is exactly the
+  /// forged or stale wire noise the silence measurement exists to see
+  /// through, so it must not postpone the probes.
+  private mutating func notePeerActivity(now: UInt64) {
+    keepAliveSilenceSince = now
+    keepAliveProbesSent = 0
   }
 
   /// Clear all undelivered input evidence. Consumed bytes have already had
@@ -1454,6 +1572,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     // measured path rather than on the composition's pre-evidence guess.
     measureRoundTrip(now: now)
     clearInFlight()
+    notePeerActivity(now: now)
     phase = .established
     guard connect() else {
       phase = .established
@@ -1547,6 +1666,13 @@ public struct DebugNetworkEndpoint: ~Copyable {
       return
     }
     guard tcp.flags & DebugTCPFlag.ack != 0 else { return }
+
+    // Everything past the control, reset and acknowledgement-scope refusals
+    // above is validated input of this exact connection: its sequence and
+    // acknowledgement values are bound to connection state a blind sender
+    // cannot know, so even a segment that stores no new reassembly byte is
+    // peer liveness evidence for keep-alive silence measurement.
+    notePeerActivity(now: now)
 
     // RFC 5681 fast retransmission is exact loss evidence only for a pure
     // duplicate acknowledgement: no sequence-consuming input, no reset, the

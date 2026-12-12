@@ -73,6 +73,15 @@ struct LiveSpaceCallContext<M: MemoryCallMachine>: MemoryCallContext {
   // address gets the same unpredictable placement a Memory caller gets.
   func drawPlacementEntropy() -> UInt64? { machine.placementEntropy() }
 
+  // Composition operations over a live space execute on behalf of the same
+  // thread the machine observes. The call layer's placement scope therefore
+  // reads the same firmware node as a caller-backed Memory context instead
+  // of falling back to machine-wide placement for composition-initiated
+  // backing.
+  func firstTouchMemoryNode() -> Int? {
+    firstTouchAllocationNode(of: machine, in: memory.objects)
+  }
+
   // Section 13.6: the tables lose the range and every processor's cached
   // copy is gone before the mapping metadata changes. The space is alive,
   // so this is the real revocation the teardown context never needs.

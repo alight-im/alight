@@ -75,15 +75,12 @@ extension KernelMemorySpace {
       guard let slot = unsafe space.pointee.slot(ofAddressSpace: map) else { return false }
       let commit = unsafe MemorySyncCalls(  // Invariant: `space` is the pinned memory space, alive for the kernel lifetime as for the function.
         LiveSpaceCallContext(space: space, slot: slot, machine: machine))
-      let allocationNode = unsafe firstTouchAllocationNode(  // Invariant: as above; topology is immutable composition state read under the memory lock.
-        of: machine, in: space.pointee.memory.objects)
       // Explicit commitment is first touch by the thread that asked for it,
-      // exactly as a fault or caller write is. Keep the node hint scoped to
-      // this serialized backing operation rather than inventing a second
-      // placement contract for composition-owned commit.
-      return unsafe space.pointee.memory.objects.withAllocationNode(allocationNode) {  // Invariant: as above; the scoped hint lives only inside this memory serialization.
-        unsafe commit.commitRangeInCaller(base: base, length: size)  // Invariant: as above; the context only names pinned state under the memory lock.
-      }
+      // exactly as a fault or caller write is. The call layer scopes that
+      // node hint through `LiveSpaceCallContext`'s machine evidence, so this
+      // composition path and the caller-backed Memory.commit operation share
+      // one placement contract rather than nesting a second one here.
+      return unsafe commit.commitRangeInCaller(base: base, length: size)  // Invariant: as above; the context only names pinned state under the memory lock.
     }
     // Even a refused commit can have restored backing for an earlier fragment
     // before the refusal; the threshold sample belongs to the completed

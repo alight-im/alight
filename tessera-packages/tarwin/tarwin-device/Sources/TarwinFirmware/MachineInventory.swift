@@ -932,6 +932,34 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     for function in found {
       evidence.append(probePciFunction(function, segment: host.segment, access: &access))
     }
+    // The exact root-to-target device/function path ACPI DMAR bridge scopes
+    // name, with the target's bridge/endpoint header fact retained for the
+    // firmware scope type. Bus numbers are deliberately absent after the
+    // first step: the firmware path and this topology both identify the
+    // bridge chain, while later bus renumbering does not change which path a
+    // function is on.
+    func pciTopologyPath(of index: Int) -> FirmwareVtdPciTopologyPath? {
+      var outward: [UInt8] = []
+      var at = index
+      while evidence.indices.contains(at) {
+        let function = evidence[at].function
+        guard function.device < 32, function.functionNumber < 8 else { return nil }
+        outward.append(UInt8(function.device << 3 | function.functionNumber))
+        if function.parent < 0 {
+          guard function.bus <= 255 else { return nil }
+          return FirmwareVtdPciTopologyPath(
+            startBus: UInt8(function.bus), deviceFunctionSteps: Array(outward.reversed()),
+            targetIsBridge: evidence[index].isBridge)
+        }
+        // visitEcam's parent indices always refer to an earlier function. Keep
+        // the malformed non-earlier shape fail-closed rather than looping on
+        // configuration evidence this composition does not control.
+        guard function.parent < at else { return nil }
+        at = function.parent
+      }
+      return nil
+    }
+    let pciTopologyPaths = evidence.indices.map { pciTopologyPath(of: $0) }
     var aliasPairs = host.aliases.map { ($0.first, $0.second) }
     var directCoverage = [Bool](repeating: true, count: evidence.count)
     if case .none = host.iommu {
@@ -972,7 +1000,10 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       }
     } else if case .vtd(let table) = host.iommu {
       for (index, item) in evidence.enumerated() {
-        switch table.translation(segment: host.segment, requester: item.requester) {
+        switch table.translation(
+          segment: host.segment, requester: item.requester,
+          topologyPath: pciTopologyPaths[index])
+        {
         case .covered(let unit):
           iommuTranslations[.pci(segment: host.segment, requester: item.requester)] =
             .vtdRequester(unit: unit, requester: item.requester)

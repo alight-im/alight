@@ -370,6 +370,58 @@ public struct VGicv3ITS {
       cpu: Int(slot.cpu), priority: slot.priority)
   }
 
+  /// Visit every occupied translation currently targeting `cpu`, in pool
+  /// order. This is the enumeration primitive cache-synchronization passes
+  /// need; it exposes copies rather than references, so visitors cannot
+  /// mutate translation state behind the validation boundary. Because the
+  /// pool is fixed, the pass is bounded independently of guest history.
+  public func forEachTranslation(cpu: Int, _ body: (VGicItsTranslation) -> Void) {
+    guard cpu >= 0 && cpu < cpuCount else { return }
+    var index = 0
+    while index < itsTranslationCount {
+      let slot = slots[index]
+      if slot.occupied, slot.cpu != .max, Int(slot.cpu) == cpu {
+        body(
+          VGicItsTranslation(
+            device: UInt32(slot.device), event: slot.event,
+            collection: UInt32(slot.collection), intid: slot.intid, cpu: cpu,
+            priority: slot.priority))
+      }
+      index += 1
+    }
+  }
+
+  /// Apply one exact cache-synchronization pass over every translation
+  /// currently targeting `cpu`. The closure proves the newer configuration
+  /// of one interrupt identifier — in the virtual composition, by reading
+  /// the architectural LPI configuration byte of guest memory — or returns
+  /// nil when that proof impossible. A nil stops the pass at that interrupt
+  /// and reports failure: translations already synchronized keep their
+  /// proven newer values, the interrupt whose evidence failed keeps its
+  /// previous exact state, and no later translation is examined, so the
+  /// caller never mistakes a partial pass for a completed invalidation.
+  ///
+  /// This iteration lives inside the type because applying proven values
+  /// while visiting requires exclusive access to the slots throughout;
+  /// performing both through the public enumeration closure would overlap
+  /// the read access of the enumeration with the write access of every
+  /// application.
+  public mutating func updateConfigurations(
+    cpu: Int, _ configuration: (UInt32) -> (enabled: Bool, priority: UInt8)?
+  ) -> Bool {
+    guard cpu >= 0 && cpu < cpuCount else { return false }
+    var index = 0
+    while index < itsTranslationCount {
+      if slots[index].occupied, slots[index].cpu != .max, Int(slots[index].cpu) == cpu {
+        guard let newer = configuration(slots[index].intid) else { return false }
+        slots[index].enabled = newer.enabled
+        slots[index].priority = newer.priority
+      }
+      index += 1
+    }
+    return true
+  }
+
   /// A device MSI/MSI-X edge. Unknown or discarded translations cannot latch
   /// state and therefore cannot become visible later.
   public mutating func postInterrupt(device: UInt32, event: UInt32) -> Bool {
