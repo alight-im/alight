@@ -43,7 +43,7 @@ public struct MountedWrite: ~Copyable {
     guard caller.exit == nil else { return .denied }
     let table = caller.handleReader
     guard (length == 0) == (stage == nil),
-      length == 0 || offset == .max || UInt64(length - 1) <= UInt64.max - offset
+      length == 0 || offset == .max || UInt64(length) <= UInt64.max - offset
     else { return .invalid }
     if let s = stage {
       guard s.id != 0, s.backing != 0, !s.writable, s.length == length,

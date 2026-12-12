@@ -165,16 +165,23 @@ public API.
 
 Beyond the read-only request set: `write` consumes the exact input share,
 reports the consumed byte count and treats offset `UInt64.max` as an
-`O_APPEND` server-side append; `create` takes the name as input and the kind
+`O_APPEND` server-side append. A.5 positions are u64 while the host's
+`off_t` is signed. Positions outside the signed space are exact EOF for a
+read, growth entirely outside it answers `noSpace`, a positional write
+crossing it reports its representable prefix as the protocol's short write,
+and hole/zero allocation is clamped to its in-file intersection before any
+`off_t` arithmetic; `create` takes the name as input and the kind
 in `offset` (1 file, 2 directory) and returns the node; `remove` takes the
 name; `rename` takes `old 0x00 new` from directory `node` to directory
 `other`, with the host's atomic no-replace and exchange operations where its
 backing filesystem has them and an unsupported answer where it does not.
-When source and destination already hard-link one inode, POSIX defines the
-rename as a successful no-op; the volume preserves both node identities
-rather than mistaking that answer for a move. `symbolicLink` takes
-`name 0x00 target` (a target of at most 4,096
-bytes) and returns the new node; `readLink` returns exact link contents and
+An occupied destination answers exists in no-replace mode before either
+object's type is considered; directory displacement rules apply only once
+the mode admits displacement. When source and destination already hard-link
+one inode, POSIX defines the rename as a successful no-op; the volume
+preserves both node identities rather than mistaking that answer for a move.
+`symbolicLink` takes `name 0x00 target` (a target of at most 4,096 bytes)
+and returns the new node; `readLink` returns exact link contents and
 `.noSpace` without a prefix when the output share is too small;
 `setAttributes` sets the size to `offset`; `flush` synchronizes the inode
 itself, including through a write-only descriptor when the host file admits

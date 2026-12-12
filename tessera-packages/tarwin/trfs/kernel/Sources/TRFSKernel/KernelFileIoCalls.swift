@@ -59,7 +59,17 @@ extension KernelFileContext: FileIoContext {
     while at < length {
       let size = unsafe Int(min(length - at, UInt64(mount.bounce.count)))
       let piece = unsafe UnsafeMutableRawBufferPointer(rebasing: mount.bounce[0..<size])
-      let position = offset == .max ? UInt64.max : offset &+ done
+      // A read has no append sentinel. UInt64.max is already EOF, and no
+      // honest volume can produce a byte there that would make the next
+      // position wrap; even then arithmetic must fail closed rather than
+      // restart the range at zero.
+      let position: UInt64
+      if offset == .max {
+        position = .max
+      } else {
+        guard done <= UInt64.max - offset else { return FileCode.outOfRange }
+        position = offset + done
+      }
       switch unsafe mount.namespace.readFile(
         in: mount.volume, file: file, offset: position, into: piece, mergePage: mount.merge)
       {
@@ -200,7 +210,11 @@ extension KernelFileContext: FileIoContext {
         }
       }
       if write, done != 0 { context.modified(view) }
-      if done == 0, let failure { return .failed(failure) }
+      // A read is short only at end-of-file. An error after an earlier
+      // piece is not EOF evidence and must not be reshaped into a short
+      // read merely because that piece reached memory.
+      if !write, let failure { return .failed(failure) }
+      if write, done == 0, let failure { return .failed(failure) }
       return FileAnswer(result0: done)
     }
     let answer =
@@ -280,7 +294,12 @@ extension KernelFileContext: FileIoContext {
             }
           }
           if write, done != 0 { context.modified(view) }
-          if done == 0, let failure {
+          // Memory-object reads carry the same rule: damage or an invalid
+          // destination is an error for the call, never a fabricated EOF.
+          if !write, let failure {
+            return .failed(failure == FileCode.invalidArgument ? FileCode.outOfRange : failure)
+          }
+          if write, done == 0, let failure {
             return .failed(failure == FileCode.invalidArgument ? FileCode.outOfRange : failure)
           }
           return FileAnswer(result0: done)

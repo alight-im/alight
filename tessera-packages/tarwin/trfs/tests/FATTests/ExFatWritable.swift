@@ -192,6 +192,9 @@ final class WritableExFatTests: XCTestCase {
     // Kinds do not replace each other, and a directory with entries is
     // not replaced.
     _ = try m.make(root, "plain file").get()
+    XCTAssertEqual(
+      m.rename(root, "plain file", root, "plain file", mode: .noReplace), .status(.exists))
+    XCTAssertNil(m.rename(root, "plain file", root, "plain file", mode: .replace))
     let full = try m.make(root, "full", directory: true).get()
     _ = try m.make(full, "occupant").get()
     let empty = try m.make(root, "empty", directory: true).get()

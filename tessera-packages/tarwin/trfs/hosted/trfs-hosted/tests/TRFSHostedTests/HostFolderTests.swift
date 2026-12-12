@@ -304,6 +304,42 @@ final class HostFolderTests: XCTestCase {
     #endif
   }
 
+  /// A.5 positions are u64 while the host's positional type is signed.
+  /// Positions outside the signed space are exact EOF for reads, while
+  /// growth there is backing exhaustion; neither is wire-malformed and
+  /// neither may overflow an off_t calculation.
+  func testSignedHostPositionBoundary() throws {
+    let f = id(call(.create, 1, offset: 1, input: Array("boundary".utf8), out: 8).1)
+    XCTAssertEqual(call(.write, f, offset: 0, input: Array("host".utf8)).0, .ok)
+    let signedMax = UInt64(Int64.max)
+
+    let atSignedEnd = call(.read, f, offset: signedMax, out: 2)
+    XCTAssertEqual(atSignedEnd.0, .ok)
+    XCTAssertEqual(atSignedEnd.1, [])
+    let beyondSignedSpace = call(.read, f, offset: .max, out: 1)
+    XCTAssertEqual(beyondSignedSpace.0, .ok)
+    XCTAssertEqual(beyondSignedSpace.1, [])
+
+    XCTAssertEqual(call(.write, f, offset: signedMax, input: [1]).0, .noSpace)
+    XCTAssertEqual(call(.write, f, offset: signedMax + 1, input: [1]).0, .noSpace)
+    XCTAssertEqual(call(.write, f, offset: signedMax + 1).0, .ok, "an empty write grows nothing")
+    XCTAssertEqual(readFile(dir + "/boundary"), "host")
+    XCTAssertEqual(call(.setAttributes, f, offset: signedMax + 1).0, .noSpace)
+
+    func allocate(_ offset: UInt64, _ length: UInt64, _ options: UInt32) -> FsStatus {
+      var input = [UInt8]()
+      for index in 0..<8 { input.append(UInt8(truncatingIfNeeded: length >> (index * 8))) }
+      for index in 0..<4 { input.append(UInt8(truncatingIfNeeded: options >> (index * 8))) }
+      return call(.allocate, f, offset: offset, input: input).0
+    }
+    // Hole and zero operations intersect only the file's bytes. Offsets or
+    // lengths outside off_t therefore do not make their beyond-EOF part
+    // malformed; the in-file intersection remains exact.
+    XCTAssertEqual(allocate(signedMax + 1, 16, 2), .ok)
+    XCTAssertEqual(allocate(1, .max, 2), .ok)
+    XCTAssertEqual(Array((readFile(dir + "/boundary") ?? "").utf8), [104, 0, 0, 0])
+  }
+
   func testCreateWriteRenameRemove() throws {
     let (s, b) = call(.create, 1, offset: 2, input: Array("new".utf8), out: 8)
     XCTAssertEqual(s, .ok)
@@ -510,8 +546,13 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(
       call(.rename, 1, other: 1, offset: 3, input: Array("moved".utf8) + [0] + Array("absent".utf8)).0,
       .notFound)
-    // A directory is never displaced.
+    // A directory is never displaced. For no-replace, however, the occupied
+    // destination is itself the failure: the answer is exists even when the
+    // directory's type would also have made displacement unsupported.
     let sub = id(call(.create, 1, offset: 2, input: Array("sub".utf8), out: 8).1)
+    XCTAssertEqual(
+      call(.rename, 1, other: 1, offset: 1, input: Array("sub".utf8) + [0] + Array("second".utf8)).0,
+      .exists)
     XCTAssertEqual(
       call(.rename, 1, other: 1, offset: 2, input: Array("moved".utf8) + [0] + Array("sub".utf8)).0,
       .unsupported)
@@ -521,6 +562,13 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(
       call(.rename, 1, other: 1, offset: 2, input: Array("sub".utf8) + [0] + Array("second".utf8)).0,
       .unsupported)
+    // The type rules do not turn renaming a directory's exact name onto
+    // itself into displacement: replace and exchange are already no-ops,
+    // while no-replace still answers exists.
+    let sameSub = Array("sub".utf8) + [0] + Array("sub".utf8)
+    XCTAssertEqual(call(.rename, 1, other: 1, offset: 1, input: sameSub).0, .exists)
+    XCTAssertEqual(call(.rename, 1, other: 1, offset: 2, input: sameSub).0, .ok)
+    XCTAssertEqual(call(.rename, 1, other: 1, offset: 3, input: sameSub).0, .ok)
     // A directory moves to an absent destination.
     XCTAssertEqual(
       call(.rename, 1, other: 1, offset: 1, input: Array("sub".utf8) + [0] + Array("moved-dir".utf8)).0,
@@ -540,6 +588,7 @@ final class HostFolderTests: XCTestCase {
     let docs = try XCTUnwrap(lookup(1, "docs"))
     let file = try XCTUnwrap(lookup(docs, "a.txt"))
     let sameName = Array("a.txt".utf8) + [0] + Array("a.txt".utf8)
+    XCTAssertEqual(call(.rename, docs, other: docs, offset: 1, input: sameName).0, .exists)
     XCTAssertEqual(call(.rename, docs, other: docs, offset: 2, input: sameName).0, .ok)
     XCTAssertEqual(lookup(docs, "a.txt"), file, "same-name replace kept the live node")
     XCTAssertEqual(call(.read, file, out: 8).1, Array("alpha".utf8))

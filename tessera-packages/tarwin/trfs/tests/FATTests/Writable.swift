@@ -179,6 +179,12 @@ final class WritableFatTests: XCTestCase {
     // Replace onto an existing file still displaces it.
     XCTAssertNil(m.rename(root, "moved.txt", root, "second.txt"))
     XCTAssertEqual(m.get(m.node("second.txt")!), pattern(100, 3))
+    // Even when a client sends the exact same-name operation the namespace
+    // layer would normally answer itself, no-replace still tells the truth
+    // about the occupied destination; replace is already a no-op.
+    XCTAssertEqual(
+      m.rename(root, "second.txt", root, "second.txt", mode: .noReplace), .status(.exists))
+    XCTAssertNil(m.rename(root, "second.txt", root, "second.txt", mode: .replace))
     // Exchange is unsupported, never emulated.
     XCTAssertEqual(
       m.rename(root, "second.txt", root, "second.txt", mode: .exchange), .status(.unsupported))

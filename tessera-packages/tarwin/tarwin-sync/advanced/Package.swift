@@ -46,7 +46,9 @@ import PackageDescription
 // permanent-completion,
 // countdown-latch, event and work-group observation sections whose consumer
 // work runs only after exact completion, open, signal or drain evidence,
-// requeue classification and lock-order depth/witness analysis.
+// bounded-word-queue close publication sections whose terminating close edge
+// still publishes across a throwing producing body, requeue classification
+// and lock-order depth/witness analysis.
 // The package belongs to layer 2 with tarwin-sync; lower layers must not
 // depend on it, and nothing in it depends on a higher layer.
 let package = Package(

@@ -488,10 +488,13 @@ public final class NinePVolume: WritableVolume {
   public func write(_ id: UInt64, offset writeOffset: UInt64, bytes: [UInt8]) throws -> Int {
     try convert {
       let append = writeOffset == .max
+      // A positional range may end at the maximum representable file size,
+      // never cross it. Validate before resolving or opening the object so
+      // an unrepresentable range cannot publish a prefix.
+      guard append || bytes.isEmpty || UInt64(bytes.count) <= .max - writeOffset
+      else { throw FsFailure(.invalid) }
       let (length, type, _) = try directoryTarget(id, name: node(id).name)
       guard type == .file else { throw FsFailure(.invalid) }
-      guard append || bytes.isEmpty || UInt64(bytes.count - 1) <= .max - writeOffset
-      else { throw FsFailure(.invalid) }
       if append, !bytes.isEmpty, client.dialect != .linux {
         // Base 9P has neither an append open mode nor an append write
         // transaction. Reading a length first and writing there is a race

@@ -486,10 +486,10 @@ public final class FuseVolume: WritableVolume, FsWatchOverflowSource {
     do {
       guard !bytes.isEmpty else { return 0 }
       let append = offset == UInt64.max
-      // A positional write's last byte must remain inside the u64 byte
-      // address space. Checking before opening the handle also prevents the
+      // A positional write may end at the maximum representable file size,
+      // never cross it. Checking before opening the handle also prevents the
       // piece loop below from trapping while forming `at + written`.
-      guard append || UInt64(bytes.count - 1) <= UInt64.max - offset else {
+      guard append || UInt64(bytes.count) <= UInt64.max - offset else {
         throw FsFailure(.invalid)
       }
       let opened = try openedFile(id, write: true, append: append)
@@ -688,17 +688,29 @@ public final class FuseVolume: WritableVolume, FsWatchOverflowSource {
         }
       }
 
+      // Renaming one exact link onto itself is already in its only final
+      // state. No-replace is the exception: the occupied destination is its
+      // failure evidence. This is decided before the host operation because
+      // even a backing filesystem without exchange can perform a no-op.
+      if parent == destination, name == newName {
+        guard mode != .noReplace else { throw FsFailure(.exists) }
+        return
+      }
+
       // ST-083's type rules are volume semantics, not optional host policy:
       // a directory moves only to an absent destination, replace never
       // displaces a directory, and exchange names two existing non-directory
       // file/link objects. FUSE/POSIX alone would permit cases A.5 forbids.
+      // No-replace never reaches a displacement question, so neither type
+      // rule applies to it; its occupied-name answer belongs to the atomic
+      // host operation itself.
       let sourceIsDirectory = subject.attributes.isDirectory
       let destinationExists = destinationAttributes != nil
       let destinationIsDirectory = destinationAttributes?.isDirectory == true
       let destinationRepresentable = destinationAttributes.flatMap { supportedNodeType($0) } != nil
-      if sourceIsDirectory && destinationExists { throw FsFailure(.unsupported) }
-      if destinationExists && destinationIsDirectory && mode != .noReplace {
-        throw FsFailure(.unsupported)
+      if mode != .noReplace {
+        if sourceIsDirectory && destinationExists { throw FsFailure(.unsupported) }
+        if destinationExists && destinationIsDirectory { throw FsFailure(.unsupported) }
       }
       if mode == .exchange {
         guard destinationExists else { throw FsFailure(.notFound) }

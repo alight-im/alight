@@ -98,11 +98,19 @@ final class NinePVolumeTests: XCTestCase {
   }
 
   func testCreateWriteReadEnumerateRenameResizeRemove() throws {
-    let (volume, _) = try volume()
+    let (volume, transport) = try volume()
     let directory = try volume.create(parent: volume.root, name: Array("dir".utf8), directory: true)
     let file = try volume.create(parent: directory, name: Array("file".utf8), directory: false)
 
     XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("hello".utf8)), 5)
+    // Two bytes at UInt64.max - 1 would need the unrepresentable length
+    // 2^64. The failure is local, before even the lookup/open prologue can
+    // publish a prefix to the peer.
+    let framesBeforeOverflow = transport.framesSeen
+    XCTAssertThrowsError(try volume.write(file, offset: UInt64.max - 1, bytes: [1, 2])) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .invalid)
+    }
+    XCTAssertEqual(transport.framesSeen, framesBeforeOverflow)
     // Base 9P has no append-open or append-write transaction. A length read
     // followed by a positioned write would race another writer, so the
     // volume tells the truth instead of emulating A.5's atomic append.

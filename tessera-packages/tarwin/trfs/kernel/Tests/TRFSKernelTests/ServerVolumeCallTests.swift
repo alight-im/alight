@@ -167,11 +167,56 @@ final class ServerVolumeCallTests: XCTestCase {
     let (done, bytes) = read(&c, file.result0, 64, at: 6)
     XCTAssertEqual(done.error, 0)
     XCTAssertEqual(String(decoding: bytes, as: UTF8.self), "from the server")
+    // UInt64.max is not a read append sentinel: it is the ordinary EOF
+    // position and reaches the server as one valid wire request.
+    let readsBeforeEOF = server.seen.filter { $0.op == .read }.count
+    let (eofDone, eofBytes) = read(&c, file.result0, 1, at: .max)
+    XCTAssertEqual(eofDone.error, 0)
+    XCTAssertEqual(eofDone.result0, 0)
+    XCTAssertEqual(eofBytes, [])
+    let eofReads = server.seen.filter { $0.op == .read }
+    XCTAssertEqual(eofReads.count, readsBeforeEOF + 1)
+    XCTAssertEqual(eofReads.last?.offset, UInt64.max)
+    // Two bytes there would need a byte position outside the u64 space. That
+    // range is invalid before another wire request, not a longer EOF read.
+    let readsBeforeInvalid = server.seen.filter { $0.op == .read }.count
+    let (invalidDone, _) = read(&c, file.result0, 2, at: .max)
+    XCTAssertEqual(invalidDone.error, 1)
+    XCTAssertEqual(server.seen.filter { $0.op == .read }.count, readsBeforeInvalid)
     let list = c.put(words([c.address(4096), 1]), at: 2048)
     XCTAssertEqual(
       refusal(&c, TarwinCall.fileWrite, [file.result0, 0, list, 1]), denied,
       "opened for reading only")
     XCTAssertEqual(host.links?.refused, 0)
+  }
+
+  /// EOF is the only short read. When a server answers an I/O failure after
+  /// an earlier transfer-sized piece, the File call completes with that
+  /// failure; the already copied prefix must not be reshaped into EOF.
+  func testAServerReadErrorAfterAPieceIsNotShortEOF() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "long", bytes: String(repeating: "x", count: 9000))
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let node = lookup(&c, root, "long")
+    let file = open(&c, node.result0, mode: TrfsOpenMode.read)
+    XCTAssertEqual(file.error, 0)
+
+    server.readsBeforeFailure = 1
+    let (done, _) = read(&c, file.result0, 9000, at: 0)
+    XCTAssertEqual(done.error, 70)
+    XCTAssertEqual(done.result0, 0)
+
+    // The memory-object form is a separate kernel transfer loop but carries
+    // the same completion rule.
+    server.readsBeforeFailure = nil
+    let header = host.memory(bytes: 9000)
+    let memory = c.install(header, rights: TarwinRights.read | TarwinRights.write)
+    server.readsBeforeFailure = 1
+    let memoryDone = c.submit(TarwinCall.fileReadMemory, [file.result0, 0, memory, 0, 9000])
+    XCTAssertEqual(memoryDone.error, 70)
+    XCTAssertEqual(memoryDone.result0, 0)
   }
 
   func testAServerAppendIsOneAtomicRequestOrNothing() throws {

@@ -1006,7 +1006,13 @@ public final class ExFatFileSystem<M: MutableVolumeMedia> {
     var record = nodes[id]!
     var target = try held(destination, newName)
     if parent == destination, let found = target, found.slot == source.slot {
-      if source.name == newName { return }
+      // Even when the namespace layer normally answers the exact same-name
+      // no-op without a wire request, the server operation itself must keep
+      // no-replace truthful: that destination is occupied.
+      if source.name == newName {
+        if mode == .noReplace { throw FsFailure(.exists) }
+        return
+      }
       // The same set under another spelling: it is written anew.
       target = nil
     }
@@ -1141,8 +1147,12 @@ public final class ExFatFileSystem<M: MutableVolumeMedia> {
     guard at < UInt64(maxFileBytes) else { throw FsFailure(.noSpace) }
     let from = Int(at)
     var runs = try chain(id, node)
+    // Cap in u64 before converting back to the implementation's Int byte
+    // positions: a huge caller input must never overflow `from + count`
+    // before the volume ceiling is applied.
+    let end = at + min(UInt64(bytes.count), UInt64(maxFileBytes) - at)
     let grown = try reserve(
-      runs, from: from, end: min(from + bytes.count, maxFileBytes), partial: true)
+      runs, from: from, end: Int(end), partial: true)
     try beginChange()
     let before = node
     if !grown.fresh.isEmpty {

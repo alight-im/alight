@@ -93,11 +93,12 @@ final class MountedWriteTests: XCTestCase {
     let share = FsShare(volume: 9, id: 91, backing: 77, offset: 0, length: length, writable: false)
     let writableShare = FsShare(
       volume: 9, id: 91, backing: 77, offset: 0, length: length, writable: true)
-    func begin(_ name: UInt64, stage: FsShare?, call: UInt64 = TarwinCall.fileWrite)
-      -> FileWriteStart
-    {
+    func begin(
+      _ name: UInt64, stage: FsShare?, call: UInt64 = TarwinCall.fileWrite,
+      offset: UInt64 = .max
+    ) -> FileWriteStart {
       MountedWrite.begin(
-        call: call, name: name, port: sink, key: 42, offset: .max, length: length, stage: stage,
+        call: call, name: name, port: sink, key: 42, offset: offset, length: length, stage: stage,
         caller: caller, ports: &ports,
         resolve: { h in
           h == UnsafePointer(file) ? MountedFile(volume: 9, epoch: 17, node: 55) : nil
@@ -106,8 +107,9 @@ final class MountedWriteTests: XCTestCase {
     }
     guard case .denied = begin(readOnly, stage: share),
       case .invalid = begin(write, stage: writableShare),
+      case .invalid = begin(write, stage: share, offset: .max - 10),
       case .unsupported = begin(write, stage: share, call: TarwinCall.fileRead)
-    else { return XCTFail("capability or share-direction check") }
+    else { return XCTFail("capability, range or share-direction check") }
     guard case .ready(var op) = begin(write, stage: share) else { return XCTFail("not ready") }
 
     let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)

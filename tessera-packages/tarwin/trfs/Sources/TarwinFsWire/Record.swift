@@ -140,10 +140,13 @@ private func fsOperationFieldsValid(_ record: FsRecord) -> Bool {
 /// facts are part of validity: a rename carries a defined mode in `offset`,
 /// `allocate` carries exactly its twelve-byte length/options input, the
 /// operations whose offset has no meaning carry zero there, and `create`
-/// carries only its file/directory kind. Output-share capacity is not
-/// collapsed into these facts: too little room is an operation answer
-/// (invalid, unsupported or no-space as the operation defines), not a
-/// different wire operation.
+/// carries only its file/directory kind. Read positions are byte positions:
+/// reading beyond end-of-file is an ordinary short answer, so their check is
+/// the representability of the last requested position. A positional write is
+/// stricter because file length is a u64: it may end exactly at `UInt64.max`
+/// but may never cross it. Output-share capacity is not collapsed into these
+/// facts: too little room is an operation answer (invalid, unsupported or
+/// no-space as the operation defines), not a different wire operation.
 public func fsRequestValid(_ record: FsRecord) -> Bool {
   guard record.id != 0, record.node != 0,
     (record.other != 0) == (record.op == .rename || record.op == .link || record.op == .clone),
@@ -153,7 +156,7 @@ public func fsRequestValid(_ record: FsRecord) -> Bool {
     record.op != .read || record.outputBytes == 0
       || UInt64(record.outputBytes - 1) <= .max - record.offset,
     record.op != .write || record.inputBytes == 0 || record.offset == .max
-      || UInt64(record.inputBytes - 1) <= .max - record.offset,
+      || UInt64(record.inputBytes) <= .max - record.offset,
     fsOperationFieldsValid(record),
     record.op != .rename || FsRenameMode(rawValue: record.offset) != nil,
     record.op != .allocate || record.inputBytes == 12

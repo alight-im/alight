@@ -605,6 +605,12 @@ final class FuseVolumeTests: XCTestCase {
     XCTAssertThrowsError(try volume.write(file, offset: UInt64.max - 1, bytes: [1, 2, 3])) {
       XCTAssertEqual(($0 as? FsFailure)?.status, .invalid)
     }
+    // The off-by-one boundary matters: two bytes starting at UInt64.max - 1
+    // would need length 2^64 even though a last-byte-index form of the check
+    // would still fit in u64.
+    XCTAssertThrowsError(try volume.write(file, offset: UInt64.max - 1, bytes: [1, 2])) {
+      XCTAssertEqual(($0 as? FsFailure)?.status, .invalid)
+    }
     XCTAssertEqual(transport.openFlags.count, opens)
   }
 
@@ -623,6 +629,22 @@ final class FuseVolumeTests: XCTestCase {
     XCTAssertThrowsError(
       try volume.rename(parent: 1, name: [102], to: 1, newName: [101], mode: .exchange)
     ) { XCTAssertEqual(($0 as? FsFailure)?.status, .unsupported) }
+    // No-replace never reaches the displacement type rules: the occupied
+    // destination is already its failure evidence.
+    XCTAssertThrowsError(
+      try volume.rename(parent: 1, name: [102], to: 1, newName: [101], mode: .noReplace)
+    ) { XCTAssertEqual(($0 as? FsFailure)?.status, .exists) }
+    XCTAssertThrowsError(
+      try volume.rename(parent: 1, name: [100], to: 1, newName: [101], mode: .noReplace)
+    ) { XCTAssertEqual(($0 as? FsFailure)?.status, .exists) }
+
+    // The exact same entry is already in its only final state even when it
+    // is a directory, but no-replace still reports the occupied destination.
+    XCTAssertNoThrow(try volume.rename(parent: 1, name: [100], to: 1, newName: [100], mode: .replace))
+    XCTAssertNoThrow(try volume.rename(parent: 1, name: [100], to: 1, newName: [100], mode: .exchange))
+    XCTAssertThrowsError(
+      try volume.rename(parent: 1, name: [100], to: 1, newName: [100], mode: .noReplace)
+    ) { XCTAssertEqual(($0 as? FsFailure)?.status, .exists) }
 
     XCTAssertEqual(try volume.lookup(parent: 1, name: [100]), sourceDirectory)
     XCTAssertEqual(try volume.lookup(parent: 1, name: [101]), destinationDirectory)

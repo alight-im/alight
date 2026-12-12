@@ -2198,4 +2198,128 @@ final class BoundedWordQueueTests: XCTestCase {
     XCTAssertEqual(maskDepth, 0)
     XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
   }
+
+  /// A scoped close runs its body before the close edge and pairs a normal
+  /// result with the exact winning close report. The body observes the
+  /// queue still open; after return the queued producer holds exact terminal
+  /// evidence and the buffered word remains drainable.
+  func testScopedCloseTerminatesQueueAfterBody() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.tryEnqueue(71), .stored)
+    guard case .queued(let producer) = fixture.queue.enqueue(
+      72, thread: 3, context: 103)
+    else { return XCTFail("producer did not queue") }
+    var machine = BoundedQueueMachine()
+
+    let result: BlockingScopedWordCloseResult<Int> =
+      fixture.queue.withCloseBlocking(machine: &machine) {
+        XCTAssertEqual(fixture.queue.snapshot().occupancy, 1)
+        XCTAssertEqual(fixture.queue.snapshot().queuedProducers, 1)
+        return 42
+      }
+    guard case .closed(let value, report: let report) = consume result else {
+      return XCTFail("scoped close did not win the close edge")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertEqual(
+      report,
+      KernelBoundedWordQueueCloseReport(
+        occupancy: 1, closedProducers: 1, closedConsumers: 0))
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 3)
+    XCTAssertEqual(fixture.queue.consumeWake(producer), .consumed(.closed))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(71))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  /// A close edge that already won is exact redundant evidence: the body
+  /// still runs exactly once and its result is carried, while no further
+  /// waiter termination or queue mutation exists.
+  func testScopedCloseAlreadyClosedCarriesBodyResult() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    var machine = BoundedQueueMachine()
+    guard case .closed = fixture.queue.close() else {
+      return XCTFail("close edge did not complete")
+    }
+    var bodyRuns = 0
+
+    let result: BlockingScopedWordCloseResult<Int> =
+      fixture.queue.withCloseBlocking(machine: &machine) {
+        bodyRuns += 1
+        return 9
+      }
+    guard case .alreadyClosed(let value) = consume result else {
+      return XCTFail("scoped close after close was not already-closed evidence")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.wakes.isEmpty)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  /// A throwing producer composition still closes the queue before the
+  /// error escapes, so consumers the composition represented as terminating
+  /// cannot be stranded behind a queue whose producing work already failed.
+  func testScopedClosePublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    guard case .queued(let consumer) = fixture.queue.dequeue(
+      thread: 4, context: 104)
+    else { return XCTFail("consumer did not queue") }
+    var machine = BoundedQueueMachine()
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedWordCloseResult<Int> =
+        try fixture.queue.withCloseBlocking(machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedWordFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped close body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedWordFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.wakes.map(\.thread), [4])
+    XCTAssertEqual(fixture.queue.consumeWake(consumer), .consumed(.closed))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  /// The interrupt-safe scoped close keeps the arbitrary body outside the
+  /// architecture mask while the monotonic close transition and its exact
+  /// waiter termination forwarding run inside one mask/restore pair.
+  func testScopedCloseInterruptsMasksOnlyCloseEdge() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    guard case .queued = fixture.queue.dequeue(thread: 5, context: 105) else {
+      return XCTFail("consumer did not queue")
+    }
+    var machine = BoundedQueueMachine()
+    var maskDepth = 0
+    var maxDepth = 0
+    var bodySawMasked = false
+    let mask: () -> UInt64 = {
+      maskDepth += 1
+      maxDepth = max(maxDepth, maskDepth)
+      return UInt64(maskDepth)
+    }
+    let restore: (UInt64) -> Void = { _ in maskDepth -= 1 }
+
+    let result: BlockingScopedWordCloseResult<Int> =
+      fixture.queue.withCloseBlockingInterrupts(
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        bodySawMasked = maskDepth != 0
+        return 10
+      }
+    guard case .closed(let value, report: let report) = consume result else {
+      return XCTFail("interrupt-safe scoped close did not win the close edge")
+    }
+    XCTAssertEqual(value, 10)
+    XCTAssertEqual(report.closedConsumers, 1)
+    XCTAssertFalse(bodySawMasked)
+    XCTAssertEqual(maxDepth, 1)
+    XCTAssertEqual(maskDepth, 0)
+    XCTAssertEqual(machine.wakes.map(\.thread), [5])
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
 }

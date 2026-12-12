@@ -632,6 +632,31 @@ public final class HostFolderVolume: @unchecked Sendable {
 
   private func le(_ v: UInt64) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: v >> ($0 * 8)) } }
 
+  /// The host's signed positional ceiling. A.5 byte positions are u64s,
+  /// while `off_t` cannot name every one of them. Positions beyond the
+  /// signed ceiling are certainly beyond the end of any host file; writes
+  /// cannot reach them, and reads there are empty rather than malformed.
+  private static var hostPositionMax: UInt64 { UInt64(Int64.max) }
+
+  /// The number of requested read positions representable to the host,
+  /// capped at the signed ceiling so forming a later `off_t` can never
+  /// overflow. Positions dropped by the cap are beyond every host file's
+  /// end, so the resulting short read is exact rather than a refusal.
+  private static func hostReadPositions(offset: UInt64, count: UInt32) -> Int {
+    guard count != 0, offset <= hostPositionMax else { return 0 }
+    let positions = hostPositionMax - offset + 1
+    return Int(min(UInt64(count), positions))
+  }
+
+  /// The number of bytes of a positional write whose end stays inside the
+  /// host's representable file-length space. A short write at that ceiling
+  /// is the backing file system's truthful answer, never a u64 wrap.
+  private static func hostWritableBytes(offset: UInt64, count: Int) -> Int {
+    guard offset <= hostPositionMax else { return 0 }
+    let capacity = hostPositionMax - offset
+    return capacity >= UInt64(count) ? count : Int(capacity)
+  }
+
   private func entry(_ id: UInt64, _ path: [[UInt8]], _ st: stat) -> [UInt8]? {
     let kind = Self.kind(st)
     guard kind.dir || kind.file || kind.symlink else { return nil }
@@ -726,13 +751,16 @@ public final class HostFolderVolume: @unchecked Sendable {
       return entry(id(for: p), p, st).map(reply) ?? (.invalid, 0)
 
     case .read:
-      guard r.input == 0, r.outputBytes <= 1 << 20, r.offset <= UInt64(Int64.max) else {
-        return (.invalid, 0)
-      }
+      guard r.input == 0, r.outputBytes <= 1 << 20 else { return (.invalid, 0) }
+      let positions = Self.hostReadPositions(offset: r.offset, count: r.outputBytes)
       let fd = openFile(path, O_RDONLY)
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
-      var buf = [UInt8](repeating: 0, count: Int(r.outputBytes))
+      // Positions outside the host's signed positional space are beyond the
+      // end of every file it can hold. They are an exact empty read, while
+      // the open above still proves that the object itself exists.
+      guard positions != 0 else { return reply([]) }
+      var buf = [UInt8](repeating: 0, count: positions)
       var done = 0
       while done < buf.count {
         let n = buf.withUnsafeMutableBytes {
@@ -746,8 +774,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       return reply(Array(buf.prefix(done)))
 
     case .write:
-      guard r.output == 0, r.offset == UInt64.max || r.offset <= UInt64(Int64.max)
-      else { return (.invalid, 0) }
+      guard r.output == 0 else { return (.invalid, 0) }
       guard r.inputBytes <= 1 << 20,
         let data = r.inputBytes == 0
           ? [] : shares.load(request: r.id, share: r.input, length: r.inputBytes),
@@ -758,12 +785,20 @@ public final class HostFolderVolume: @unchecked Sendable {
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
       if data.isEmpty { return (.ok, 0) }
+      let writable = append ? data.count : Self.hostWritableBytes(offset: r.offset, count: data.count)
+      // A nonempty positional write entirely outside the signed host file
+      // length space is a valid A.5 request the backing filesystem cannot
+      // satisfy. That is resource exhaustion at the backing ceiling, not a
+      // malformed wire request; a cross-boundary write reports the exact
+      // representable prefix as the short write the file protocol allows.
+      guard writable != 0 else { return (.noSpace, 0) }
+      let payload = writable == data.count ? data : Array(data.prefix(writable))
       // One system call is the strongest host append-position guarantee: an
       // append is never split into separately positioned writes. Short writes
       // are legal File results, so there is no loop after a partial transfer.
       var n: Int
       repeat {
-        n = data.withUnsafeBytes {
+        n = payload.withUnsafeBytes {
           append
             ? write(fd, $0.baseAddress!, $0.count)
             : pwrite(fd, $0.baseAddress!, $0.count, off_t(r.offset))
@@ -781,25 +816,46 @@ public final class HostFolderVolume: @unchecked Sendable {
       // exactly its semantics; hole punching and end-of-file preallocation
       // use Darwin's exact operations where their narrower backing contract
       // covers the request.
-      guard r.output == 0, r.inputBytes == 12, r.offset <= UInt64(Int64.max),
+      guard r.output == 0, r.inputBytes == 12,
         let payload = shares.load(request: r.id, share: r.input, length: 12), payload.count == 12
       else { return (.invalid, 0) }
       var length: UInt64 = 0
       for index in 0..<8 { length |= UInt64(payload[index]) << (UInt64(index) * 8) }
       var options: UInt32 = 0
       for index in 0..<4 { options |= UInt32(payload[8 + index]) << (UInt32(index) * 8) }
-      guard length != 0, length <= UInt64(Int64.max), options & ~3 == 0, options & 3 != 3
-      else { return (.invalid, 0) }
+      guard length != 0, options & ~3 == 0, options & 3 != 3 else { return (.invalid, 0) }
       let punch = options & 1 != 0, zero = options & 2 != 0
       #if os(Linux)
       let fd = openFile(path, O_WRONLY)
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
+      var info = stat()
+      guard fstat(fd, &info) == 0 else { return (Self.status(errno), 0) }
+      guard info.st_size >= 0 else { return (.io, 0) }
+      let size = UInt64(info.st_size)
+      let amount: UInt64
+      if punch || zero {
+        // Hole and zero ranges have no bytes to change beyond EOF. Clamp to
+        // the in-file intersection before converting to signed host positions:
+        // a valid u64 request that extends far past off_t is then exact rather
+        // than malformed or overflowing.
+        guard size > r.offset else { return (.ok, 0) }
+        amount = min(length, size - r.offset)
+        guard amount != 0 else { return (.ok, 0) }
+      } else {
+        // Preallocation reserves the whole requested range or nothing. Its
+        // end must remain inside the positional space the host syscall can
+        // represent; beyond that is backing exhaustion, not wire damage.
+        guard r.offset <= Self.hostPositionMax,
+          length <= Self.hostPositionMax - r.offset
+        else { return (.noSpace, 0) }
+        amount = length
+      }
       // FALLOC_FL_KEEP_SIZE 1, FALLOC_FL_PUNCH_HOLE 2, FALLOC_FL_ZERO_RANGE
       // 16. Every mode keeps the size: the wire's preallocation reserves
       // backing without changing the file's length.
       let mode: Int32 = punch ? 1 | 2 : zero ? 1 | 16 : 1
-      let rc = linuxFallocate(fd, mode, off_t(r.offset), off_t(length))
+      let rc = linuxFallocate(fd, mode, off_t(r.offset), off_t(amount))
       guard rc == 0 else {
         if errno == ENOSYS || errno == EOPNOTSUPP { return (.unsupported, 0) }
         return (Self.status(errno), 0)
@@ -817,8 +873,10 @@ public final class HostFolderVolume: @unchecked Sendable {
         // Linux and TRFS.
         var info = stat()
         guard fstat(fd, &info) == 0 else { return (Self.status(errno), 0) }
-        guard info.st_size > off_t(r.offset) else { return (.ok, 0) }
-        let inside = min(length, UInt64(info.st_size) - r.offset)
+        guard info.st_size >= 0 else { return (.io, 0) }
+        let size = UInt64(info.st_size)
+        guard size > r.offset else { return (.ok, 0) }
+        let inside = min(length, size - r.offset)
         let block = UInt64(max(info.st_blksize, 1))
         guard r.offset % block == 0, inside % block == 0 else {
           return (.unsupported, 0)
@@ -844,10 +902,12 @@ public final class HostFolderVolume: @unchecked Sendable {
         // and the logical file size does not move. Darwin has no equivalent
         // for a range inside or only crossing EOF, so those ranges remain
         // unsupported rather than being approximated.
+        guard r.offset <= Self.hostPositionMax,
+          length <= Self.hostPositionMax - r.offset
+        else { return (.noSpace, 0) }
         var info = stat()
         guard fstat(fd, &info) == 0 else { return (Self.status(errno), 0) }
-        guard info.st_size >= 0, UInt64(info.st_size) == r.offset,
-          length <= UInt64(Int64.max)
+        guard info.st_size >= 0, UInt64(info.st_size) == r.offset
         else { return (.unsupported, 0) }
         var store = fstore_t()
         store.fst_flags = UInt32(F_ALLOCATEALL | F_ALLOCATEPERSIST)
@@ -870,8 +930,10 @@ public final class HostFolderVolume: @unchecked Sendable {
       // EOF has no bytes to change and the length never grows.
       var info = stat()
       guard fstat(fd, &info) == 0 else { return (Self.status(errno), 0) }
-      guard info.st_size > off_t(r.offset) else { return (.ok, 0) }
-      let inside = min(length, UInt64(info.st_size) - r.offset)
+      guard info.st_size >= 0 else { return (.io, 0) }
+      let size = UInt64(info.st_size)
+      guard size > r.offset else { return (.ok, 0) }
+      let inside = min(length, size - r.offset)
       var zeros = [UInt8](repeating: 0, count: 1 << 16)
       var at: UInt64 = 0
       while at < inside {
@@ -900,7 +962,11 @@ public final class HostFolderVolume: @unchecked Sendable {
       #endif
 
     case .setAttributes:
-      guard r.input == 0, r.output == 0, r.offset <= UInt64(Int64.max) else { return (.invalid, 0) }
+      guard r.input == 0, r.output == 0 else { return (.invalid, 0) }
+      // Every u64 length is valid on the wire. A length outside off_t is a
+      // backing-capacity refusal, exactly as a too-large FAT or exFAT length
+      // is no-space rather than malformed input.
+      guard r.offset <= Self.hostPositionMax else { return (.noSpace, 0) }
       let fd = openFile(path, O_WRONLY)
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
@@ -1054,11 +1120,20 @@ public final class HostFolderVolume: @unchecked Sendable {
       guard let sourceState = lstat(from) else { return (.notFound, 0) }
       let targetState = lstat(dest)
       let sameObject = targetState.map { Self.sameInode(sourceState, $0) } ?? false
-      // A directory moves only to an absent destination, and replace and
-      // exchange never displace a directory.
-      if Self.kind(sourceState).dir, targetState != nil { return (.unsupported, 0) }
-      if let targetState, Self.kind(targetState).dir, mode != .noReplace {
-        return (.unsupported, 0)
+      // Renaming one exact path onto itself is already in its only final
+      // state. No-replace is the exception: the occupied destination is its
+      // failure evidence. This is decided before the host operation because
+      // even a backing filesystem without exchange can perform a no-op.
+      if from == dest { return mode == .noReplace ? (.exists, 0) : (.ok, 0) }
+      // No-replace never reaches a displacement question, so neither type
+      // rule applies to it. Its occupied-name answer belongs to the atomic
+      // host operation itself; a client-side existence probe would race a
+      // concurrent removal.
+      if mode != .noReplace {
+        // A directory moves only to an absent destination, and replace and
+        // exchange never displace a directory.
+        if Self.kind(sourceState).dir, targetState != nil { return (.unsupported, 0) }
+        if let targetState, Self.kind(targetState).dir { return (.unsupported, 0) }
       }
       if mode == .exchange {
         guard targetState != nil else { return (.notFound, 0) }

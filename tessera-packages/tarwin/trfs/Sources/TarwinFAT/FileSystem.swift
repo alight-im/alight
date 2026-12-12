@@ -906,7 +906,13 @@ public final class FatFileSystem<M: MutableVolumeMedia> {
     var record = nodes[id]!
     var target = try held(destination, newName)
     if parent == destination, let found = target, found.slot == source.slot {
-      if source.name == newName { return }
+      // Even when the namespace layer normally answers the exact same-name
+      // no-op without a wire request, the server operation itself must keep
+      // no-replace truthful: that destination is occupied.
+      if source.name == newName {
+        if mode == .noReplace { throw FatFailure(.exists) }
+        return
+      }
       // The same entry under another spelling: it is written anew.
       target = nil
     }
@@ -1127,7 +1133,11 @@ public final class FatFileSystem<M: MutableVolumeMedia> {
     if bytes.isEmpty { return 0 }
     guard at < UInt64(Self.maxFileBytes) else { throw FatFailure(.noSpace) }
     let from = Int(at)
-    let grown = try extend(id, node, from: from, end: min(from + bytes.count, Self.maxFileBytes))
+    // Form the capped end in u64. The format ceiling is small enough for
+    // Int, but the caller's byte count need not be small enough for
+    // `from + bytes.count` never to overflow before the cap is applied.
+    let end = at + min(UInt64(bytes.count), UInt64(Self.maxFileBytes) - at)
+    let grown = try extend(id, node, from: from, end: Int(end))
     var done = 0
     try pieces(chains[id]!.clusters, from: from, to: grown.end) { position, count in
       try writeMedia(position, Array(bytes[done..<(done + count)]))

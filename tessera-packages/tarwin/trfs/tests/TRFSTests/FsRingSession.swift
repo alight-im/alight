@@ -230,6 +230,28 @@ final class FsRingSessionTests: XCTestCase {
       op: .read, id: 1, node: 2, other: 0, offset: .max, input: 0, output: 1, inputBytes: 0,
       outputBytes: 2)
     XCTAssertNil(TRFS.FsRecord(record: p.record()))
+    // Reads beyond EOF are ordinary short reads: their wire check is whether
+    // every requested byte position is itself representable. One byte at
+    // UInt64.max is therefore a valid EOF-position read, while two bytes
+    // there would need a position outside u64. File length itself is stricter:
+    // the final byte of a maximum-size file is at UInt64.max - 1, so two
+    // bytes starting there would need length 2^64.
+    let finalPositionRead = TRFS.FsRecord(
+      op: .read, id: 1, node: 2, other: 0, offset: .max, input: 0, output: 1,
+      inputBytes: 0, outputBytes: 1)
+    XCTAssertEqual(TRFS.FsRecord(record: finalPositionRead.record()), finalPositionRead)
+    let finalRead = TRFS.FsRecord(
+      op: .read, id: 1, node: 2, other: 0, offset: .max - 1, input: 0, output: 1,
+      inputBytes: 0, outputBytes: 1)
+    XCTAssertEqual(TRFS.FsRecord(record: finalRead.record()), finalRead)
+    let finalWrite = TRFS.FsRecord(
+      op: .write, id: 1, node: 2, other: 0, offset: .max - 1, input: 1, output: 0,
+      inputBytes: 1, outputBytes: 0)
+    XCTAssertEqual(TRFS.FsRecord(record: finalWrite.record()), finalWrite)
+    let crossingWrite = TRFS.FsRecord(
+      op: .write, id: 1, node: 2, other: 0, offset: .max - 1, input: 1, output: 0,
+      inputBytes: 2, outputBytes: 0)
+    XCTAssertNil(TRFS.FsRecord(record: crossingWrite.record()))
     XCTAssertNil(FsReply(epoch: 1, id: 1, status: .io, produced: 1))
     var r = FsReply(epoch: .max, id: .max, status: .noSpace, produced: 0)!.record()
     XCTAssertEqual(FsReply(record: r)?.status, .noSpace)

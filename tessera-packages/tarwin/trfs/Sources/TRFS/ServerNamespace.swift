@@ -426,7 +426,9 @@ extension ServerVolume {
   ) -> Result<Int, TrfsNamespaceError> {
     if let error = rules.valid(file: file) { return .failure(error) }
     guard file.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
-    guard offset != .max else { return .failure(.invalidArgument) }
+    // UInt64.max has no append meaning for a read: it is the ordinary EOF
+    // position. The volume operation validates only whether every requested
+    // byte position is representable, exactly as the wire does.
     switch unsafe read(file.object, at: offset, into: bytes) {
     case .failure(let failure): return .failure(error(failure))
     case .success(let count): return .success(count)

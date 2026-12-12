@@ -203,6 +203,40 @@ final class FileContextTests: XCTestCase {
     XCTAssertEqual(host.diskDurableWrites, beforeBadWrite)
   }
 
+  /// A multi-piece File read is short only at end-of-file. Damage in a
+  /// later page is an error for the call even after the first bounce-sized
+  /// piece reached user memory; it is never reshaped into a short EOF.
+  func testAReadIntegrityFailureAfterAPieceIsNotShortEOF() throws {
+    let host = CallHost(bounce: 8192)
+    var c = Caller(host)
+    let node = create(&c, c.root(), "damaged")
+    let file = open(&c, node.result0, mode: 3)
+    XCTAssertEqual(file.error, 0)
+    XCTAssertEqual(write(&c, file.result0, [UInt8](repeating: 19, count: 9000), at: 0).result0, 9000)
+
+    // The third page holds bytes 8192..<9000 and zero fill after byte 808
+    // of its sector. Corrupt that published sector after the write: the
+    // first 8 KiB piece can still be genuine while the next piece must fail.
+    let block = try XCTUnwrap(
+      host.disk.cells.first(where: { $0.value[0] == 19 && $0.value[807] == 19 && $0.value[808] == 0 })?
+        .key)
+    var sector = try XCTUnwrap(host.disk.cells[block])
+    sector[0] ^= 1
+    host.disk.cells[block] = sector
+
+    let broken = read(&c, file.result0, 9000, at: 0).0
+    XCTAssertEqual(broken.error, 70)
+    XCTAssertEqual(broken.result0, 0)
+
+    // The memory-object form is a separate completion path with the same
+    // rule.
+    let header = host.memory(bytes: 9000)
+    let memory = c.install(header, rights: TarwinRights.read | TarwinRights.write)
+    let memoryBroken = c.submit(TarwinCall.fileReadMemory, [file.result0, 0, memory, 0, 9000])
+    XCTAssertEqual(memoryBroken.error, 70)
+    XCTAssertEqual(memoryBroken.result0, 0)
+  }
+
   func testNodeAndFileInfoReportExactSparseAllocation() {
     var c = Caller(CallHost())
     let node = create(&c, c.root(), "sparse")

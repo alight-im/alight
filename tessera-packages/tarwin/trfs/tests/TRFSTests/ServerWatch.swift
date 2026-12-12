@@ -308,6 +308,86 @@ private func withServerVolume(
 }
 
 final class ServerWatchTests: XCTestCase {
+  /// A multi-request positional range is validated as one caller range.
+  /// Without that preflight the first transfer-sized piece can be published
+  /// before arithmetic for the next piece discovers that the whole write
+  /// would cross the maximum representable file length.
+  func testPositionalRangesAreValidatedBeforeTheFirstWireRequest() throws {
+    try withServerVolume { volume, server, _ in
+      // The first 1,024-byte piece of this write would itself end exactly at
+      // UInt64.max. Only the 1,025th byte crosses the representable length,
+      // so per-piece validation would publish a prefix (and its next position
+      // would even collide with the append sentinel) before failing.
+      let writeBytes = [UInt8](repeating: 0xa5, count: 1025)
+      let writeResult = writeBytes.withUnsafeBytes {
+        volume.write(volume.root, at: .max - 1024, from: $0)
+      }
+      guard case .failure(.invalid) = writeResult else {
+        XCTFail("a write crossing the u64 file-length end must be invalid: \(writeResult)")
+        return
+      }
+      XCTAssertFalse(server.seen.contains { $0.op == .write }, "an invalid write published a prefix")
+
+      // Reads may address the EOF position UInt64.max, but no requested byte
+      // position beyond it exists. This 1,026-byte range needs one; its first
+      // transfer-sized piece is representable, so only whole-range preflight
+      // prevents that piece reaching the wire.
+      var readBytes = [UInt8](repeating: 0, count: 1026)
+      let readResult = readBytes.withUnsafeMutableBytes {
+        volume.read(volume.root, at: .max - 1024, into: $0)
+      }
+      guard case .failure(.invalid) = readResult else {
+        XCTFail("a read outside the u64 byte-position space must be invalid: \(readResult)")
+        return
+      }
+      XCTAssertFalse(server.seen.contains { $0.op == .read }, "an invalid read issued a wire request")
+
+      // One byte at UInt64.max - 1 is the final byte of a maximum-size file:
+      // it is representable and therefore reaches the server (this test
+      // server's unsupported answer is evidence only that the wire request
+      // was formed).
+      let finalByte = [UInt8]([7])
+      let finalResult = finalByte.withUnsafeBytes {
+        volume.write(volume.root, at: .max - 1, from: $0)
+      }
+      guard case .failure(.status(.unsupported)) = finalResult else {
+        XCTFail("the representable final-byte write did not reach the server: \(finalResult)")
+        return
+      }
+      let writes = server.seen.filter { $0.op == .write }
+      XCTAssertEqual(writes.count, 1)
+      XCTAssertEqual(writes.first?.offset, UInt64.max - 1)
+
+      // UInt64.max is not a read append sentinel: one byte there is an
+      // ordinary EOF-position read and is a valid wire request.
+      var eofByte = [UInt8](repeating: 0, count: 1)
+      let eofResult = eofByte.withUnsafeMutableBytes {
+        volume.read(volume.root, at: .max, into: $0)
+      }
+      guard case .failure(.status(.unsupported)) = eofResult else {
+        XCTFail("the representable EOF-position read did not reach the server: \(eofResult)")
+        return
+      }
+      let reads = server.seen.filter { $0.op == .read }
+      XCTAssertEqual(reads.count, 1)
+      XCTAssertEqual(reads.first?.offset, UInt64.max)
+    }
+  }
+
+  /// Allocate mode bits are a closed wire space even though the input is a
+  /// share payload rather than fixed-record fields. The client boundary must
+  /// not ask a server what an undefined combination means.
+  func testAllocateRejectsUndefinedModesBeforeTheWire() throws {
+    try withServerVolume { volume, server, _ in
+      XCTAssertEqual(volume.allocate(volume.root, at: 0, length: 1, options: 3), .invalid)
+      XCTAssertEqual(volume.allocate(volume.root, at: 0, length: 1, options: 4), .invalid)
+      XCTAssertEqual(
+        volume.allocate(volume.root, at: .max, length: 1, options: TrfsAllocateOptions.zeroRange),
+        .invalid)
+      XCTAssertFalse(server.seen.contains { $0.op == .allocate })
+    }
+  }
+
   func testRefusedOutputGrantWithdrawsTheInputStage() throws {
     try withServerVolume { volume, server, link in
       link.refusedGrants.insert(2)

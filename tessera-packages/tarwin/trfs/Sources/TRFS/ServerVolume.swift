@@ -643,11 +643,17 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   // MARK: Data
 
   /// Read from `offset` of the file `node` into `bytes`; short only at the
-  /// end of the file. A failure delivers nothing of the failing request.
+  /// end of the file. Reading beyond end-of-file is ordinary, so positions
+  /// rather than a file-length end are validated; the whole positional range
+  /// is representable before the first request is formed, and a failure
+  /// delivers nothing of the failing request.
   // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func read(
     _ node: UInt64, at offset: UInt64, into bytes: UnsafeMutableRawBufferPointer
   ) -> Result<Int, ServerVolumeError> {
+    guard bytes.isEmpty || UInt64(bytes.count - 1) <= UInt64.max - offset else {
+      return .failure(.invalid)
+    }
     var done = 0
     while done < bytes.count {
       let want = min(bytes.count - done, transferBytes)
@@ -665,16 +671,22 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
 
   /// Write `bytes` at `offset` of the file `node`, `UInt64.max` for the
   /// server's append position; answers the bytes the server took. An
-  /// append is one request, so that it lands in one piece.
+  /// append is one request, so that it lands in one piece. A positional
+  /// range is validated whole before the first request, so a write that
+  /// would cross the end of the representable u64 file-size space publishes
+  /// no prefix.
   // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func write(_ node: UInt64, at offset: UInt64, from bytes: UnsafeRawBufferPointer)
     -> Result<Int, ServerVolumeError>
   {
+    guard bytes.isEmpty || offset == .max || UInt64(bytes.count) <= UInt64.max - offset else {
+      return .failure(.invalid)
+    }
     var done = 0
     repeat {
       let want = min(bytes.count - done, transferBytes)
       let at = offset == .max ? offset : offset + UInt64(done)
-      guard offset == .max || want == 0 || UInt64(done + want - 1) <= UInt64.max - offset else {
+      guard offset == .max || UInt64(done + want) <= UInt64.max - offset else {
         return .failure(.invalid)
       }
       // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
@@ -790,7 +802,12 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func allocate(
     _ node: UInt64, at offset: UInt64, length: UInt64, options: UInt32
   ) -> ServerVolumeError? {
-    guard length != 0, length &+ offset >= offset, unsafe input.bytes.count >= 12 else { return .invalid }
+    guard length != 0, length <= UInt64.max - offset,
+      options & ~TrfsAllocateOptions.mask == 0,
+      options & TrfsAllocateOptions.punchHole == 0
+        || options & TrfsAllocateOptions.zeroRange == 0,
+      unsafe input.bytes.count >= 12
+    else { return .invalid }
     for index in 0..<8 { unsafe input.bytes[index] = UInt8(truncatingIfNeeded: length >> (index * 8)) }
     for index in 0..<4 {
       unsafe input.bytes[8 + index] = UInt8(truncatingIfNeeded: options >> (index * 8))

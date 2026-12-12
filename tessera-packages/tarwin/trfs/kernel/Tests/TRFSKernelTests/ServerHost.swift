@@ -46,6 +46,9 @@ final class MemoryServer {
   /// It models another user thread changing caller memory while one kernel
   /// write is already in flight.
   var writeHook: ((FsRecord) -> Void)?
+  /// Test-only backing damage: after this many successful read requests,
+  /// the next read answers I/O failure rather than end-of-file.
+  var readsBeforeFailure: Int? = nil
 
   init(requests: consuming RingEndpoint, replies: consuming RingEndpoint) {
     self.requests = requests
@@ -104,6 +107,10 @@ final class MemoryServer {
       return (.ok, entry(node.children[names[Int(r.offset)]]!), nil)
     case .read:
       guard node.type == .file else { return (.invalid, [], nil) }
+      if let remaining = readsBeforeFailure {
+        guard remaining != 0 else { return (.io, [], nil) }
+        readsBeforeFailure = remaining - 1
+      }
       guard r.offset < UInt64(node.bytes.count) else { return (.ok, [], nil) }
       let end = min(node.bytes.count, Int(r.offset) + Int(r.outputBytes))
       return (.ok, Array(node.bytes[Int(r.offset)..<end]), nil)

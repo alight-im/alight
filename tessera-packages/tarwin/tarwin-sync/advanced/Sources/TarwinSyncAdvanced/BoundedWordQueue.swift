@@ -1693,6 +1693,21 @@ public enum BlockingScopedWordBatchConsumptionResult<R: ~Copyable>: ~Copyable {
   case consumed(R, report: KernelBoundedWordQueueDequeueBatchReport)
 }
 
+/// Result of a scoped bounded-word-queue close publication section.
+/// `.closed` means this scope's publication edge won the monotonic close
+/// transition and pairs the body result with the exact close report —
+/// buffered occupancy preserved for draining plus the producer and consumer
+/// terminations that edge caused. `.alreadyClosed` means an earlier close
+/// had already won; the body result is exact evidence of completed work
+/// whose terminating close was redundant rather than absent. Both cases
+/// carry the body result because close publication has no input the scope
+/// could refuse before the body runs: close carries neither a word nor a
+/// waiting-thread identity.
+public enum BlockingScopedWordCloseResult<R: ~Copyable>: ~Copyable {
+  case closed(R, report: KernelBoundedWordQueueCloseReport)
+  case alreadyClosed(R)
+}
+
 extension KernelBoundedWordQueue {
   /// Run `body` as the work whose completion publishes `word` and perform
   /// exactly that publication through the blocking adapter before returning,
@@ -1974,5 +1989,81 @@ extension KernelBoundedWordQueue {
       "bounded word batch consumption report exceeded its output storage")
     let words = unsafe UnsafeBufferPointer(start: output.baseAddress, count: report.dequeued)
     return unsafe .consumed(try body(words), report: report)
+  }
+
+  /// Run `body` as the producing work whose termination closes the queue
+  /// and perform exactly one close publication through the blocking adapter
+  /// before returning, including when the body throws. The body runs outside
+  /// every primitive gate; close has no word or waiting-thread input the
+  /// scope could refuse upfront, so the body always runs exactly once.
+  ///
+  /// Normal return pairs the body value with the exact close evidence:
+  /// `.closed` when this scope's edge won the monotonic transition — its
+  /// report naming the drainable occupancy and every producer and consumer
+  /// termination the edge caused — or `.alreadyClosed` when an earlier
+  /// close had already won. On throwing return the same close publication
+  /// happens before the error escapes, so a failing producer composition
+  /// cannot silently strand consumers behind a queue it had already
+  /// represented as terminating. Every termination edge the close causes
+  /// reaches the same scheduler machine inside the publication's exact FIFO
+  /// order before the result or error escapes.
+  ///
+  /// This is termination assistance rather than admission: compositions
+  /// whose failed body must leave the queue open need a different explicit
+  /// state publication, exactly as with scoped permanent completion.
+  @_semantics("tarwin.context.any")
+  public borrowing func withCloseBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWordCloseResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = closeBlocking(pause: pause, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch closeBlocking(pause: pause, machine: &machine) {
+    case .closed(let report):
+      return .closed(value, report: report)
+    case .alreadyClosed:
+      return .alreadyClosed(value)
+    }
+  }
+
+  /// Interrupt-safe form of `withCloseBlocking`. The mask/restore pair
+  /// wraps only the accounting-gate section of the close publication — the
+  /// monotonic transition and every exact waiter termination forwarding —
+  /// while the caller body is never part of that architecture-masked
+  /// interval.
+  @_semantics("tarwin.context.any")
+  public borrowing func withCloseBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWordCloseResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = closeBlockingInterrupts(
+          pause: pause, machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch closeBlockingInterrupts(
+      pause: pause, machine: &machine, mask: mask, restore: restore)
+    {
+    case .closed(let report):
+      return .closed(value, report: report)
+    case .alreadyClosed:
+      return .alreadyClosed(value)
+    }
   }
 }
