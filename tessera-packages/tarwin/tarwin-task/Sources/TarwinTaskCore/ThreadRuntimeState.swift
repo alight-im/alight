@@ -116,6 +116,13 @@ public struct ThreadRuntimeState: Equatable, Sendable {
     }
   }
 
+  /// Whether this exact runtime generation has already used `unit`. This is
+  /// the non-mutating ownership truth a first-use trap boundary compares
+  /// with the scheduler's switch mask before hardware state is changed.
+  public func uses(_ unit: ExtendedVectorUnit) -> Bool {
+    enabled(unit)
+  }
+
   public mutating func firstUse(_ unit: ExtendedVectorUnit) -> ExtendedFirstUse {
     guard supports(unit) else { return .unsupported }
     if enabled(unit) { return .alreadyEnabled }

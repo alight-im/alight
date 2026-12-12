@@ -16,6 +16,7 @@ let package = Package(
     .package(path: "../../tarwin-arch-rv64"),
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-sync"),
+    .package(path: "../../tarwin-sched"),
     .package(path: "../../tarwin-mm"),
     .package(path: "../../tarwin-loader"),
     .package(path: "../../tarwin-syscall"),
@@ -39,6 +40,7 @@ let package = Package(
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinMM", package: "tarwin-mm"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
@@ -52,6 +54,7 @@ let package = Package(
       name: "TarwinTaskLifecycleTests",
       dependencies: [
         "TarwinTaskLifecycle",
+        .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "TarwinIPC", package: "TarwinIPC"),
         .product(name: "TarwinIoCompletion", package: "TarwinDevice"),

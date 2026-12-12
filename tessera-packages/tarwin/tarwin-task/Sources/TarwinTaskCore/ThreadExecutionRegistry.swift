@@ -853,6 +853,19 @@ public struct ProcessThreadRegistry: ~Copyable {
     return result
   }
 
+  /// Whether the exact generation's runtime ownership already contains
+  /// `unit`, without changing that ownership. Nil means stale execution
+  /// identity; suspension and end do not erase the historical truth because
+  /// teardown and trap composition may still need to compare it with
+  /// scheduler-owned migration state.
+  public func usesExtendedVector(
+    _ unit: ExtendedVectorUnit, of token: ThreadExecutionToken
+  ) -> Bool? {
+    guard let slot = exactIndex(of: token), let runtime = slots[slot].runtime
+    else { return nil }
+    return runtime.uses(unit)
+  }
+
   private mutating func end(
     _ slot: Int, cause: ThreadExecutionEndCause, exitCode: Int64 = 0
   ) -> Bool {

@@ -940,6 +940,17 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     threads.firstUse(unit, of: token)
   }
 
+  /// Whether the exact generation already owns `unit` in its lazy save
+  /// domain, without changing execution state. This query is part of trap
+  /// composition: the scheduler owns the migration mask while this registry
+  /// owns thread-generation truth, and a first-use boundary must prove the
+  /// two agree rather than silently normalizing either one.
+  public func usesExtendedVector(
+    _ unit: ExtendedVectorUnit, of token: ThreadExecutionToken
+  ) -> Bool? {
+    threads.usesExtendedVector(unit, of: token)
+  }
+
   /// Mark one exact generation blocked or unblocked at a scheduler wait/wake
   /// boundary. Process death does not erase this evidence while a condemned
   /// thread is still executing toward its safe point: the state remains real
