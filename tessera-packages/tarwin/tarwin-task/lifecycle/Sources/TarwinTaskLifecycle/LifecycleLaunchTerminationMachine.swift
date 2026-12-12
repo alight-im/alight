@@ -9,6 +9,7 @@ import TarwinObject
 import TarwinObjectCalls
 import TarwinSync
 import TarwinSyscall
+import TarwinTaskCore
 
 /// The complete task-lifecycle machine used when the kernel also serves the
 /// Launcher queue (Tarwin §§11.1, 11.5). `LaunchTerminationMachine` owns the
@@ -298,6 +299,22 @@ extension LifecycleLaunchTerminationMachine: ThreadControlMachine where Base: Th
   public func yield() { lifecycle.yield() }
   public var threadPointer: UInt64 { lifecycle.threadPointer }
   public func setThreadPointer(_ value: UInt64) { lifecycle.setThreadPointer(value) }
+}
+
+/// Launch termination composition is outside lifecycle, so it must retain
+/// rather than narrow lifecycle's canonical task-information machine edge.
+/// Recursive object operations made while launches are cancelled therefore see
+/// the same complete object/request pair as any other use of the composed
+/// machine.
+extension LifecycleLaunchTerminationMachine: LifecycleTaskObjectInformationMachine
+  where Base: LifecycleTaskObjectInformationMachine
+{
+  @_semantics("tarwin.context.any")
+  public func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, request: TaskObjectInformationRequest
+  ) -> ObjectInfoOutcome {
+    unsafe lifecycle.objectInfo(object, request: request)
+  }
 }
 
 extension LifecycleLaunchTerminationMachine: TaskUsageMachine where Base: TaskUsageMachine {

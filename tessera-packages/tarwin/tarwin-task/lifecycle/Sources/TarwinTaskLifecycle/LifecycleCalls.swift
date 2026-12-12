@@ -22,18 +22,19 @@ import TarwinTaskCore
 /// neither is itself one of the exception-decision lanes owned by execution
 /// routing. `Object.info` is routed beside them because its process, thread
 /// and job topics are lifecycle-owned state: the provider canonicalizes the
-/// scalar wire shape before object authority, while handle lookup, Inspect
-/// rights, object lifetime, topic production and foreign topics remain with
-/// the object context it forwards to.
-/// Keeping them as separate generic inputs preserves those boundaries instead
-/// of falsely requiring one context type to implement all three. No context
-/// shares mutable wire state through this wrapper.
+/// scalar wire shape before object authority, sends task-owned version-one
+/// evidence through the task context's object-information refinement, and
+/// leaves handle lookup, Inspect rights, object lifetime, production and
+/// foreign topics with object/machine ownership. Thread.id still uses the
+/// separate object context, while Process.launch uses the separate launch
+/// context; keeping those inputs distinct preserves their boundaries. No
+/// context shares mutable wire state through this wrapper.
 public struct LifecycleCalls<
   TaskContext: CurrentProcessContext & ExitingProcessContext & ProcessControlContext
     & ProcessCreationContext & JobControlContext & CurrentThreadContext
     & ThreadExitContext & CrashReporterContext & ThreadCreationContext & ThreadManagementContext
     & ThreadControlContext & ThreadSpawnContext & DebugCallContext & ExceptionControlContext
-    & ObjectPropertyContext,
+    & LifecycleObjectInformationContext,
   ObjectContext: ThreadObjectContext,
   LaunchContext: ProcessLaunchContext
 >: CallProvider {

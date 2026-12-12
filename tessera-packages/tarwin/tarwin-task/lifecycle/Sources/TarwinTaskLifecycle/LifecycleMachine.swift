@@ -9,6 +9,7 @@ import TarwinObject
 import TarwinObjectCalls
 import TarwinSync
 import TarwinSyscall
+import TarwinTaskCore
 
 /// The lifecycle composition of a kernel machine (Tarwin §11). This wrapper
 /// forwards every machine obligation to the architecture/memory machine under
@@ -335,6 +336,23 @@ extension LifecycleMachine: ThreadControlMachine where Base: ThreadControlMachin
   public func yield() { base.yield() }
   public var threadPointer: UInt64 { base.threadPointer }
   public func setThreadPointer(_ value: UInt64) { base.setThreadPointer(value) }
+}
+
+/// Canonical task object information is a machine-capability refinement, not
+/// an optional convenience wrapper. When the machine beneath lifecycle can
+/// receive the pinned object together with the complete validated request,
+/// lifecycle composition preserves that exact edge; when it cannot, this
+/// wrapper deliberately does not synthesize a narrowed substitute that would
+/// erase the evidence again.
+extension LifecycleMachine: LifecycleTaskObjectInformationMachine
+  where Base: LifecycleTaskObjectInformationMachine
+{
+  @_semantics("tarwin.context.any")
+  public func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, request: TaskObjectInformationRequest
+  ) -> ObjectInfoOutcome {
+    unsafe base.objectInfo(object, request: request)
+  }
 }
 
 extension LifecycleMachine: TaskUsageMachine where Base: TaskUsageMachine {

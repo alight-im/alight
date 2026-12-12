@@ -64,6 +64,9 @@ enum KiosArchives {
     coreFoundationAliasList: URL,
     includesOpenSourceFoundation: Bool,
     packageDependencies: [String: [String]] = [:],
+    swiftBuildIntermediates: URL? = nil,
+    configuration: BuildConfiguration = .debug,
+    validateFrameworkObjects: Bool = true,
     swiftExecutable: String?,
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) async throws {
@@ -72,6 +75,9 @@ enum KiosArchives {
       try await relocateCoreFoundationObjects(
         in: productsDirectory,
         aliasList: coreFoundationAliasList,
+        swiftBuildIntermediates: swiftBuildIntermediates,
+        configuration: configuration,
+        destination: destination,
         swiftExecutable: swiftExecutable,
         environment: environment)
     }
@@ -79,7 +85,10 @@ enum KiosArchives {
       ? try openSourceFoundationObjects(
         in: productsDirectory,
         appleObjectFormat: appleObjects,
-        aliasList: coreFoundationAliasList)
+        aliasList: coreFoundationAliasList,
+        swiftBuildIntermediates: swiftBuildIntermediates,
+        configuration: configuration,
+        destination: destination)
       : []
     let foundationArchive = moduleDirectory.appending(path: foundationArchiveName)
     if !foundationObjects.isEmpty {
@@ -110,7 +119,20 @@ enum KiosArchives {
     }
 
     let frameworkArchive = moduleDirectory.appending(path: frameworkArchiveName)
-    let frameworkObjects = try frameworkSetObjects(in: productsDirectory)
+    let frameworkObjectModules = try frameworkSetObjectModules(
+      in: productsDirectory,
+      swiftBuildIntermediates: swiftBuildIntermediates,
+      configuration: configuration,
+      destination: destination)
+    let frameworkObjects = frameworkObjectModules.flatMap(\.objects)
+    if validateFrameworkObjects {
+      let missing = try frameworkModulesMissingObjects(
+        in: productsDirectory, objectModules: frameworkObjectModules)
+      if !missing.isEmpty {
+        throw KCodeError.artifactMissing(
+          "object files for KiOS framework modules \(missing.joined(separator: ", "))")
+      }
+    }
     if !frameworkObjects.isEmpty {
       try await writeArchive(
         objects: frameworkObjects,
@@ -145,6 +167,26 @@ enum KiosArchives {
     #endif
   }
 
+  /// The object architecture a Swift Build intermediates tree uses. A cross
+  /// destination names it in its triple; a host build follows the machine
+  /// running KCode. When a nonstandard spelling still produced exactly one
+  /// architecture directory, object lookup uses that directory as a fallback.
+  static func objectArchitecture(for destination: Destination?) -> String? {
+    if let triple = destination?.targetTriple,
+       let architecture = triple.split(separator: "-").first {
+      return String(architecture)
+    }
+    #if arch(arm64)
+    return "arm64"
+    #elseif arch(x86_64)
+    return "x86_64"
+    #elseif arch(i386)
+    return "i386"
+    #else
+    return nil
+    #endif
+  }
+
   /// The objects of the open-source Foundation slice. On Apple object formats
   /// the Core Foundation objects are first relocatably linked with the key
   /// alias list, because Mach-O cannot express those aliases in source and an
@@ -153,10 +195,16 @@ enum KiosArchives {
   static func openSourceFoundationObjects(
     in productsDirectory: URL,
     appleObjectFormat: Bool,
-    aliasList: URL
+    aliasList: URL,
+    swiftBuildIntermediates: URL? = nil,
+    configuration: BuildConfiguration = .debug,
+    destination: Destination? = nil
   ) throws -> [URL] {
     var objects: [URL] = []
-    let coreFoundation = try moduleObjects(named: "CoreFoundationOpenSource", in: productsDirectory)
+    let coreFoundation = try moduleObjects(
+      named: "CoreFoundationOpenSource", in: productsDirectory,
+      swiftBuildIntermediates: swiftBuildIntermediates,
+      configuration: configuration, destination: destination)
     if appleObjectFormat, !coreFoundation.isEmpty {
       guard FileManager.default.fileExists(atPath: aliasList.path) else {
         throw KCodeError.artifactMissing(aliasList.path)
@@ -166,7 +214,10 @@ enum KiosArchives {
       objects.append(contentsOf: coreFoundation)
     }
     for module in foundationObjectModules {
-      objects.append(contentsOf: try moduleObjects(named: module, in: productsDirectory))
+      objects.append(contentsOf: try moduleObjects(
+        named: module, in: productsDirectory,
+        swiftBuildIntermediates: swiftBuildIntermediates,
+        configuration: configuration, destination: destination))
     }
     return objects
   }
@@ -177,10 +228,16 @@ enum KiosArchives {
   static func relocateCoreFoundationObjects(
     in productsDirectory: URL,
     aliasList: URL,
+    swiftBuildIntermediates: URL? = nil,
+    configuration: BuildConfiguration = .debug,
+    destination: Destination? = nil,
     swiftExecutable: String?,
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) async throws {
-    let objects = try moduleObjects(named: "CoreFoundationOpenSource", in: productsDirectory)
+    let objects = try moduleObjects(
+      named: "CoreFoundationOpenSource", in: productsDirectory,
+      swiftBuildIntermediates: swiftBuildIntermediates,
+      configuration: configuration, destination: destination)
     guard !objects.isEmpty else { return }
     let output = productsDirectory.appending(path: "CoreFoundationOpenSourceWithKeyAliases.o")
     if FileManager.default.fileExists(atPath: output.path) {
@@ -202,57 +259,222 @@ enum KiosArchives {
 
   /// The KiOS framework objects, excluding the modules already carried by the
   /// Foundation archive and non-framework products. Native builds leave one
-  /// object per source file under `<module>.build`; Swift Build leaves one
-  /// merged `<module>.o`. As in the harness, native target folders win when
-  /// both layouts are present.
-  static func frameworkSetObjects(in productsDirectory: URL) throws -> [URL] {
+  /// object per source file under `<module>.build`; older Swift Build products
+  /// can leave one merged `<module>.o` beside the products. Current Swift
+  /// Build keeps target objects in its intermediates tree instead. As in the
+  /// harness, native target folders win when both layouts are present.
+  static func frameworkSetObjects(
+    in productsDirectory: URL,
+    swiftBuildIntermediates: URL? = nil,
+    configuration: BuildConfiguration = .debug,
+    destination: Destination? = nil
+  ) throws -> [URL] {
+    try frameworkSetObjectModules(
+      in: productsDirectory,
+      swiftBuildIntermediates: swiftBuildIntermediates,
+      configuration: configuration,
+      destination: destination).flatMap(\.objects)
+  }
+
+  /// Framework archive objects grouped by their module. Keeping the module
+  /// boundary lets archive installation distinguish a module that produced
+  /// no objects from a module the object lookup never found.
+  static func frameworkSetObjectModules(
+    in productsDirectory: URL,
+    swiftBuildIntermediates: URL? = nil,
+    configuration: BuildConfiguration = .debug,
+    destination: Destination? = nil
+  ) throws -> [(module: String, objects: [URL])] {
     guard FileManager.default.fileExists(atPath: productsDirectory.path) else { return [] }
     let entries = try FileManager.default.contentsOfDirectory(atPath: productsDirectory.path).sorted()
-    let frameworkEntries = entries.filter { $0.hasPrefix("K") }
-      + entries.filter { $0.hasPrefix("CK") }
-    var objects: [URL] = []
+    let frameworkEntries = entries.filter {
+      $0.hasPrefix("K") || $0.hasPrefix("CK") || $0.hasPrefix("_")
+    }
+    var modules: [(module: String, objects: [URL])] = []
     for entry in frameworkEntries where entry.hasSuffix(".build") {
       let module = String(entry.dropLast(".build".count))
       guard isFrameworkArchiveModule(module) else { continue }
-      objects.append(contentsOf: try objectFiles(in: productsDirectory.appending(path: entry)))
+      modules.append((
+        module: module,
+        objects: try objectFiles(in: productsDirectory.appending(path: entry))))
     }
-    if !objects.isEmpty { return objects }
+    if modules.contains(where: { !$0.objects.isEmpty }) { return modules }
 
+    modules = []
     for entry in frameworkEntries where entry.hasSuffix(".o") {
       let module = String(entry.dropLast(".o".count))
       guard isFrameworkArchiveModule(module) else { continue }
-      objects.append(productsDirectory.appending(path: entry))
+      modules.append((module: module, objects: [productsDirectory.appending(path: entry)]))
     }
-    return objects
+    if !modules.isEmpty { return modules }
+
+    guard let swiftBuildIntermediates,
+          FileManager.default.fileExists(atPath: swiftBuildIntermediates.path)
+    else { return [] }
+    for (module, targetBuild) in try swiftBuildTargetBuilds(
+      in: swiftBuildIntermediates,
+      configurationName: swiftBuildConfigurationName(
+        configuration, productsDirectory: productsDirectory, destination: destination))
+    where isFrameworkArchiveModule(module) {
+      modules.append((
+        module: module,
+        objects: try swiftBuildObjects(in: targetBuild, destination: destination)))
+    }
+    return modules
+  }
+
+  /// Framework modules visible in the products whose object set is absent or
+  /// empty. A successful framework compile always leaves at least one object
+  /// even when source-level whole-module optimization means that object carries
+  /// few public symbols; an empty set is therefore an object-layout failure,
+  /// not a valid header-only Swift framework.
+  static func frameworkModulesMissingObjects(
+    in productsDirectory: URL,
+    objectModules: [(module: String, objects: [URL])]
+  ) throws -> [String] {
+    var modules: Set<String> = []
+    for source in [productsDirectory, productsDirectory.appending(path: "Modules", directoryHint: .isDirectory)]
+    where FileManager.default.fileExists(atPath: source.path) {
+      for entry in try FileManager.default.contentsOfDirectory(atPath: source.path)
+      where entry.hasSuffix(".swiftmodule") {
+        let module = String(entry.dropLast(".swiftmodule".count))
+        if isFrameworkArchiveModule(module) { modules.insert(module) }
+      }
+    }
+    let objectsByModule = Dictionary(
+      objectModules.map { ($0.module, $0.objects) }, uniquingKeysWith: { first, _ in first })
+    return modules.filter { objectsByModule[$0]?.isEmpty != false }.sorted()
   }
 
   /// Whether `module` belongs in the framework aggregate. The umbrella target
   /// itself is empty; CoreFoundation, KObjectiveC, KCoreGraphics and KIOSurface
   /// are already part of the Foundation archive because Foundation re-exports
-  /// or implements that object-model surface. App, test,
-  /// scenario, reference and compiler-tool products are not framework API.
+  /// or implements that object-model surface. Apple framework-integration
+  /// modules use underscore-prefixed cross-import names and still carry
+  /// framework objects. App, test, scenario, reference and compiler-tool
+  /// products are not framework API.
   static func isFrameworkArchiveModule(_ module: String) -> Bool {
-    guard module.hasPrefix("K") || module.hasPrefix("CK") else { return false }
+    if module.hasPrefix("_") {
+      guard module.contains("_SwiftUI") || module.contains("_UIKit")
+        || module.contains("_WidgetKit") || module.contains("_AppIntents")
+      else { return false }
+    } else {
+      guard module.hasPrefix("K") || module.hasPrefix("CK") else { return false }
+    }
     guard !["CoreFoundation", "KObjectiveC", "KCoreGraphics", "KIOSurface", "KiosFrameworkSet", "KiOSSDK"].contains(module)
     else { return false }
     return !module.hasSuffix("-tool")
+      && !module.hasSuffix("Macros")
       && !module.hasSuffix("App")
       && !module.hasSuffix("Tests")
       && !module.hasSuffix("Scenarios")
       && !module.hasSuffix("AppleReference")
   }
 
-  /// One module's objects. Swift Build writes a merged `<module>.o` beside
-  /// the products; the native build system writes one object per compilation
-  /// underneath `<module>.build`.
-  static func moduleObjects(named module: String, in productsDirectory: URL) throws -> [URL] {
+  /// One module's objects. Older Swift Build products can carry a merged
+  /// `<module>.o` beside the products; the native build system writes one
+  /// object per compilation underneath `<module>.build`; current Swift Build
+  /// writes them under `<module>-t.build` in the intermediates tree.
+  static func moduleObjects(
+    named module: String,
+    in productsDirectory: URL,
+    swiftBuildIntermediates: URL? = nil,
+    configuration: BuildConfiguration = .debug,
+    destination: Destination? = nil
+  ) throws -> [URL] {
     let merged = productsDirectory.appending(path: "\(module).o")
     if FileManager.default.fileExists(atPath: merged.path) {
       return [merged]
     }
     let directory = productsDirectory.appending(path: "\(module).build", directoryHint: .isDirectory)
-    guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-    return try objectFiles(in: directory)
+    if FileManager.default.fileExists(atPath: directory.path) {
+      return try objectFiles(in: directory)
+    }
+    guard let swiftBuildIntermediates else { return [] }
+    for (candidate, targetBuild) in try swiftBuildTargetBuilds(
+      in: swiftBuildIntermediates,
+      configurationName: swiftBuildConfigurationName(
+        configuration, productsDirectory: productsDirectory, destination: destination))
+    where candidate == module {
+      return try swiftBuildObjects(in: targetBuild, destination: destination)
+    }
+    return []
+  }
+
+  /// Swift Build's configuration directory name. Cross destinations carry
+  /// their platform variant in the products leaf (`Debug-maccatalyst`), and
+  /// intermediates use that same directory name.
+  static func swiftBuildConfigurationName(
+    _ configuration: BuildConfiguration,
+    productsDirectory: URL,
+    destination: Destination?
+  ) -> String {
+    let products = productsDirectory.lastPathComponent
+    if products.hasPrefix(configuration.rawValue) { return products }
+    guard let destination else { return configuration.rawValue }
+    let suffix = switch destination.platform {
+    case .macOS: ""
+    case .macCatalyst: "-maccatalyst"
+    case .iOS: "-iphoneos"
+    case .iOSSimulator: "-iphonesimulator"
+    case .tvOS: "-appletvos"
+    case .tvOSSimulator: "-appletvsimulator"
+    case .watchOS: "-watchos"
+    case .watchOSSimulator: "-watchsimulator"
+    case .visionOS: "-xros"
+    case .visionOSSimulator: "-xrsimulator"
+    }
+    return configuration.rawValue + suffix
+  }
+
+  /// Swift Build's target intermediate directories, as `(module, directory)`
+  /// pairs. The package grouping directory is not part of the target's module
+  /// name, so every package group is inspected at the fixed configuration
+  /// level rather than guessed from the package identity.
+  static func swiftBuildTargetBuilds(
+    in intermediates: URL,
+    configurationName: String
+  ) throws -> [(module: String, directory: URL)] {
+    guard FileManager.default.fileExists(atPath: intermediates.path) else { return [] }
+    var targets: [(module: String, directory: URL)] = []
+    for packageEntry in try FileManager.default.contentsOfDirectory(atPath: intermediates.path)
+    where packageEntry.hasSuffix(".build") {
+      let configurationDirectory = intermediates
+        .appending(path: packageEntry, directoryHint: .isDirectory)
+        .appending(path: configurationName, directoryHint: .isDirectory)
+      guard FileManager.default.fileExists(atPath: configurationDirectory.path) else { continue }
+      for targetEntry in try FileManager.default.contentsOfDirectory(atPath: configurationDirectory.path)
+      where targetEntry.hasSuffix("-t.build") {
+        targets.append((
+          module: String(targetEntry.dropLast("-t.build".count)),
+          directory: configurationDirectory.appending(path: targetEntry, directoryHint: .isDirectory)))
+      }
+    }
+    return targets.sorted { $0.module == $1.module ? $0.directory.path < $1.directory.path : $0.module < $1.module }
+  }
+
+  /// The objects of one Swift Build target intermediate directory. The
+  /// destination architecture wins; a single architecture directory is the
+  /// portable fallback for object layouts whose architecture spelling differs
+  /// from the target triple's first component.
+  static func swiftBuildObjects(in targetBuild: URL, destination: Destination?) throws -> [URL] {
+    let objectsNormal = targetBuild.appending(path: "Objects-normal", directoryHint: .isDirectory)
+    guard FileManager.default.fileExists(atPath: objectsNormal.path) else { return [] }
+    if let architecture = objectArchitecture(for: destination) {
+      let architectureDirectory = objectsNormal.appending(path: architecture, directoryHint: .isDirectory)
+      if FileManager.default.fileExists(atPath: architectureDirectory.path) {
+        return try objectFiles(in: architectureDirectory)
+      }
+    }
+    let architectures = try FileManager.default.contentsOfDirectory(atPath: objectsNormal.path)
+      .map { objectsNormal.appending(path: $0, directoryHint: .isDirectory) }
+      .filter {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: $0.path, isDirectory: &isDirectory)
+          && isDirectory.boolValue
+      }
+    guard architectures.count == 1, let only = architectures.first else { return [] }
+    return try objectFiles(in: only)
   }
 
   /// Every regular `.o` file under `directory`, sorted by path so archive

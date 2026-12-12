@@ -28,7 +28,7 @@ public struct LifecycleLaunchCalls<
     & ProcessCreationContext & JobControlContext & CurrentThreadContext
     & ThreadExitContext & CrashReporterContext & ThreadCreationContext & ThreadManagementContext
     & ThreadControlContext & ThreadSpawnContext & DebugCallContext & ExceptionControlContext
-    & ObjectPropertyContext,
+    & LifecycleObjectInformationContext,
   ObjectContext: ThreadObjectContext,
   M: LaunchCallMachine
 >: CallProvider {

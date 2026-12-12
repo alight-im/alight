@@ -2,6 +2,7 @@ import TarwinABI
 import TarwinObject
 import TarwinObjectCalls
 import TarwinSyscall
+import TarwinTaskCore
 import XCTest
 
 @testable import TarwinTaskLifecycle
@@ -17,10 +18,11 @@ private final class ObjectInformationBoundaryContext {
 
   let userRange: Range<UInt64> = 0x1000..<0x1_0000_0000
   var requests: [Request] = []
+  var taskRequests: [TaskObjectInformationRequest] = []
   var lookup: ObjectLookup<ObjectInfoOutcome> = .value(.written(48))
 }
 
-extension ObjectInformationBoundaryContext: ObjectPropertyContext {
+extension ObjectInformationBoundaryContext: LifecycleObjectInformationContext {
   func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool { false }
   func writeBytes(to: UInt64, from: UnsafeRawBufferPointer) -> Bool { false }
 
@@ -46,6 +48,13 @@ extension ObjectInformationBoundaryContext: ObjectPropertyContext {
       bytesAvailable: bytesAvailable))
     return lookup
   }
+
+  func taskObjectInfo(
+    request: TaskObjectInformationRequest
+  ) -> ObjectLookup<ObjectInfoOutcome> {
+    taskRequests.append(request)
+    return lookup
+  }
 }
 
 final class LifecycleObjectInformationCallsTests: XCTestCase {
@@ -67,6 +76,13 @@ final class LifecycleObjectInformationCallsTests: XCTestCase {
     }
   }
 
+  private func invoke(
+    _ calls: inout LifecycleObjectInformationCalls<ObjectInformationBoundaryContext>,
+    _ words: [UInt64]
+  ) -> CallResult {
+    invoke(&calls, TarwinCall.objectInfo, words)
+  }
+
   func testObjectInfoScalarBoundaryIsExactFiveWords() {
     let (calls, _) = makeCalls()
     XCTAssertEqual(calls.argumentCount(for: TarwinCall.objectInfo), 5)
@@ -81,6 +97,32 @@ final class LifecycleObjectInformationCallsTests: XCTestCase {
     XCTAssertEqual(context.requests, [
       .init(object: 0, topic: 6, version: UInt32.max, address: 0x2001, bytesAvailable: 0)
     ])
+  }
+
+  func testTaskOwnedVersionOneInputReachesTheTaskInformationEdgeWithPreservedEvidence() {
+    var (calls, context) = makeCalls()
+    let result = invoke(&calls, [0x1122_3344, 8, 1, 0x2001, 96])
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, 48)
+    XCTAssertEqual(context.taskRequests.count, 1)
+    XCTAssertTrue(context.requests.isEmpty)
+    let request = context.taskRequests[0]
+    XCTAssertEqual(request.scalar.object, 0x1122_3344)
+    XCTAssertEqual(request.topic, .process)
+    XCTAssertEqual(request.requiredByteCount, 96)
+    XCTAssertEqual(request.scalar.outputAddress, 0x2001)
+    XCTAssertEqual(request.scalar.outputCapacity, 96)
+  }
+
+  func testUnsupportedTaskTopicVersionKeepsGenericObjectAuthorityOrdering() {
+    var (calls, context) = makeCalls()
+    context.lookup = .value(.unsupported)
+    let result = invoke(&calls, [17, 9, 2, 0x2000, 48])
+    XCTAssertEqual(result.status, syscallStatus(10, 1))
+    XCTAssertEqual(context.requests, [
+      .init(object: 17, topic: 9, version: 2, address: 0x2000, bytesAvailable: 48)
+    ])
+    XCTAssertTrue(context.taskRequests.isEmpty)
   }
 
   func testMalformedScalarInputIsRefusedBeforeObjectAuthority() {
@@ -100,6 +142,7 @@ final class LifecycleObjectInformationCallsTests: XCTestCase {
       XCTAssertEqual(result.status, syscallStatus(1, 1), "malformed input \(words)")
     }
     XCTAssertTrue(context.requests.isEmpty)
+    XCTAssertTrue(context.taskRequests.isEmpty)
   }
 
   func testZeroCapacityNoAccessGeometryReachesObjectAuthority() {
@@ -108,9 +151,12 @@ final class LifecycleObjectInformationCallsTests: XCTestCase {
     let result = invoke(&calls, [17, 8, 1, UInt64.max, 0])
     XCTAssertEqual(result.status, syscallStatus(7, 1))
     XCTAssertEqual(result.detail, 96)
-    XCTAssertEqual(context.requests, [
-      .init(object: 17, topic: 8, version: 1, address: UInt64.max, bytesAvailable: 0)
-    ])
+    XCTAssertEqual(context.taskRequests.count, 1)
+    XCTAssertEqual(context.taskRequests[0].scalar.object, 17)
+    XCTAssertEqual(context.taskRequests[0].topic, .process)
+    XCTAssertEqual(context.taskRequests[0].scalar.outputAddress, UInt64.max)
+    XCTAssertEqual(context.taskRequests[0].scalar.outputCapacity, 0)
+    XCTAssertTrue(context.requests.isEmpty)
   }
 
   func testContextOutcomesKeepTheirPublicMapping() {
@@ -127,11 +173,13 @@ final class LifecycleObjectInformationCallsTests: XCTestCase {
     for (lookup, status, first, detail) in cases {
       context.lookup = lookup
       context.requests.removeAll()
+      context.taskRequests.removeAll()
       let result = invoke(&calls, [17, 8, 1, 0x2000, 96])
       XCTAssertEqual(result.status, status)
       XCTAssertEqual(result.first, first)
       XCTAssertEqual(result.detail, detail)
-      XCTAssertEqual(context.requests.count, 1)
+      XCTAssertEqual(context.taskRequests.count, 1)
+      XCTAssertTrue(context.requests.isEmpty)
     }
   }
 
@@ -140,5 +188,6 @@ final class LifecycleObjectInformationCallsTests: XCTestCase {
     let result = invoke(&calls, TarwinCall.objectSetName, [])
     XCTAssertEqual(result.status, syscallStatus(10, 1))
     XCTAssertTrue(context.requests.isEmpty)
+    XCTAssertTrue(context.taskRequests.isEmpty)
   }
 }

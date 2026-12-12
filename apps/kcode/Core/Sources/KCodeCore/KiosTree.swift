@@ -346,6 +346,22 @@ public struct KiosTree: Sendable {
     return sourceModified > destinationModified
   }
 
+  /// Removes every artifact previously installed in a module directory.
+  ///
+  /// A module directory is the product of one framework-set inventory, not a
+  /// cumulative cache. Narrow bring-up builds otherwise leave every module
+  /// copied by an earlier wider build in place while replacing (or removing)
+  /// the aggregate archives for the narrow inventory, producing an SDK whose
+  /// interfaces advertise frameworks its archives cannot link. The directory
+  /// is KCode-managed in its entirety, including its compiler tools and
+  /// staged Clang/cross-import module trees.
+  static func removeStagedBuildProducts(in moduleDirectory: URL) throws {
+    guard FileManager.default.fileExists(atPath: moduleDirectory.path) else { return }
+    for entry in try FileManager.default.contentsOfDirectory(atPath: moduleDirectory.path) {
+      try FileManager.default.removeItem(at: moduleDirectory.appending(path: entry))
+    }
+  }
+
   /// Copies the framework-set's loadable and interface artifacts into one
   /// module directory. Creating the module directory is deliberately part of
   /// the first successful copy operation rather than a separate preparation
@@ -482,8 +498,14 @@ public struct KiosTree: Sendable {
     // directly rather than asking SwiftPM: `--show-bin-path` evaluates the generated package and can
     // fail before the first framework target even though no product-query result is needed here.
     func productsDirectory() async throws -> URL {
-      if let inferred = driver.inferredProductsDirectories(for: request).first {
-        return inferred
+      let inferred = driver.inferredProductsDirectories(for: request)
+      if let existing = inferred.first(where: {
+        FileManager.default.fileExists(atPath: $0.path)
+      }) {
+        return existing
+      }
+      if let first = inferred.first {
+        return first
       }
       return try await driver.binPath(for: request)
     }
@@ -506,7 +528,7 @@ public struct KiosTree: Sendable {
         in: packageDirectories,
         scratchDirectory: scratch,
         productsDirectory: productsForLayout,
-        buildSystem: buildSystem,
+        buildSystem: request.buildSystem,
         configuration: configuration,
         destination: destination,
         excluding: ["_FoundationCShims", "_FoundationICU"])
@@ -514,7 +536,7 @@ public struct KiosTree: Sendable {
         in: packageDirectories,
         scratchDirectory: scratch,
         productsDirectory: productsForLayout,
-        buildSystem: buildSystem,
+        buildSystem: request.buildSystem,
         configuration: configuration,
         destination: destination)
       return Self.openSourceFoundationCompileFlags(
@@ -614,6 +636,11 @@ public struct KiosTree: Sendable {
       driver.console("Building \(umbrella.packages.count) packages as one graph")
       try await driver.build(request)
     }
+    // The compile has produced a complete inventory. Replace the previous
+    // module set rather than merging into it: artifacts left by a wider or
+    // simply different inventory would otherwise advertise modules whose
+    // objects the new aggregate archives do not carry.
+    try Self.removeStagedBuildProducts(in: modules)
     try stageBuildProducts(overwrite: true)
     // Macro tools are host programs even in a cross build. SwiftPM places
     // them with the host products, so collect the target products folder
@@ -658,7 +685,7 @@ public struct KiosTree: Sendable {
       packages: clangPackages,
       scratchDirectory: scratch,
       productsDirectory: bin,
-      buildSystem: buildSystem,
+      buildSystem: request.buildSystem,
       configuration: configuration,
       destination: destination,
       into: modules)
@@ -666,7 +693,7 @@ public struct KiosTree: Sendable {
     try KiosClangModules.installFoundationICU(
       scratchDirectory: scratch,
       productsDirectory: bin,
-      buildSystem: buildSystem,
+      buildSystem: request.buildSystem,
       configuration: configuration,
       destination: destination,
       into: modules)
@@ -681,6 +708,11 @@ public struct KiosTree: Sendable {
         path: "ThirdParty/swift-corefoundation/Sources/CoreFoundation/CFLocaleKeyAliases.txt"),
       includesOpenSourceFoundation: built.contains("KFoundation"),
       packageDependencies: umbrella.packageDependencies,
+      swiftBuildIntermediates: (request.buildSystem ?? .swiftbuild) == .swiftbuild
+        ? scratch.appending(path: "out/Intermediates.noindex", directoryHint: .isDirectory)
+        : nil,
+      configuration: configuration,
+      validateFrameworkObjects: !emitModuleOnly,
       swiftExecutable: try driver.swiftExecutable(for: request))
     let settings = sdk.appending(path: "SDKSettings.klist")
     if !FileManager.default.fileExists(atPath: settings.path) {

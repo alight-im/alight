@@ -17,6 +17,9 @@ struct XcodeProjectTests {
     try FileManager.default.createDirectory(
       at: app.appending(path: "Assets.xcassets", directoryHint: .isDirectory), withIntermediateDirectories: true)
     try Data("{}\n".utf8).write(to: app.appending(path: "Assets.xcassets/Contents.json"))
+    let storeKitDirectory = app.appending(path: "Store", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: storeKitDirectory, withIntermediateDirectories: true)
+    try Data("{}\n".utf8).write(to: storeKitDirectory.appending(path: "Products.storekit"))
     try FileManager.default.createDirectory(
       at: app.appending(path: "en.lproj", directoryHint: .isDirectory), withIntermediateDirectories: true)
     try Data("\"title\" = \"Title\";\n".utf8).write(to: app.appending(path: "en.lproj/Localizable.strings"))
@@ -29,10 +32,11 @@ struct XcodeProjectTests {
 
     let objects: [String: Any] = [
       "rootGroup": ["isa": "PBXGroup", "children": ["appGroup"], "sourceTree": "<group>"],
-      "appGroup": ["isa": "PBXGroup", "children": ["mainFile", "iosFile", "assetFile", "localizedGroup"], "path": "App", "sourceTree": "<group>"],
+      "appGroup": ["isa": "PBXGroup", "children": ["mainFile", "iosFile", "assetFile", "storeFile", "localizedGroup"], "path": "App", "sourceTree": "<group>"],
       "mainFile": ["isa": "PBXFileReference", "path": "main.swift", "sourceTree": "<group>"],
       "iosFile": ["isa": "PBXFileReference", "path": "IOSOnlyFeature.swift", "sourceTree": "<group>"],
       "assetFile": ["isa": "PBXFileReference", "path": "Assets.xcassets", "sourceTree": "<group>"],
+      "storeFile": ["isa": "PBXFileReference", "path": "Store/Products.storekit", "sourceTree": "<group>"],
       "localizedGroup": ["isa": "PBXVariantGroup", "children": ["englishStrings"], "name": "Localizable.strings", "sourceTree": "<group>"],
       "englishStrings": ["isa": "PBXFileReference", "path": "en.lproj/Localizable.strings", "sourceTree": "<group>"],
       "mainBuild": ["isa": "PBXBuildFile", "fileRef": "mainFile"],
@@ -97,6 +101,7 @@ struct XcodeProjectTests {
     #expect(target.bundleIdentifier == "com.example.My-App")
     #expect(target.version == "2.1")
     #expect(target.buildNumber == "7")
+    #expect(parsed.storeKitConfigurations == ["App/Store/Products.storekit"])
     #expect(target.macCatalystDeploymentTarget == "16.4")
     #expect(target.supportsMacCatalyst)
 
@@ -124,6 +129,10 @@ struct XcodeProjectTests {
     #expect(!FileManager.default.fileExists(
       atPath: package.appending(path: "Sources/MyApp/Resources/Assets.xcassets/Contents.json").path))
     #expect(FileManager.default.fileExists(atPath: package.appending(path: "ApplicationInfo/MyApp.plist").path))
+    #expect(FileManager.default.fileExists(
+      atPath: package.appending(path: "StoreKitConfiguration/App/Store/Products.storekit").path))
+    #expect(!FileManager.default.fileExists(
+      atPath: package.appending(path: "ApplicationResources/MyApp/Products.storekit").path))
     let applicationInfoObject = try PropertyListSerialization.propertyList(
       from: Data(contentsOf: package.appending(path: "ApplicationInfo/MyApp.plist")),
       format: nil)

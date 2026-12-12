@@ -944,7 +944,7 @@ public struct SwiftPMDriver: Sendable {
     let environment = ProcessInfo.processInfo.environment
     var runtime = try KiosRuntimeEnvironment(
       kiosTree: tree.url, products: products, destination: request.destination,
-      environment: environment).variables
+      package: request.package, environment: environment).variables
     if runtime["KIOS_HOST_BRIDGE"] == nil,
        environment["KIOS_HOST_BRIDGE"]?.isEmpty != false,
        let bridge = try await hostBridge(for: request, in: tree) {
@@ -1022,16 +1022,51 @@ public struct SwiftPMDriver: Sendable {
       .appending(path: reported.lastPathComponent + "-maccatalyst", directoryHint: .isDirectory)
   }
 
+  /// The host triple spelling SwiftPM's native build system uses in its
+  /// products layout. Swift target triples spell the Linux arm64 architecture
+  /// `aarch64` even though the compiler's architecture condition is `arm64`.
+  /// Nil components mean this port has no established host-triple spelling;
+  /// callers then retain only the historical bare-configuration fallback.
+  static var nativeHostProductsTriple: String? {
+    let architecture: String?
+    #if arch(arm64)
+    #if os(Linux) || os(Android)
+    architecture = "aarch64"
+    #else
+    architecture = "arm64"
+    #endif
+    #elseif arch(x86_64)
+    architecture = "x86_64"
+    #else
+    architecture = nil
+    #endif
+    guard let architecture else { return nil }
+
+    #if os(macOS)
+    return "\(architecture)-apple-macosx"
+    #elseif os(Linux)
+    return "\(architecture)-unknown-linux-gnu"
+    #elseif os(Windows)
+    return "\(architecture)-unknown-windows-msvc"
+    #elseif os(Android)
+    return "\(architecture)-linux-android"
+    #else
+    return nil
+    #endif
+  }
+
   /// The products directories SwiftPM's established layouts give `request`,
   /// derived from the build scratch directory rather than another SwiftPM
   /// query. Swift Build is SwiftPM 6.4's default engine and uses capitalized
   /// `out/Products/<Configuration>` folders, with platform variant suffixes
   /// for the iOS-family layouts KCode has already validated. The native
   /// engine uses lowercase `<triple>/<configuration>` for cross builds and
-  /// `<configuration>` for a host build; because native products triples are
-  /// spelled both with and without their OS version in existing build trees,
-  /// both spellings are candidates. Other layouts return no directory:
-  /// guessing one could remove an unrelated artifact.
+  /// for current host builds; the bare `<configuration>` spelling remains as
+  /// a compatibility candidate for artifacts produced by older toolchains.
+  /// Because native products triples are spelled both with and without their
+  /// OS version in existing build trees, both spellings are candidates.
+  /// Other layouts return no directory: guessing one could remove an
+  /// unrelated artifact.
   func inferredProductsDirectories(for request: BuildRequest) -> [URL] {
     let scratch = derivedData(for: request)
     switch request.buildSystem ?? .swiftbuild {
@@ -1065,7 +1100,14 @@ public struct SwiftPMDriver: Sendable {
             .appending(path: configuration, directoryHint: .isDirectory)
         }
       }
-      return [scratch.appending(path: configuration, directoryHint: .isDirectory)]
+      var hostCandidates: [URL] = []
+      if let hostTriple = Self.nativeHostProductsTriple {
+        hostCandidates.append(
+          scratch.appending(path: hostTriple, directoryHint: .isDirectory)
+            .appending(path: configuration, directoryHint: .isDirectory))
+      }
+      hostCandidates.append(scratch.appending(path: configuration, directoryHint: .isDirectory))
+      return hostCandidates
     case .xcode:
       return []
     }
@@ -1162,7 +1204,8 @@ public struct SwiftPMDriver: Sendable {
   func kiosRuntimeEnvironment(for request: BuildRequest, products: URL) throws -> [String: String] {
     guard let tree = kiosTree(for: request) else { return [:] }
     return try KiosRuntimeEnvironment(
-      kiosTree: tree.url, products: products, destination: request.destination).variables
+      kiosTree: tree.url, products: products, destination: request.destination,
+      package: request.package).variables
   }
 
   /// Whether the running process can use the host bridge implemented by

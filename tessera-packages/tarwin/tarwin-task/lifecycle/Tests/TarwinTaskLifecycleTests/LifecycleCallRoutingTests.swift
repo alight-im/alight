@@ -129,7 +129,7 @@ extension LifecycleTaskContext: ExceptionControlContext {
   }
 }
 
-extension LifecycleTaskContext: ObjectPropertyContext {
+extension LifecycleTaskContext: LifecycleObjectInformationContext {
   func writeBytes(to: UInt64, from: UnsafeRawBufferPointer) -> Bool { true }
   func checkObject(named: UInt64, need: UInt64) -> ObjectLookup<Void> { .value(()) }
   func withObject<R>(
@@ -140,6 +140,15 @@ extension LifecycleTaskContext: ObjectPropertyContext {
     address: UInt64, bytesAvailable: UInt64
   ) -> ObjectLookup<ObjectInfoOutcome> {
     objectInfoCalls.append((named, topic, version, address, bytesAvailable))
+    return objectInfoResult
+  }
+
+  func taskObjectInfo(
+    request: TaskObjectInformationRequest
+  ) -> ObjectLookup<ObjectInfoOutcome> {
+    objectInfoCalls.append((
+      request.scalar.object, request.scalar.topic, request.scalar.version,
+      request.scalar.outputAddress, request.scalar.outputCapacity))
     return objectInfoResult
   }
 }
@@ -201,6 +210,10 @@ private struct LaunchRoutingMachine: LaunchCallMachine {
     _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
     bytesAvailable: UInt64
   ) -> ObjectInfoOutcome { .unsupported }
+
+  func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, request: TaskObjectInformationRequest
+  ) -> ObjectInfoOutcome { .unsupported }
   func lastHandleClosed(koid: UInt64, kind: UInt32) {}
   func invalidated(process: UInt64, name: UInt64) {}
   func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {}
@@ -223,6 +236,8 @@ private struct LaunchRoutingMachine: LaunchCallMachine {
   func permitsLaunch(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool { true }
   func launchRequested() {}
 }
+
+extension LaunchRoutingMachine: LifecycleTaskObjectInformationMachine {}
 
 private final class LaunchServiceRoutingFixture {
   let admission = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
@@ -431,6 +446,32 @@ final class LifecycleCallRoutingTests: XCTestCase {
     XCTAssertEqual(calls.argumentCount(for: TarwinCall.objectInfo), 5)
   }
 
+  func testKernelCallContextCarriesCanonicalTaskObjectInformationEvidence() {
+    let fixture = LaunchServiceRoutingFixture()
+    let process = fixture.admission.makeProcess(handleCapacity: 4)
+    var context = KernelCallContext(
+      space: UnsafePointer(fixture.admission.objectSpace), process: process,
+      machine: LaunchRoutingMachine())
+    guard case .valid(let scalar) = TaskObjectInformationScalarContract.assess(
+      object: 77,
+      topicWord: UInt64(TaskObjectInformationTopic.process.rawValue),
+      versionWord: 1,
+      outputAddress: 0x2000,
+      outputCapacity: 96,
+      userRange: 0x1000..<0x1_0000_0000),
+      case .valid(let request) = scalar.taskRequest()
+    else {
+      XCTFail("request construction failed")
+      return
+    }
+
+    let lookup = context.taskObjectInfo(request: request)
+    guard case .invalidHandle = lookup else {
+      XCTFail("unused handle must remain object-authority evidence")
+      return
+    }
+  }
+
   func testMalformedObjectInfoGeometryIsRefusedBeforeObjectAuthority() {
     var (calls, task, _) = makeCalls()
     // A nonzero-capacity output whose extent leaves the user range is
@@ -488,7 +529,7 @@ final class LifecycleCallRoutingTests: XCTestCase {
   }
 
   func testLauncherServiceNumbersArePartOfTheCompleteLifecycleSurface() {
-    var (calls, fixture) = makeLaunchServiceCalls()
+    let (calls, fixture) = makeLaunchServiceCalls()
 
     XCTAssertEqual(calls.argumentCount(for: TarwinCall.processLaunch), 4)
     XCTAssertEqual(calls.argumentCount(for: TarwinCall.launchNext), 3)

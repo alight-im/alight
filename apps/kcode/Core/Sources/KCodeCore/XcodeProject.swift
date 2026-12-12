@@ -82,6 +82,11 @@ public struct XcodeProject: Sendable {
   public var url: URL
   /// Application targets in project order.
   public var targets: [Target]
+  /// Project-root-relative StoreKit test configurations referenced by the
+  /// project navigator. They are not target resources: Xcode's StoreKit
+  /// harness consumes them beside the run rather than embedding them in the
+  /// application bundle.
+  public var storeKitConfigurations: [String]
   /// Shared scheme names plus target names. Scheme resolution is deliberately
   /// name-based; the schemes of an application project normally name their
   /// primary target, and parsing XML schemes would not add more source
@@ -286,6 +291,15 @@ public struct XcodeProject: Sendable {
     }
     self.targets = targets
 
+    var configurations: [String] = []
+    for identifier in objects.keys.sorted()
+    where objects[identifier]?["isa"] as? String == "PBXFileReference" {
+      configurations += referencePaths(identifier).filter {
+        URL(fileURLWithPath: $0).pathExtension == "storekit"
+      }
+    }
+    storeKitConfigurations = Self.uniqued(configurations).sorted()
+
     var schemes = targets.map(\.name)
     let sharedSchemes = url.appending(path: "xcshareddata/xcschemes", directoryHint: .isDirectory)
     if let names = try? FileManager.default.contentsOfDirectory(atPath: sharedSchemes.path) {
@@ -347,6 +361,24 @@ public struct XcodeProject: Sendable {
       }
       try Self.copyDirectoryContents(from: source, to: packageRoot.appending(path: product, directoryHint: .isDirectory))
       localPackages.insert(product)
+    }
+
+    // A StoreKit configuration is harness input rather than application
+    // content. Copying project references into derived data lets a run select
+    // the unchanged checkout's local storefront without altering either the
+    // upstream project or the final bundle's resource membership.
+    let storeKitConfigurationRoot = packageRoot.appending(
+      path: "StoreKitConfiguration", directoryHint: .isDirectory)
+    for configuration in storeKitConfigurations {
+      let source = configuration.hasPrefix("/")
+        ? URL(fileURLWithPath: configuration)
+        : projectRoot.appending(path: configuration)
+      let destinationName = configuration.hasPrefix("/")
+        ? URL(fileURLWithPath: configuration).lastPathComponent
+        : configuration
+      try copyProjectItem(
+        from: source, named: destinationName, reporting: configuration,
+        to: storeKitConfigurationRoot)
     }
 
     for target in targets {

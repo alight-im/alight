@@ -78,6 +78,77 @@ struct KiosModuleSupportTests {
     #expect(!FileManager.default.fileExists(atPath: modules.appending(path: "Combine.swiftmodule").path))
   }
 
+  @Test func replacingStagedBuildProductsRemovesArtifactsOutsideTheNewInventory() throws {
+    let fixture = try Fixture()
+    let staleModule = fixture.addFile("KWide.swiftmodule")
+    let staleArchive = fixture.addFile("libKiosOpenSourceFoundation.a")
+    let staleTool = try fixture.addTool("KWideMacros-tool")
+    let staleClangModules = fixture.modules.appending(path: "ClangModules/KWide/include", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: staleClangModules, withIntermediateDirectories: true)
+
+    try KiosTree.removeStagedBuildProducts(in: fixture.modules)
+
+    let remaining = try FileManager.default.contentsOfDirectory(atPath: fixture.modules.path)
+    #expect(
+      !FileManager.default.fileExists(atPath: staleModule.path)
+        && !FileManager.default.fileExists(atPath: staleArchive.path)
+        && !FileManager.default.fileExists(atPath: staleTool.path)
+        && !FileManager.default.fileExists(atPath: staleClangModules.path)
+        && remaining.isEmpty)
+  }
+
+  @Test func swiftBuildFrameworkObjectsComeFromTargetIntermediates() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-kios-objects-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let products = root.appending(path: "products", directoryHint: .isDirectory)
+    let objectsDirectory = root.appending(
+      path: "intermediates/KPackage.build/Debug-maccatalyst/KExample-t.build/Objects-normal/arm64",
+      directoryHint: .isDirectory)
+    let testObjectsDirectory = root.appending(
+      path: "intermediates/KPackage.build/Debug-maccatalyst/KExampleTests-t.build/Objects-normal/arm64",
+      directoryHint: .isDirectory)
+    let integrationObjectsDirectory = root.appending(
+      path: "intermediates/KPackage.build/Debug-maccatalyst/_AppIntents_SwiftUI-t.build/Objects-normal/arm64",
+      directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: products, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: objectsDirectory, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: testObjectsDirectory, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: integrationObjectsDirectory, withIntermediateDirectories: true)
+    let object = objectsDirectory.appending(path: "Example.o")
+    let testObject = testObjectsDirectory.appending(path: "ExampleTests.o")
+    let integrationObject = integrationObjectsDirectory.appending(path: "Exports.o")
+    FileManager.default.createFile(atPath: object.path, contents: Data("object".utf8))
+    FileManager.default.createFile(atPath: testObject.path, contents: Data("test".utf8))
+    FileManager.default.createFile(atPath: integrationObject.path, contents: Data("integration".utf8))
+
+    let objects = try KiosArchives.frameworkSetObjects(
+      in: products,
+      swiftBuildIntermediates: root.appending(path: "intermediates", directoryHint: .isDirectory),
+      configuration: .debug,
+      destination: Destination(platform: .macCatalyst))
+
+    #expect(objects == [object, integrationObject])
+  }
+
+  @Test func frameworkModulesWithoutObjectsAreDetected() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-kios-missing-objects-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let products = root.appending(path: "products", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: products, withIntermediateDirectories: true)
+    FileManager.default.createFile(
+      atPath: products.appending(path: "KMissing.swiftmodule").path, contents: Data("module".utf8))
+    FileManager.default.createFile(
+      atPath: products.appending(path: "_AppIntents_SwiftUI.swiftmodule").path, contents: Data("module".utf8))
+    FileManager.default.createFile(
+      atPath: products.appending(path: "_FoundationICU.swiftmodule").path, contents: Data("module".utf8))
+
+    let objectModules = try KiosArchives.frameworkSetObjectModules(in: products)
+
+    let missing = try KiosArchives.frameworkModulesMissingObjects(
+      in: products, objectModules: objectModules)
+    #expect(missing == ["KMissing", "_AppIntents_SwiftUI"])
+  }
+
   @Test func appleSwiftUIIntegrationShimsFillOnlyMissingModules() {
     let missing = KiosTree.missingAppleSwiftUIIntegrationModules(productsByPackage: [
       "KAuthenticationServices": ["KAuthenticationServices"],

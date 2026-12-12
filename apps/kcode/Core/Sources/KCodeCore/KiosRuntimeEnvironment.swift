@@ -8,14 +8,23 @@ import Foundation
 /// the KiOS tree. Existing explicit variables always win: they are how a
 /// caller selects a nonstandard bridge or resource location.
 struct KiosRuntimeEnvironment: Sendable, Equatable {
+  /// Environment variable through which KStoreKit's local storefront harness
+  /// receives the `.storekit` configuration selected for a run. The spelling
+  /// is a KCode/KiOS runtime contract; KCode itself remains independent of the
+  /// KStoreKit module.
+  static let storeKitConfigurationEnvironmentKey = "KIOS_STOREKIT_CONFIGURATION"
+
   /// Variables to add to the executable's inherited environment.
   var variables: [String: String]
 
   /// Creates the runtime environment for an executable whose products are
   /// in `products`. `kiosTree` is nil when no KiOS source tree is visible.
+  /// `package` is the run package: Xcode-project synthesis places referenced
+  /// StoreKit configurations in its `StoreKitConfiguration` directory.
   init(
     kiosTree: URL?, products: URL,
     destination: Destination? = nil,
+    package: URL? = nil,
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) throws {
     var variables: [String: String] = [:]
@@ -30,7 +39,34 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
     if let catalog = Self.coreGlyphsCatalog(destination: destination, environment: environment) {
       variables["KIOS_SYMBOL_CATALOG"] = catalog
     }
+    if environment[Self.storeKitConfigurationEnvironmentKey]?.isEmpty != false,
+       let package,
+       let configuration = Self.storeKitConfiguration(in: package) {
+      variables[Self.storeKitConfigurationEnvironmentKey] = configuration.path
+    }
     self.variables = variables
+  }
+
+  /// The single StoreKit test configuration KCode carries beside a
+  /// synthesized package, or nil when there is no unambiguous selection.
+  /// Multiple configurations need scheme-specific selection; guessing one
+  /// would silently test the wrong storefront.
+  static func storeKitConfiguration(in package: URL) -> URL? {
+    let root = package.appending(path: "StoreKitConfiguration", directoryHint: .isDirectory)
+    guard let enumerator = FileManager.default.enumerator(
+      at: root,
+      includingPropertiesForKeys: [.isRegularFileKey],
+      options: [.skipsHiddenFiles]
+    ) else { return nil }
+    var configurations: [URL] = []
+    for case let file as URL in enumerator {
+      guard file.pathExtension == "storekit",
+            (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+      else { continue }
+      configurations.append(file.standardizedFileURL)
+      if configurations.count == 2 { return nil }
+    }
+    return configurations.first
   }
 
   /// The iOS runtime's CoreGlyphs catalog for an iOS-family KiOS process,

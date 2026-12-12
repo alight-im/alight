@@ -10,6 +10,7 @@ import TarwinObject
 import TarwinObjectCalls
 import TarwinSync
 import TarwinSyscall
+import TarwinTaskCore
 import XCTest
 
 @testable import TarwinTaskLifecycle
@@ -85,7 +86,8 @@ private struct ForwardingPorts: IoPorts {
 
 private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, LaunchCallMachine,
   ThreadControlMachine, TaskUsageMachine, ThreadSpawnMachine, ExceptionMachine, DebugBreakMachine,
-  CrashReporterMachine, MemoryErrorMachine, SystemInfoMachine, PresenceCallMachine, MemoryPressureHost
+  CrashReporterMachine, MemoryErrorMachine, SystemInfoMachine, PresenceCallMachine, MemoryPressureHost,
+  LifecycleTaskObjectInformationMachine
 {
   typealias MemoryLock = AdmissionLock
 
@@ -110,6 +112,10 @@ private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, L
   func objectInfo(
     _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
     bytesAvailable: UInt64
+  ) -> ObjectInfoOutcome { .unsupported }
+
+  func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, request: TaskObjectInformationRequest
   ) -> ObjectInfoOutcome { .unsupported }
   func lastHandleClosed(koid: UInt64, kind: UInt32) {}
   func invalidated(process: UInt64, name: UInt64) {}
@@ -375,6 +381,7 @@ private func requireComposedMachineRefinements<
   M: ProcessLaunchMachine & LaunchCallMachine & ThreadControlMachine & TaskUsageMachine
     & ThreadSpawnMachine & ExceptionMachine & DebugBreakMachine & CrashReporterMachine
     & MemoryErrorMachine & SystemInfoMachine & PresenceCallMachine & MemoryPressureHost
+    & LifecycleTaskObjectInformationMachine
 >(_: M.Type) {}
 
 /// The production termination order is launch settlement outside lifecycle
@@ -385,7 +392,7 @@ private func requireCompleteLaunchLifecycleComposition<
   M: MemoryCallMachine & LaunchCallMachine & ProcessLaunchMachine & ThreadControlMachine
     & TaskUsageMachine & ThreadSpawnMachine & ExceptionMachine & DebugBreakMachine
     & CrashReporterMachine & MemoryErrorMachine & SystemInfoMachine & PresenceCallMachine
-    & MemoryPressureHost
+    & MemoryPressureHost & LifecycleTaskObjectInformationMachine
 >(_: M.Type) {}
 
 private func withForwardingMachine<Result>(

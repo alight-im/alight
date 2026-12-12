@@ -136,6 +136,34 @@ struct KiosLinkedExecutableInvalidationTests {
     #expect(!FileManager.default.fileExists(atPath: executable.path))
   }
 
+  @Test func plainNativeHostBuildInvalidatesItsExecutableInTheHostTripleLayout() throws {
+    guard let hostTriple = SwiftPMDriver.nativeHostProductsTriple else { return }
+    let root = try fixture()
+    defer { removeFixture(root) }
+    let scratch = root.appending(path: "scratch", directoryHint: .isDirectory)
+    let products = scratch.appending(path: hostTriple, directoryHint: .isDirectory)
+      .appending(path: "debug", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: products, withIntermediateDirectories: true)
+    let executable = products.appending(path: "Harmony")
+    let archive = root.appending(path: "libKiosFrameworkSet.a")
+    try Data("executable".utf8).write(to: executable)
+    try Data("archive".utf8).write(to: archive)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date(timeIntervalSince1970: 1_000)], ofItemAtPath: executable.path)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date(timeIntervalSince1970: 2_000)], ofItemAtPath: archive.path)
+
+    var request = BuildRequest(package: root)
+    request.kiosAliasing = true
+    request.derivedData = scratch
+    request.buildSystem = .native
+    request.target = "Harmony"
+    try SwiftPMDriver(console: .quiet).invalidateKiosLinkedExecutables(
+      for: request, manifest: manifest(), linkerArchives: [archive])
+
+    #expect(!FileManager.default.fileExists(atPath: executable.path))
+  }
+
   @Test func libraryTargetBuildDoesNotRemoveAnExecutableImage() throws {
     let root = try fixture()
     defer { removeFixture(root) }

@@ -33,6 +33,65 @@ struct KiosRuntimeEnvironmentTests {
     #expect(runtime.variables["PACKAGE_RESOURCE_BUNDLE_PATH"] == nil)
   }
 
+  @Test func thePackageStoreKitConfigurationBecomesTheHarnessSelection() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-storekit-runtime-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let package = root.appending(path: "Package", directoryHint: .isDirectory)
+    let configuration = package.appending(path: "StoreKitConfiguration/App/Store/Products.storekit")
+    try FileManager.default.createDirectory(
+      at: configuration.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("{}".utf8).write(to: configuration)
+
+    let runtime = try KiosRuntimeEnvironment(
+      kiosTree: nil,
+      products: root.appending(path: "products", directoryHint: .isDirectory),
+      package: package,
+      environment: [:])
+
+    #expect(
+      runtime.variables[KiosRuntimeEnvironment.storeKitConfigurationEnvironmentKey]
+        == configuration.standardizedFileURL.path)
+  }
+
+  @Test func explicitAndAmbiguousStoreKitSelectionsAreNotReplaced() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-storekit-ambiguous-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let package = root.appending(path: "Package", directoryHint: .isDirectory)
+    let configurations = package.appending(path: "StoreKitConfiguration", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: configurations, withIntermediateDirectories: true)
+    try Data("{}".utf8).write(to: configurations.appending(path: "One.storekit"))
+    try Data("{}".utf8).write(to: configurations.appending(path: "Two.storekit"))
+    let explicit = root.appending(path: "Explicit.storekit").path
+
+    let explicitRuntime = try KiosRuntimeEnvironment(
+      kiosTree: nil,
+      products: root.appending(path: "products", directoryHint: .isDirectory),
+      package: package,
+      environment: [KiosRuntimeEnvironment.storeKitConfigurationEnvironmentKey: explicit])
+    let ambiguousRuntime = try KiosRuntimeEnvironment(
+      kiosTree: nil,
+      products: root.appending(path: "products", directoryHint: .isDirectory),
+      package: package,
+      environment: [:])
+
+    #expect(explicitRuntime.variables[KiosRuntimeEnvironment.storeKitConfigurationEnvironmentKey] == nil)
+    #expect(ambiguousRuntime.variables[KiosRuntimeEnvironment.storeKitConfigurationEnvironmentKey] == nil)
+  }
+
   @Test func coreGlyphsDiscoveryUsesAnInstalledIOSRuntimeCatalog() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-coreglyphs-\(UUID().uuidString)", directoryHint: .isDirectory)

@@ -12,13 +12,16 @@ import TarwinTaskCore
 /// task-information publication edge.
 ///
 /// The provider owns no object information bytes itself. It validates the
-/// complete scalar shape before object authority is consumed, then forwards
-/// the preserved handle, width-exact topic/version and output pair unchanged.
-/// In particular a foreign topic is still forwarded after valid scalar
+/// complete scalar shape before object authority is consumed. A task-owned
+/// version-one topic then crosses the task-information refinement with its
+/// original handle and sizing evidence intact, while a foreign topic or an
+/// unsupported version follows the unchanged generic object-property path so
+/// handle validity, rights and ownership precedence remain with the object
+/// owner. In particular a foreign topic is still forwarded after valid scalar
 /// geometry: this boundary must not steal topics owned by memory, file,
 /// power or other object packages merely because lifecycle composes the
 /// task-owned subset.
-public struct LifecycleObjectInformationCalls<C: ObjectPropertyContext>: CallProvider {
+public struct LifecycleObjectInformationCalls<C: LifecycleObjectInformationContext>: CallProvider {
   public var context: C
 
   public init(context: C) { self.context = context }
@@ -48,12 +51,18 @@ public struct LifecycleObjectInformationCalls<C: ObjectPropertyContext>: CallPro
       words: words, userRange: context.userRange)
     else { return Self.error(1) }
 
-    let lookup = context.objectInfo(
-      named: scalar.object,
-      topic: scalar.topic,
-      version: scalar.version,
-      address: scalar.outputAddress,
-      bytesAvailable: scalar.outputCapacity)
+    let lookup: ObjectLookup<ObjectInfoOutcome>
+    switch scalar.taskRequest() {
+    case .valid(let request):
+      lookup = context.taskObjectInfo(request: request)
+    case .foreignTopic(_), .unsupportedVersion(_):
+      lookup = context.objectInfo(
+        named: scalar.object,
+        topic: scalar.topic,
+        version: scalar.version,
+        address: scalar.outputAddress,
+        bytesAvailable: scalar.outputCapacity)
+    }
     switch lookup {
     case .value(let outcome):
       switch outcome {
