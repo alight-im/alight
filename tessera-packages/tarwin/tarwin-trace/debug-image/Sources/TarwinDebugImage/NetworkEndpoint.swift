@@ -205,7 +205,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var fragmentEndKnown = false
   private var fragmentHeader = InlineArray<60, UInt8>(repeating: 0)
   private var fragmentPayload = InlineArray<2_048, UInt8>(repeating: 0)
-  private var fragmentCoverage = InlineArray<32, UInt8>(repeating: 0)
+  /// Exact per-byte coverage of the fixed 2,048-byte reassembly payload.
+  /// Fragment offsets are eight-byte units, but a final fragment may end at
+  /// any byte; unit-granular evidence cannot represent that end exactly.
+  private var fragmentCoverage = InlineArray<256, UInt8>(repeating: 0)
   private var fragmentWire = InlineArray<2_108, UInt8>(repeating: 0)
 
   private var inFlightFrame = InlineArray<1514, UInt8>(repeating: 0)
@@ -457,12 +460,12 @@ public struct DebugNetworkEndpoint: ~Copyable {
     return true
   }
 
-  private func fragmentCovered(_ unit: UInt64) -> Bool {
-    fragmentCoverage[Int(unit / 8)] & (UInt8(1) << UInt8(unit & 7)) != 0
+  private func fragmentCovered(_ position: UInt64) -> Bool {
+    fragmentCoverage[Int(position / 8)] & (UInt8(1) << UInt8(position & 7)) != 0
   }
 
-  private mutating func coverFragment(_ unit: UInt64) {
-    fragmentCoverage[Int(unit / 8)] |= UInt8(1) << UInt8(unit & 7)
+  private mutating func coverFragment(_ position: UInt64) {
+    fragmentCoverage[Int(position / 8)] |= UInt8(1) << UInt8(position & 7)
   }
 
   private mutating func clearFragmentCache() {
@@ -475,17 +478,20 @@ public struct DebugNetworkEndpoint: ~Copyable {
     fragmentHeaderBytes = 0
     fragmentPayloadEnd = 0
     fragmentEndKnown = false
-    fragmentCoverage = InlineArray<32, UInt8>(repeating: 0)
+    fragmentCoverage = InlineArray<256, UInt8>(repeating: 0)
   }
 
   /// Add one validated IPv4 fragment to the single fixed reassembly slot.
   /// The slot is keyed by the RFC 791 datagram tuple (source, destination,
   /// protocol and identification); one slot is sufficient for this polled
   /// endpoint and bounds worst-case memory exactly. Out-of-order pieces are
-  /// accepted, exact retransmissions are ignored, overlapping but different
-  /// bytes or contradictory final lengths fail closed by discarding the whole
-  /// datagram, and the deadline runs from the first piece rather than being
-  /// renewed by later pieces. On completion `fragmentWire` contains one
+  /// accepted, exact retransmissions are ignored, and partially overlapping
+  /// pieces contribute their new bytes only after every repeated byte has
+  /// been proven identical. One contradictory byte or contradictory final
+  /// length fails closed by discarding the whole datagram, and the deadline
+  /// runs from the first piece rather than being renewed by later pieces.
+  /// Coverage is byte-exact because a final fragment can end at any byte.
+  /// On completion `fragmentWire` contains one
   /// canonical unfragmented IPv4 datagram whose total length and header
   /// checksum describe the reassembled payload.
   private mutating func receiveIPv4Fragment(
@@ -511,7 +517,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
       fragmentHeaderBytes = 0
       fragmentPayloadEnd = 0
       fragmentEndKnown = false
-      fragmentCoverage = InlineArray<32, UInt8>(repeating: 0)
+      fragmentCoverage = InlineArray<256, UInt8>(repeating: 0)
     }
 
     let end = ipv4.fragmentOffset + ipv4.payloadBytes
@@ -525,72 +531,83 @@ public struct DebugNetworkEndpoint: ~Copyable {
         return nil
       }
     }
-
-    let firstUnit = ipv4.fragmentOffset / 8
-    let unitCount = (ipv4.payloadBytes + 7) / 8
-    var overlap = false
-    var fullyCovered = ipv4.payloadBytes != 0
-    var unit: UInt64 = 0
-    while unit < unitCount {
-      let covered = fragmentCovered(firstUnit + unit)
-      overlap = overlap || covered
-      fullyCovered = fullyCovered && covered
-      unit += 1
+    if fragmentEndKnown, end > fragmentPayloadEnd {
+      // No fragmentation pattern can put payload past the final end already
+      // proven for this datagram tuple.
+      clearFragmentCache()
+      return nil
     }
 
-    if overlap {
-      // Network duplication can retransmit exactly the same piece. That is
-      // harmless only when every overlapping byte is identical; partial or
-      // contradictory overlap has no safe byte-order interpretation.
-      guard fullyCovered else {
-        clearFragmentCache()
-        return nil
-      }
-      var equal = true
-      var index: UInt64 = 0
-      while index < ipv4.payloadBytes {
-        if fragmentPayload[Int(ipv4.fragmentOffset + index)]
-          != byte(ethernet.payloadOffset + ipv4.payloadOffset + index)
-        {
-          equal = false
+    // Compare overlap as bytes, not as eight-byte fragment units. A partial
+    // overlap is ordinary loss or refragmentation evidence when every
+    // repeated byte is identical; only the new bytes need storing. One
+    // different byte at the same datagram position is contradiction evidence
+    // and poisons the whole reassembly rather than letting arrival order
+    // choose a byte stream. Validation completes before any new byte is
+    // copied, so a contradictory suffix cannot leave a half-mutated datagram.
+    var addsBytes = false
+    var contradictory = false
+    var index: UInt64 = 0
+    while index < ipv4.payloadBytes {
+      let at = ipv4.fragmentOffset + index
+      let value = byte(ethernet.payloadOffset + ipv4.payloadOffset + index)
+      if fragmentCovered(at) {
+        if fragmentPayload[Int(at)] != value {
+          contradictory = true
           break
         }
-        index += 1
+      } else {
+        addsBytes = true
       }
-      if ipv4.fragmentOffset == 0 {
+      index += 1
+    }
+    if contradictory {
+      clearFragmentCache()
+      return nil
+    }
+
+    let contributesEnd = !ipv4.moreFragments && !fragmentEndKnown
+    if !addsBytes, !contributesEnd {
+      // A complete duplicate carries no new payload evidence. When it is the
+      // first fragment, its header must also be byte-identical: the fixed
+      // slot has only one datagram header, and a different first-fragment
+      // spelling is not harmless network duplication here.
+      if ipv4.fragmentOffset == 0, fragmentHeaderBytes != 0 {
+        var equal = fragmentHeaderBytes == ipv4.headerBytes
         index = 0
-        while index < ipv4.headerBytes {
-          if fragmentHeaderBytes != ipv4.headerBytes
-            || fragmentHeader[Int(index)] != byte(ethernet.payloadOffset + index)
-          {
-            equal = false
-            break
-          }
+        while equal, index < ipv4.headerBytes {
+          equal = fragmentHeader[Int(index)] == byte(ethernet.payloadOffset + index)
           index += 1
         }
+        if !equal { clearFragmentCache() }
       }
-      if !equal { clearFragmentCache() }
       return nil
     }
 
     if ipv4.fragmentOffset == 0 {
-      var index: UInt64 = 0
+      // Once a first fragment has named the datagram header, a different
+      // nonzero-extent first fragment is alternative reassembly evidence
+      // rather than overlap of the same piece. Refuse it as one datagram;
+      // partial-overlap acceptance applies to payload positions whose bytes
+      // can be compared exactly.
+      guard fragmentHeaderBytes == 0 else {
+        clearFragmentCache()
+        return nil
+      }
+      index = 0
       while index < ipv4.headerBytes {
         fragmentHeader[Int(index)] = byte(ethernet.payloadOffset + index)
         index += 1
       }
       fragmentHeaderBytes = ipv4.headerBytes
     }
-    var index: UInt64 = 0
+    index = 0
     while index < ipv4.payloadBytes {
-      fragmentPayload[Int(ipv4.fragmentOffset + index)] =
+      let at = ipv4.fragmentOffset + index
+      fragmentPayload[Int(at)] =
         byte(ethernet.payloadOffset + ipv4.payloadOffset + index)
+      coverFragment(at)
       index += 1
-    }
-    unit = 0
-    while unit < unitCount {
-      coverFragment(firstUnit + unit)
-      unit += 1
     }
     if !ipv4.moreFragments {
       fragmentPayloadEnd = end
@@ -598,20 +615,19 @@ public struct DebugNetworkEndpoint: ~Copyable {
     }
 
     guard fragmentHeaderBytes != 0, fragmentEndKnown else { return nil }
-    let neededUnits = (fragmentPayloadEnd + 7) / 8
-    unit = 0
-    while unit < neededUnits {
-      guard fragmentCovered(unit) else { return nil }
-      unit += 1
+    var position: UInt64 = 0
+    while position < fragmentPayloadEnd {
+      guard fragmentCovered(position) else { return nil }
+      position += 1
     }
     // Bytes beyond the final end cannot be part of the same datagram. They
     // indicate contradictory sender fragmentation rather than extra evidence.
-    while unit < 256 {
-      if fragmentCovered(unit) {
+    while position < 2_048 {
+      if fragmentCovered(position) {
         clearFragmentCache()
         return nil
       }
-      unit += 1
+      position += 1
     }
 
     var headerIndex: UInt64 = 0
