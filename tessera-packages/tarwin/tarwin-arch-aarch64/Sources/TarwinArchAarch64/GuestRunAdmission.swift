@@ -58,15 +58,20 @@ public struct ArmGuestRunAdmission: Equatable, Sendable {
     // contract and machine-wide evidence for every optional behavior the
     // control selects; those are the cross-state facts of this admission.
     let control = context.control
-    guard allocator.owns(context.vmid),
+    guard allocator.vmidBits == control.vmidBits,
+      allocator.owns(context.vmid),
       systemCapabilities.guestPhysicalBits <= control.inputAddressBits,
       control.outputAddressBits <= machine.minimumPhysicalAddressBits
     else { return nil }
 
-    // The ASID width the capabilities validate images against is machine
-    // evidence, not a per-VM preference: a wider contract than the narrowest
-    // implemented width would admit stage-one ASIDs no CPU here can execute.
-    guard systemCapabilities.asidBits <= machine.minimumASIDBits else { return nil }
+    // The ASID width and optional features the capabilities validate images
+    // against are machine evidence, not per-VM preferences: a wider contract
+    // than the machine-wide intersection would admit state some CPU here
+    // cannot execute, even when the particular stopped image does not yet
+    // exercise that feature.
+    guard systemCapabilities.asidBits <= machine.minimumASIDBits,
+      machine.commonOptionalFeatures.isSuperset(of: systemCapabilities.features)
+    else { return nil }
 
     if control.vmidBits == 16 {
       guard machine.featureIsMachineWide(.vmid16) else { return nil }

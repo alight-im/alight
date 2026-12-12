@@ -243,3 +243,21 @@ private func retirementContext(vmid: UInt16) throws -> ArmGuestTranslationContex
       && retirement.invalidationComplete
       && allocator.completeRetirement(retirement))
 }
+
+@Test func vmidRetirementRejectsAPendingShootdownRecord() throws {
+  var allocator = vmidAllocator(8)
+  var processors = ArmProcessorBitmap()
+  _ = processors.insert(2)
+  let machine = try vmidMachine()
+  guard let vmid = allocator.allocate(),
+    var retirement = allocator.beginRetirement(of: vmid, cachedProcessors: processors),
+    let context = try? retirementContext(vmid: vmid),
+    let shootdown = retirement.shootdown(context: context, machine: machine)
+  else {
+    Issue.record("vmid record-retirement setup refused")
+    return
+  }
+  let record = ArmGuestShootdownRecord(shootdown)
+  let consumed = retirement.recordCompletion(on: 2, record: record)
+  #expect(!consumed && retirement.isPending(2) && !allocator.completeRetirement(retirement))
+}

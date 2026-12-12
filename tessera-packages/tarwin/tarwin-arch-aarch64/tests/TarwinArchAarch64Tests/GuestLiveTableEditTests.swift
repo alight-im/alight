@@ -30,6 +30,21 @@ private func liveTable(frame: UInt64 = 0x3_0000) -> UInt64 {
   frame | 3
 }
 
+/// The exact 40-bit-input stage-two context used to admit live-edit
+/// shootdowns. Its root is aligned to the architectural sixteen-page
+/// concatenated initial lookup of that width.
+private func liveEditContext(vmid: UInt16) -> ArmGuestTranslationContext {
+  guard
+    let control = ArmStage2TranslationControl(
+      inputAddressBits: 40, outputAddressBits: 48, vmidBits: 8,
+      format: .bits48, hardwareAccessFlag: false, hardwareDirtyState: false,
+      optionalFeatures: []),
+    let context = ArmGuestTranslationContext(
+      control: control, physicalRoot: 0x4_0000, vmid: vmid)
+  else { preconditionFailure("test stage-two context must construct") }
+  return context
+}
+
 @Test func stage2DescriptorKindClassifiesTheArchitecturalEncodings() {
   #expect(armStage2DescriptorKind(0, level: 3) == .invalid)
   #expect(armStage2DescriptorKind(liveTable(), level: 2) == .table)
@@ -138,11 +153,15 @@ private func liveTable(frame: UInt64 = 0x3_0000) -> UInt64 {
       ipa: 0x1234_5678, level: 2, leafOnly: false, vmid: 3,
       inputAddressBits: 40, rangeInstructionsAvailable: true)
       == .pages(start: 0x1200_0000, end: 0x1400_0000, leafOnly: false, vmid: 3))
-  // VMID zero is the host context, never a guest fence.
+  // VMID zero is architecturally valid on AArch64: the TLBI operation is
+  // selected by the whole VTTBR context and has no zero-valued wildcard
+  // operand. Its ownership is allocator evidence rather than malformed
+  // arithmetic here.
   #expect(
     armStage2LiveEditInvalidation(
       ipa: 0x4000, level: 3, leafOnly: true, vmid: 0,
-      inputAddressBits: 40, rangeInstructionsAvailable: false) == nil)
+      inputAddressBits: 40, rangeInstructionsAvailable: false)
+      == .pages(start: 0x4000, end: 0x8000, leafOnly: true, vmid: 0))
   // Outside the input width is malformed evidence.
   #expect(
     armStage2LiveEditInvalidation(
@@ -168,6 +187,61 @@ private func liveTable(frame: UInt64 = 0x3_0000) -> UInt64 {
         start: 0, end: UInt64(1) << 36, leafOnly: false, vmid: 3))
 }
 
+@Test func stage2LiveEditShootdownBindsTheExactTranslationContext() {
+  let allocator = liveEditAllocator()
+  let context = liveEditContext(vmid: 3)
+  guard
+    let invalidation = armStage2LiveEditInvalidation(
+      ipa: 0x1234_5678, level: 2, leafOnly: false, vmid: 3,
+      inputAddressBits: 40, rangeInstructionsAvailable: true),
+    let shootdown = armStage2LiveEditShootdown(
+      invalidation, context: context, allocator: allocator,
+      rangeInstructionsAvailable: true)
+  else {
+    Issue.record("owned page invalidation shootdown must construct")
+    return
+  }
+  #expect(shootdown.context == context)
+  #expect(
+    shootdown.extent
+      == .pages(startIPA: 0x1200_0000, endIPA: 0x1400_0000, leafOnly: false))
+  guard var plan = shootdown.invalidationPlan(),
+    case .range(
+      operation: .ripas2e1is, ipa: 0x1200_0000, pageCount: 2048,
+      scale: 2, num: 0, operand: _)? = plan.nextStep()
+  else {
+    Issue.record("aligned 32 MiB span must execute as its exact single range operation")
+    return
+  }
+  #expect(plan.isFinished)
+
+  // VMID zero is live allocator evidence here. The broad edit extent becomes
+  // the same whole-context shootdown the remote execution surface already
+  // admits, with zero carried as ordinary VTTBR context identity rather than
+  // as a wildcard operand.
+  let zeroContext = liveEditContext(vmid: 0)
+  let whole = armStage2LiveEditShootdown(
+    .guestAddressSpace(vmid: 0), context: zeroContext, allocator: allocator,
+    rangeInstructionsAvailable: false)
+  #expect(whole?.extent == .context)
+  #expect(whole?.context == zeroContext)
+
+  // Neither a numerically different installed VMID nor a merely numeric VMID
+  // outside allocator ownership can be substituted for the edit's proof.
+  #expect(
+    armStage2LiveEditShootdown(
+      .guestAddressSpace(vmid: 3), context: zeroContext, allocator: allocator,
+      rangeInstructionsAvailable: false) == nil)
+  #expect(
+    armStage2LiveEditShootdown(
+      .guestAddressSpace(vmid: 4), context: liveEditContext(vmid: 4), allocator: allocator,
+      rangeInstructionsAvailable: false) == nil)
+  #expect(
+    armStage2LiveEditShootdown(
+      .guestAddressSpace(vmid: 3), context: context, allocator: allocator,
+      machine: ArmProcessorSetFeatures()) == nil)
+}
+
 @Test func stage2LiveEditSequenceRequiresLiveVMIDOwnership() {
   let allocator = liveEditAllocator()
   guard
@@ -179,6 +253,15 @@ private func liveTable(frame: UInt64 = 0x3_0000) -> UInt64 {
     return
   }
   #expect(sequence.stepCount == 2)
+
+  // The helper allocator allocated zero before identifier three, so a guest
+  // owning the architecturally valid zero VMID can construct the same exact
+  // sequence rather than being refused by a wildcard rule AArch64 does not
+  // have.
+  #expect(
+    ArmStage2LiveEditSequence(
+      old: liveLeaf(), new: 0, ipa: 0x2_0000, level: 3, vmid: 0,
+      inputAddressBits: 40, allocator: allocator, rangeInstructionsAvailable: false) != nil)
 
   // An allocator that never owned identifier three refuses the edit.
   guard let fresh = ArmVMIDAllocator(vmidBits: 8) else {

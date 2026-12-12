@@ -44,7 +44,7 @@ private struct MachineBacking: ProbeVerifiedBacking {
   }
   func verifiedProbeInstructionMetersArmed(cpus: UInt64) -> Bool {
     state.events.append("meters:\(cpus)")
-    return state.metersArmed
+    return state.metersArmed && cpus == 2
   }
 }
 
@@ -190,11 +190,15 @@ private func withMachineVerifier<R>(
       #expect(!machine.probeInstructionMetersArmed(cpus: 2))
       let cpu0Armed = meters.pointee.recordArmed(cpu: 0)
       #expect(cpu0Armed)
-      #expect(machine.probeInstructionMetersArmed(cpus: 1))
+      // Even when the low CPU really is armed, a smaller population is not a
+      // prefix query: the constant-time exact evidence cannot prove that fact
+      // from its total count alone and therefore fails closed.
+      #expect(!machine.probeInstructionMetersArmed(cpus: 1))
       #expect(!machine.probeInstructionMetersArmed(cpus: 2))
       let cpu1Armed = meters.pointee.recordArmed(cpu: 1)
       #expect(cpu1Armed)
       #expect(machine.probeInstructionMetersArmed(cpus: 2))
+      #expect(!machine.probeInstructionMetersArmed(cpus: 1))
       #expect(!machine.probeInstructionMetersArmed(cpus: 3))
       #expect(state.events.isEmpty)
     }

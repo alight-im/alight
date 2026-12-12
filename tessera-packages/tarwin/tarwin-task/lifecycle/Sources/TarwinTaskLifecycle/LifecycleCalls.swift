@@ -5,9 +5,11 @@ import TarwinSyscall
 import TarwinTaskCore
 
 /// The process, job, thread, crash-reporter and exception-control syscall
-/// surface of Tarwin §11 as one allocation-free provider. The individual providers own wire validation and
-/// authority checks; this composition owns only exact ownership of every §11
-/// call number. Keeping the whole surface in one type prevents a kernel
+/// surface of Tarwin §11 as one allocation-free provider. Lifecycle providers
+/// first consume the task package's canonical scalar and wire contracts, while
+/// authority checks and object/machine semantics remain with their contexts;
+/// this composition owns exact ownership of every §11 call number. Keeping
+/// the whole surface in one type prevents a kernel
 /// composition from accidentally routing half of creation, control or
 /// teardown to a stale provider while the other half uses the task context.
 ///
@@ -30,21 +32,21 @@ public struct LifecycleCalls<
   ObjectContext: ThreadObjectContext,
   LaunchContext: ProcessLaunchContext
 >: CallProvider {
-  private var processCurrent: ProcessCurrentCalls<TaskContext>
-  private var processExit: ProcessExitCalls<TaskContext>
-  private var processControl: ProcessControlCalls<TaskContext>
+  private var processCurrent: LifecycleProcessCurrentCalls<TaskContext>
+  private var processExit: LifecycleProcessExitCalls<TaskContext>
+  private var processControl: LifecycleProcessControlCalls<TaskContext>
   private var processCreation: LifecycleProcessCreationCalls<TaskContext>
   private var processLaunch: LifecycleProcessLaunchCalls<LaunchContext>
   private var jobControl: LifecycleJobControlCalls<TaskContext>
-  private var threadCurrent: ThreadCurrentCalls<TaskContext>
-  private var threadObject: ThreadCalls<ObjectContext>
-  private var threadExit: ThreadExitCalls<TaskContext>
-  private var crashReporter: CrashReporterCalls<TaskContext>
+  private var threadCurrent: LifecycleThreadCurrentCalls<TaskContext>
+  private var threadObject: LifecycleThreadObjectCalls<ObjectContext>
+  private var threadExit: LifecycleThreadExitCalls<TaskContext>
+  private var crashReporter: LifecycleCrashReporterCalls<TaskContext>
   private var threadCreation: LifecycleThreadCreationCalls<TaskContext>
   private var threadManagement: LifecycleThreadManagementCalls<TaskContext>
   private var threadControl: LifecycleThreadControlCalls<TaskContext>
   private var threadSpawn: LifecycleThreadSpawnCalls<TaskContext>
-  private var debug: DebugCalls<TaskContext>
+  private var debug: LifecycleDebugCalls<TaskContext>
   private var exceptionControl: LifecycleExceptionControlCalls<TaskContext>
 
   /// Compose the lifecycle surface. `processDefaultStackSize` is the
@@ -64,24 +66,24 @@ public struct LifecycleCalls<
     processDefaultStackSize: UInt64 = 0,
     threadSpawnISA: TaskISA
   ) {
-    processCurrent = ProcessCurrentCalls(context: task)
-    processExit = ProcessExitCalls(context: task)
-    processControl = ProcessControlCalls(context: task)
+    processCurrent = LifecycleProcessCurrentCalls(context: task)
+    processExit = LifecycleProcessExitCalls(context: task)
+    processControl = LifecycleProcessControlCalls(context: task)
     processCreation = LifecycleProcessCreationCalls(
       context: task, defaultStackSize: processDefaultStackSize)
     processLaunch = LifecycleProcessLaunchCalls(
       context: launch, defaultStackSize: processDefaultStackSize)
     jobControl = LifecycleJobControlCalls(context: task)
-    threadCurrent = ThreadCurrentCalls(context: task)
-    threadObject = ThreadCalls(context: object)
-    threadExit = ThreadExitCalls(context: task)
-    crashReporter = CrashReporterCalls(context: task)
+    threadCurrent = LifecycleThreadCurrentCalls(context: task)
+    threadObject = LifecycleThreadObjectCalls(context: object)
+    threadExit = LifecycleThreadExitCalls(context: task)
+    crashReporter = LifecycleCrashReporterCalls(context: task)
     threadCreation = LifecycleThreadCreationCalls(context: task)
     threadManagement = LifecycleThreadManagementCalls(context: task)
     threadControl = LifecycleThreadControlCalls(context: task)
     threadSpawn = LifecycleThreadSpawnCalls(
       context: task, isa: threadSpawnISA, defaultStackSize: processDefaultStackSize)
-    debug = DebugCalls(context: task)
+    debug = LifecycleDebugCalls(context: task)
     exceptionControl = LifecycleExceptionControlCalls(context: task)
   }
 

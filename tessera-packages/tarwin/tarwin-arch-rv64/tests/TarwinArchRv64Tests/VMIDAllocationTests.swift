@@ -185,3 +185,19 @@ private func vmidAllocator(_ bits: UInt8) -> Rv64VMIDAllocator {
       && retirement.invalidationComplete
       && allocator.completeRetirement(retirement))
 }
+
+@Test func vmidRetirementRejectsAPendingShootdownRecord() {
+  var allocator = vmidAllocator(1)
+  var harts = Rv64HartBitmap()
+  _ = harts.insert(2)
+  guard let vmid = allocator.allocate(),
+    var retirement = allocator.beginRetirement(of: vmid, cachedHarts: harts),
+    let shootdown = retirement.shootdown(mode: .sv48x4)
+  else {
+    Issue.record("vmid record-retirement setup refused")
+    return
+  }
+  let record = Rv64GuestShootdownRecord(shootdown)
+  let consumed = retirement.recordFenceCompletion(on: 2, record: record)
+  #expect(!consumed && retirement.isPending(2) && !allocator.completeRetirement(retirement))
+}

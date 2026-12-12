@@ -67,3 +67,15 @@ import TarwinArchRv64
   }
   #expect(checksum == UInt64(16_383 * 16_384 / 2))
 }
+
+@Test func guestShootdownRecordStartsPendingAndResetNeverFabricatesEvidence() {
+  guard let request = Rv64GuestShootdown(.guestAddressSpace(vmid: 19), mode: .sv48x4) else {
+    Issue.record("valid guest shootdown refused")
+    return
+  }
+  let record = Rv64GuestShootdownRecord(request)
+  #expect(record.outcome() == .pending)
+  record.reset()
+  #expect(record.outcome() == .pending)
+  #expect(record.shootdown == request)
+}

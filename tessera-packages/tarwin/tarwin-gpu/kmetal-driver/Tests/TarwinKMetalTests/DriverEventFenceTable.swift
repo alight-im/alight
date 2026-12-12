@@ -1,15 +1,21 @@
 import TarwinKMetal
 import XCTest
 
+private final class DriverEventTestFenceLog {
+  var accepted: [UInt64] = []
+}
+
 private struct DriverEventTestFence: KMetalEventFence {
   var accepted: [UInt64] = []
   var records = true
   var refuseAt: UInt64?
   var closes = 0
+  var log: DriverEventTestFenceLog?
 
   mutating func signal(_ value: UInt64) -> Bool {
     if value == refuseAt { return false }
     if records { accepted.append(value) }
+    log?.accepted.append(value)
     return true
   }
 }
@@ -74,6 +80,14 @@ final class KMetalDriverEventFenceTableTests: XCTestCase {
       XCTAssertNil(exports.state(of: event, events: events))
       XCTAssertNil(exports.withFence(of: event, events: events, { $0.accepted }))
       XCTAssertEqual(exports.publish(event, value: 1, events: events), .unknownEvent)
+      XCTAssertEqual(
+        exports.publish(
+          timelineIdentity: event.timelineIdentity, value: 1, events: events),
+        .unknownEvent)
+      let staleSignal = exports.signal(
+        timelineIdentity: event.timelineIdentity, value: 1, events: &events, fire: { _ in })
+      XCTAssertEqual(staleSignal.event, .unknownEvent)
+      XCTAssertNil(staleSignal.fence)
       XCTAssertFalse(exports.unbind(event, events: &events, close: { _ in true }))
       XCTAssertTrue(exports.exported(replacement, events: events))
 
@@ -90,10 +104,11 @@ final class KMetalDriverEventFenceTableTests: XCTestCase {
       XCTAssertEqual(events.signal(event, value: 4, fire: { _ in }), .advanced)
 
       var initialValues: [UInt64] = []
+      let publicationLog = DriverEventTestFenceLog()
       XCTAssertEqual(
         exports.bind(event, events: &events, makeFence: {
           initialValues.append($0)
-          return DriverEventTestFence()
+          return DriverEventTestFence(log: publicationLog)
         }), .bound)
       XCTAssertEqual(initialValues, [4])
       XCTAssertEqual(events.state(of: event)?.uses, 1, "the export did not pin the object")
@@ -103,10 +118,17 @@ final class KMetalDriverEventFenceTableTests: XCTestCase {
       guard case .registered(let listener) = events.notify(event, target: 6)
       else { return XCTFail() }
       var fired: [KMetalEventNotification] = []
-      let advanced = exports.signal(event, value: 6, events: &events, fire: { fired.append($0) })
+      var fenceValuesWhenFired: [[UInt64]] = []
+      let advanced = exports.signal(event, value: 6, events: &events, fire: {
+        fired.append($0)
+        fenceValuesWhenFired.append(publicationLog.accepted)
+      })
       XCTAssertEqual(advanced.event, .advanced)
       XCTAssertEqual(advanced.fence, .advanced)
       XCTAssertEqual(fired.map(\.listener), [listener])
+      XCTAssertEqual(
+        fenceValuesWhenFired, [[6]],
+        "the first listener of an advancement observed the exported fence before publication")
       XCTAssertEqual(
         exports.withFence(of: event, events: events, { $0.accepted }), [6],
         "the fence starts at the initial value; only advancements are signaled")
@@ -208,6 +230,40 @@ final class KMetalDriverEventFenceTableTests: XCTestCase {
     }
   }
 
+  func testPositiveDeviceLossDoesNotInventAFinalSignalButAllowsDrain() {
+    withDriverEventExports(eventCapacity: 2) { events, exports in
+      guard let event = events.create(), let other = events.create() else { return XCTFail() }
+      XCTAssertEqual(
+        exports.bind(event, events: &events, makeFence: { _ in DriverEventTestFence() }), .bound)
+      XCTAssertFalse(exports.disconnect(other, events: events), "an unexported event was lost")
+      // Advance the event without running the export publication edge. An
+      // initial value of zero is already positively reached, so this is what
+      // makes loss, rather than ordinary final-value drain, necessary.
+      XCTAssertEqual(events.signal(event, value: 3, fire: { _ in }), .advanced)
+      XCTAssertTrue(events.close(event))
+      XCTAssertFalse(
+        exports.unbind(event, events: &events, close: { _ in true }),
+        "an unreached final value closed as if it had been signaled")
+
+      // Kernel device-slot revocation wakes the fence's waiters with device
+      // loss outside this table. Recording that positive fact must not move
+      // either timeline or signal the fence again; it only makes the loss
+      // terminal state available to the export's normal drain rule.
+      XCTAssertTrue(exports.disconnect(event, events: events))
+      XCTAssertTrue(exports.disconnect(event, events: events), "terminal loss was not idempotent")
+      XCTAssertEqual(events.signaledValue(of: event), 3)
+      XCTAssertEqual(exports.state(of: event, events: events)?.signaledValue, 0)
+      XCTAssertEqual(exports.state(of: event, events: events)?.lost, true)
+      let accepted: [UInt64]? = exports.withFence(of: event, events: events, { $0.accepted })
+      XCTAssertEqual(accepted, [])
+
+      XCTAssertTrue(exports.unbind(event, events: &events, close: { _ in true }))
+      XCTAssertEqual(events.state(of: event)?.uses, 0)
+      XCTAssertTrue(events.retire(event, drained: { true }))
+      XCTAssertFalse(exports.disconnect(event, events: events), "a stale ticket remained live")
+    }
+  }
+
   func testFactoryRefusalRollsBackAndGenerationReuseIsExact() {
     withDriverEventExports(eventCapacity: 1) { events, exports in
       guard let event = events.create() else { return XCTFail() }
@@ -248,6 +304,81 @@ final class KMetalDriverEventFenceTableTests: XCTestCase {
       XCTAssertEqual(exports.bind(event, events: &events, makeFence: { _ in DriverEventTestFence() }), .closedEvent)
       XCTAssertEqual(events.state(of: event)?.uses, 0)
       XCTAssertTrue(events.retire(event, drained: { true }))
+    }
+  }
+
+  func testAlreadyExportedAnswerIsExactEvenAfterClose() {
+    withDriverEventExports(eventCapacity: 1) { events, exports in
+      guard let event = events.create() else { return XCTFail() }
+      XCTAssertEqual(
+        exports.bind(event, events: &events, makeFence: { _ in DriverEventTestFence() }),
+        .bound)
+      XCTAssertTrue(events.close(event))
+
+      // Close stops a first export, but it does not erase the fact that this
+      // exact event generation already has its one kernel timeline. The
+      // repeated bind therefore remains the duplicate-export answer, and no
+      // second fence factory can run behind the existing binding.
+      var factoryCalls = 0
+      XCTAssertEqual(
+        exports.bind(event, events: &events, makeFence: { _ in
+          factoryCalls += 1
+          return DriverEventTestFence()
+        }), .alreadyExported)
+      XCTAssertEqual(factoryCalls, 0)
+      XCTAssertEqual(events.state(of: event)?.uses, 1)
+      XCTAssertTrue(exports.unbind(event, events: &events, close: { _ in true }))
+
+      // Positive close of the driver handle ends the binding, not the export
+      // fact of this generation. Before retirement the same ticket still
+      // cannot manufacture a second kernel timeline behind the closed one.
+      XCTAssertEqual(events.state(of: event)?.uses, 0)
+      XCTAssertEqual(
+        exports.bind(event, events: &events, makeFence: { _ in
+          factoryCalls += 1
+          return DriverEventTestFence()
+        }), .alreadyExported)
+      XCTAssertEqual(factoryCalls, 0)
+      XCTAssertTrue(events.retire(event, drained: { true }))
+    }
+  }
+
+  func testPositiveUnbindDoesNotMakeExportStoragePristineAgain() {
+    var eventSlots = [KMetalDriverEventSlot](repeating: KMetalDriverEventSlot(), count: 1)
+    var listenerSlots = [KMetalEventListenerSlot](repeating: KMetalEventListenerSlot(), count: 1)
+    var fenceSlots = [KMetalDriverEventFenceSlot<DriverEventTestFence>](
+      repeating: KMetalDriverEventFenceSlot<DriverEventTestFence>(), count: 1)
+
+    // Even a perfectly drained export leaves exact generation evidence in its
+    // parallel slot. Reusing the bytes as another independent export table
+    // would lose that fact, so initialization must continue to refuse them.
+    eventSlots.withUnsafeMutableBufferPointer { eventSlots in
+      listenerSlots.withUnsafeMutableBufferPointer { listenerSlots in
+        fenceSlots.withUnsafeMutableBufferPointer { fenceSlots in
+          guard var events = KMetalDriverEventTable(slots: eventSlots, listeners: listenerSlots),
+            var exports = KMetalDriverEventFenceTable(slots: fenceSlots, events: events),
+            let event = events.create()
+          else { return XCTFail() }
+          XCTAssertEqual(
+            exports.bind(event, events: &events, makeFence: { _ in DriverEventTestFence() }), .bound)
+          XCTAssertTrue(events.close(event))
+          XCTAssertTrue(exports.unbind(event, events: &events, close: { _ in true }))
+          XCTAssertTrue(events.retire(event, drained: { true }))
+          XCTAssertEqual(exports.count, 0)
+        }
+      }
+    }
+
+    var freshEventSlots = [KMetalDriverEventSlot](repeating: KMetalDriverEventSlot(), count: 1)
+    var freshListenerSlots = [KMetalEventListenerSlot](repeating: KMetalEventListenerSlot(), count: 1)
+    freshEventSlots.withUnsafeMutableBufferPointer { eventSlots in
+      freshListenerSlots.withUnsafeMutableBufferPointer { listenerSlots in
+        fenceSlots.withUnsafeMutableBufferPointer { fenceSlots in
+          guard let events = KMetalDriverEventTable(slots: eventSlots, listeners: listenerSlots)
+          else { return XCTFail("fresh event storage was rejected") }
+          XCTAssertTrue(KMetalDriverEventFenceTable(slots: fenceSlots, events: events) == nil)
+        }
+      }
     }
   }
 

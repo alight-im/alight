@@ -394,6 +394,8 @@ private func performanceBaseline(_ requirement: String) -> String? {
   let probe = try #require(budgetDefinition(named: "probe.trivial-ns"), Comment(rawValue: "probe.trivial-ns"))
   #expect(probe.limit == nanoseconds && probe.lower && probe.baseline == "absolute")
   #expect(probe.unit == "nanoseconds")
+  #expect(performanceStatistic(probe.name) == probeTrivialOverheadStatistic)
+  #expect(performanceMinimumSamples(probe.name) == probeTrivialOverheadMinimumSamples)
 }
 
 // Several subsystem chapters state numeric reference-device targets outside

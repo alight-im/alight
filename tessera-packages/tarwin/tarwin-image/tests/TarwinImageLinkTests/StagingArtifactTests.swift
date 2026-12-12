@@ -753,9 +753,12 @@ private final class StagingBulkCountingBytes: BulkByteSource {
   }
 
   /// The machine-mode stand-in assembles device addresses as complete rv64
-  /// constants. A CLINT or test finisher above the signed 32-bit LUI/ADDI
-  /// range remains exact firmware data rather than an assembler precondition.
-  @Test func machineEntryFirmwareCarriesFullWidthDeviceAddresses() throws {
+  /// constants and keeps the SRST type split exact: shutdown is the SiFive
+  /// finisher's power-down command, while cold and warm reboot reach its
+  /// reset command. A CLINT or test finisher above the signed 32-bit
+  /// LUI/ADDI range remains exact firmware data rather than an assembler
+  /// precondition.
+  @Test func machineEntryFirmwareCarriesFullWidthDevicesAndExactResetCommands() throws {
     func addiParts(_ word: UInt32) -> (rd: UInt32, rs: UInt32, imm: Int32)? {
       guard word & 0x7f == 0x13, (word >> 12) & 7 == 0 else { return nil }
       var imm = Int32(word >> 20)
@@ -792,6 +795,15 @@ private final class StagingBulkCountingBytes: BulkByteSource {
       }
       return (first.rd, value)
     }
+    func constant32InStream(_ words: [UInt32], at start: Int) -> (register: UInt32, value: UInt32)? {
+      guard start + 1 < words.count, words[start] & 0x7f == 0x37,
+        let add = addiParts(words[start + 1])
+      else { return nil }
+      let register = (words[start] >> 7) & 31
+      guard add.rd == register, add.rs == register else { return nil }
+      let upper = Int32(bitPattern: (words[start] >> 12) << 12)
+      return (register, UInt32(bitPattern: upper &+ add.imm))
+    }
 
     let kernel = try stagingRV64KernelImage()
     let directory = FileManager.default.temporaryDirectory
@@ -806,7 +818,7 @@ private final class StagingBulkCountingBytes: BulkByteSource {
 
     _ = try runImageToolSuccessfully("tarwin-image-stage", arguments: [
       "rv64", kernelURL.path, outputURL.path,
-      "--load", "0x100000", "--ram", "0x0:0x4000000",
+      "--load", "0x100000", "--ram", "0x1000:0x4000000",
       "--seed", String(repeating: "ff", count: 64), "--machine-entry",
       "--machine-clint", "0x" + String(clint, radix: 16),
       "--machine-reset", "0x" + String(reset, radix: 16),
@@ -821,16 +833,167 @@ private final class StagingBulkCountingBytes: BulkByteSource {
       for byte in 0..<4 { word |= UInt32(entryBytes[index + byte]) << UInt32(byte * 8) }
       words.append(word)
     }
+    func streamContains64(_ value: UInt64) -> Bool {
+      let low = UInt32(truncatingIfNeeded: value)
+      let high = UInt32(truncatingIfNeeded: value >> 32)
+      for index in words.indices.dropLast() where words[index] == low && words[index + 1] == high {
+        return true
+      }
+      return false
+    }
     var constants: [UInt32: [UInt64]] = [:]
     for index in words.indices.dropLast(16) {
       if let constant = constantInStream(words, at: index) {
         constants[constant.register, default: []].append(constant.value)
       }
     }
+    // The SRST tail is the exact six-word type split:
+    //   li a1,0x5555; beqz a0,+12; li a1,0x7777; sw a1,0(t0)
+    // Each 16-bit command's `li` is its LUI/ADDI pair. Type zero powers
+    // down and either nonzero valid type resets. The
+    // branch word is BEQ x10,x0 with displacement twelve; the store word is
+    // SW x11,0(x5). Those architectural scratch choices are part of this
+    // exact stand-in.
+    let branchToFinisherWrite = UInt32(10) << 15 | UInt32(6) << 8 | 0x63
+    let storeFinisherCommand = UInt32(11) << 20 | UInt32(5) << 15 | UInt32(2) << 12 | 0x23
+    var exactResetTail = false
+    var constants32: [UInt32: [UInt32]] = [:]
+    for index in words.indices.dropLast(5) {
+      if let constant = constant32InStream(words, at: index) {
+        constants32[constant.register, default: []].append(constant.value)
+      }
+      if let powerDownCommand = constant32InStream(words, at: index),
+        powerDownCommand == (11, 0x5555),
+        words[index + 2] == branchToFinisherWrite,
+        let resetCommand = constant32InStream(words, at: index + 3),
+        resetCommand == (11, 0x7777),
+        words[index + 5] == storeFinisherCommand
+      {
+        exactResetTail = true
+      }
+    }
 
-    // The firmware's architectural scratch choices are part of this exact
-    // stand-in: t1 carries the CLINT base and t0 the test-finisher base.
-    #expect(constants[6]?.contains(clint) == true && constants[5]?.contains(reset) == true)
+    // The IPI, remote-fence and timer stand-in is visible in the artifact
+    // rather than only in the assembler that produced it: the probe constants
+    // are EIDs `sPI`, `RFNC` and `TIME`; slot bytes 48, 49 and 50 are the
+    // per-hart firmware marks; MSIP delivery is a word store through the
+    // CLINT base; and both the running-hart trap path and the stopped-hart
+    // wake path consume the marks. The full-width machine-software and
+    // machine-timer cause constants distinguish those interrupts from a
+    // supervisor ECALL before mepc is advanced.
+    let setInterruptBit = UInt32(0x344) << 20 | UInt32(6) << 15 | UInt32(2) << 12 | 0x73
+    let clearInterruptBit = UInt32(0x344) << 20 | UInt32(6) << 15 | UInt32(3) << 12 | 0x73
+    let loadSoftwareBit = UInt32(2) << 20 | UInt32(6) << 7 | 0x13
+    let loadTimerBit = UInt32(0x20) << 20 | UInt32(6) << 7 | 0x13
+    let storeTimerCompareInfinity = UInt32(6) << 20 | UInt32(13) << 15 | UInt32(3) << 12 | 0x23
+    let runningTimerEnables = UInt32(0x88) << 20 | UInt32(6) << 7 | 0x13
+    let readMachineTime = UInt32(13) << 15 | UInt32(3) << 12 | UInt32(5) << 7 | 0x3
+    // bgeu t0,a0 is the unsigned present/past-or-future decision. Its
+    // twelve-byte displacement skips exactly the future-only pending-bit
+    // clear and lands on the shared successful return sequence.
+    let timeCompareBranch = UInt32(10) << 20 | UInt32(5) << 15 | UInt32(7) << 12 | UInt32(6) << 8 | 0x63
+    func containsAdjacentPair(_ first: UInt32, _ second: UInt32) -> Bool {
+      for index in words.indices.dropLast() where words[index] == first && words[index + 1] == second {
+        return true
+      }
+      return false
+    }
+    let storeIpiMark = UInt32(1) << 25 | UInt32(10) << 20 | UInt32(6) << 15
+      | UInt32(16) << 7 | 0x23
+    let storeFenceMark = UInt32(1) << 25 | UInt32(10) << 20 | UInt32(6) << 15
+      | UInt32(17) << 7 | 0x23
+    let storeAddressFenceMark = UInt32(1) << 25 | UInt32(10) << 20 | UInt32(6) << 15
+      | UInt32(18) << 7 | 0x23
+    let writeMachineSoftware = UInt32(10) << 20 | UInt32(6) << 15 | UInt32(2) << 12 | 0x23
+    let loadIpiMark = UInt32(48) << 20 | UInt32(5) << 15 | UInt32(4) << 12
+      | UInt32(6) << 7 | 0x03
+    let loadFenceMark = UInt32(49) << 20 | UInt32(5) << 15 | UInt32(4) << 12
+      | UInt32(6) << 7 | 0x03
+    let loadAddressFenceMark = UInt32(50) << 20 | UInt32(5) << 15 | UInt32(4) << 12
+      | UInt32(6) << 7 | 0x03
+
+    // Full-width machine input addresses are data evidence: immediate
+    // generation must never make a valid high CLINT or finisher address outgrow
+    // the fixed firmware page. The machine-software and machine-timer causes
+    // remain constant immediate streams because they are fixed architecture,
+    // not staging input.
+    #expect(streamContains64(clint) && streamContains64(reset))
+    // The RAM bounds HSM compares against are data beside those device
+    // addresses, including their nonzero start and exclusive end.
+    #expect(streamContains64(0x1000) && streamContains64(0x400_1000))
+    #expect(constants[13]?.contains(0x8000_0000_0000_0003) == true)
+    #expect(constants[13]?.contains(0x8000_0000_0000_0007) == true)
+    #expect(constants32[6]?.contains(0x73_5049) == true)
+    #expect(constants32[6]?.contains(0x5246_4e43) == true)
+    #expect(constants32[6]?.contains(0x5449_4d45) == true)
+    // BASE is complete rather than probe-only: the implementation identity
+    // is the stand-in's implementation-specific `TSBI` word and the three
+    // machine identities are read from their real M-mode CSRs into a1.
+    func machineIdentityRead(_ csr: UInt32) -> UInt32 {
+      csr << 20 | UInt32(2) << 12 | UInt32(11) << 7 | 0x73
+    }
+    #expect(constants32[11]?.contains(0x5453_4249) == true)
+    #expect(words.contains(machineIdentityRead(0xf11)))
+    #expect(words.contains(machineIdentityRead(0xf12)))
+    #expect(words.contains(machineIdentityRead(0xf13)))
+    #expect(containsAdjacentPair(loadSoftwareBit, setInterruptBit))
+    #expect(words.contains(storeIpiMark) && words.contains(storeFenceMark))
+    #expect(words.contains(storeAddressFenceMark))
+    #expect(words.contains(writeMachineSoftware))
+    #expect(words.contains(loadIpiMark) && words.contains(loadFenceMark))
+    #expect(words.contains(loadAddressFenceMark))
+    // FENCE.I and the whole-address-space SFENCE.VMA used for both SBI
+    // SFENCE forms are exact architectural words in the artifact. RFENCE
+    // dispatch admits function identifiers zero through two with one
+    // unsigned BGEU a6,t1 bound; the hypervisor-only HFENCE functions keep
+    // the extension's unsupported answer.
+    #expect(words.contains(0x100f) && words.contains(0x1200_0073))
+    #expect(
+      words.contains {
+        $0 & 0x7f == 0x63 && ($0 >> 12) & 7 == 7 && ($0 >> 15) & 31 == 16
+          && ($0 >> 20) & 31 == 6
+      })
+    // The enlarged firmware puts its supervisor entry beyond one signed
+    // twelve-bit PC correction. The handoff register adjustment therefore
+    // begins with an exact full negative immediate rather than trapping in
+    // the staging assembler.
+    #expect(words.contains(0x800 << 20 | UInt32(11) << 15 | UInt32(11) << 7 | 0x13))
+    // TIME is also exact machine evidence: reset retires unknown comparator
+    // state, a running hart enables MTIE beside MSIE, expiry retires the
+    // level-sensitive comparator by storing the infinitely-future deadline
+    // before publishing STIP, and set_timer reads MTIME so only a future
+    // replacement clears the older supervisor pending bit.
+    #expect(words.contains(runningTimerEnables))
+    #expect(words.filter { $0 == storeTimerCompareInfinity }.count >= 4)
+    #expect(containsAdjacentPair(loadTimerBit, setInterruptBit))
+    #expect(containsAdjacentPair(loadTimerBit, clearInterruptBit))
+    #expect(containsAdjacentPair(readMachineTime, timeCompareBranch))
+    // HSM suspend is also instruction evidence, not only a dispatch constant:
+    // both default states arm every local wake bit in mie, explicitly demand
+    // one of those bits in mip after WFI because WFI may be a NOP, and the
+    // firmware contains their two independent wait loops. Bit seven is MTIE,
+    // so a hardware timer rather than only firmware IPI delivery can end the
+    // suspended wait.
+    let wakeEnables = UInt32(0x2aa) << 20 | UInt32(6) << 7 | 0x13
+    let readPending = UInt32(0x344) << 20 | UInt32(2) << 12 | UInt32(6) << 7 | 0x73
+    let waitForInterrupt = UInt32(0x1050_0073)
+    #expect(words.filter { $0 == wakeEnables }.count == 2)
+    #expect(words.filter { $0 == readPending }.count == 2)
+    #expect(words.filter { $0 == waitForInterrupt }.count >= 4)
+    // HSM's invalid-address answer exists beside invalid-parameter input:
+    // start and non-retentive resume addresses are physical-memory evidence,
+    // not opaque register bits the stand-in blindly jumps to.
+    let invalidAddress = UInt32(0xffb) << 20 | UInt32(10) << 7 | 0x13
+    #expect(words.contains(invalidAddress))
+    // Simultaneous hart_start calls are one atomic ownership transition, not
+    // two racing operand writers. The acquire LR, ownership SC and ordered
+    // publication swap operate on a3 through the slot address in t1, with the
+    // delivery fences separating message memory from its interrupt edge.
+    #expect(words.contains(0x1403_36af))
+    #expect(words.contains(0x18d3_36af))
+    #expect(words.contains(0x0ed3_36af))
+    #expect(words.contains(0x0330_000f) && words.contains(0x0220_000f))
+    #expect(exactResetTail)
   }
 
   /// End-of-RAM reservations are integer input validation, not arithmetic

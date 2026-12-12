@@ -155,3 +155,48 @@ import Testing
     host: features, sveVectorLengthBits: 96, smeStreamingVectorLengthBits: 0)
   #expect(odd?.sveVectorLengthBits == 96)
 }
+
+@Test func armGuestFeatureProjectionBindsSystemStateCapabilitiesExactly() {
+  let selection = ArmGuestFeatures(rawValue:
+    ArmGuestFeatures.mte2.rawValue
+      | ArmGuestFeatures.guardedControlStack.rawValue
+      | ArmGuestFeatures.fpac.rawValue
+      | ArmGuestFeatures.epan.rawValue
+      | ArmGuestFeatures.lpa2.rawValue
+      | ArmGuestFeatures.sve2.rawValue
+      | ArmGuestFeatures.sme2.rawValue)
+  guard let projected = selection.systemStateFeatures else {
+    Issue.record("coherent aarch64 guest feature projection refused")
+    return
+  }
+  let expected = ArmOptionalProcessorFeatures(rawValue:
+    ArmOptionalProcessorFeatures.mte2.rawValue
+      | ArmOptionalProcessorFeatures.gcs.rawValue
+      | ArmOptionalProcessorFeatures.fpac.rawValue
+      | ArmOptionalProcessorFeatures.epan.rawValue
+      | ArmOptionalProcessorFeatures.lpa2Stage1.rawValue
+      | ArmOptionalProcessorFeatures.lpa2Stage2.rawValue
+      | ArmOptionalProcessorFeatures.sve2.rawValue
+      | ArmOptionalProcessorFeatures.sme2.rawValue)
+  #expect(projected == expected)
+  // Projection is the exact inverse of host derivation inside the guest
+  // closure: machine-control evidence does not appear and no selected group
+  // is widened.
+  #expect(ArmGuestFeatures.host(projected) == selection)
+
+  guard let capabilities = selection.systemCapabilities(guestPhysicalBits: 48, asidBits: 16)
+  else {
+    Issue.record("coherent aarch64 system capabilities refused")
+    return
+  }
+  #expect(capabilities.guestPhysicalBits == 48)
+  #expect(capabilities.asidBits == 16)
+  #expect(capabilities.features == projected)
+  #expect(selection.systemCapabilities(guestPhysicalBits: 31, asidBits: 16) == nil)
+  #expect(selection.systemCapabilities(guestPhysicalBits: 48, asidBits: 9) == nil)
+
+  // Raw values outside the create-word dependency closure never become a
+  // partial system-state contract.
+  #expect(ArmGuestFeatures(rawValue: ArmGuestFeatures.mte3.rawValue).systemStateFeatures == nil)
+  #expect(ArmGuestFeatures(rawValue: 1 << 5).systemCapabilities(guestPhysicalBits: 48, asidBits: 16) == nil)
+}

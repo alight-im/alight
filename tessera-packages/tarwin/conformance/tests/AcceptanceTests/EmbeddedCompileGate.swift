@@ -123,9 +123,10 @@ import Testing
   // Signed native-probe evidence must enter the production verified
   // integration rather than a hook-local dispatcher/meter approximation. The
   // guest therefore compiles the probe object kernel and the verified machine
-  // integration, and the native case binds exact instruction-meter evidence
-  // to `meteredHit`. Pre-entry meter refusals are not invisible composition
-  // failures: the target evidence must count them at the armed hook point.
+  // integration, and the native case binds exact-population instruction-meter
+  // evidence to `meteredHit`. Pre-entry meter refusals are not invisible
+  // composition failures: the target evidence must count them at the armed
+  // hook point.
   #expect(guestScript.contains("tarwin-probe/probe-kernel/Sources/TarwinProbeKernel"))
   #expect(guestScript.contains("$root/$path/Sandbox.swift"))
   #expect(guestScript.contains("$root/$path/Machine.swift"))
@@ -137,6 +138,25 @@ import Testing
   #expect(probesNative.contains("ProbeInstructionMeterSource"))
   #expect(probesNative.contains("integration.meteredHit"))
   #expect(probesNative.contains("hookPoint.pointee.failureCount == 2"))
+  #expect(probesNative.contains("armed(cpus: 0)"))
+  #expect(probesNative.contains("armed(cpus: kernelCpus - 1)"))
+  #expect(
+    probesNative.contains("completed instruction-meter evidence admits only the exact CPU population"))
+
+  // The target measurement behind probe.trivial-ns is the statistic sealed
+  // into the physical performance definitions: seven interleaved repetitions
+  // of 4,096 hits, with rounds, repetitions and the resulting hit-overhead
+  // figure explicit in the capture. A guest that silently changes the shape
+  // must fail wiring rather than produce incompatible performance evidence.
+  #expect(probesNative.contains("private let overheadRounds: UInt64 = 4096"))
+  #expect(probesNative.contains("private let overheadRepetitions: UInt64 = 7"))
+  #expect(probesNative.contains(#"figures.note("rounds", overheadRounds)"#))
+  #expect(probesNative.contains(#"figures.note("repetitions", overheadRepetitions)"#))
+  #expect(probesNative.contains("while repetition < overheadRepetitions"))
+  #expect(probesNative.contains("point.pointee.observe(\n          cpu: 0,"))
+  #expect(probesNative.contains(#"figures.note("unarmed-total-nanoseconds", result.unarmedBest)"#))
+  #expect(probesNative.contains(#"figures.note("armed-total-nanoseconds", result.armedBest)"#))
+  #expect(probesNative.contains("hit-overhead-nanoseconds"))
 
   // The guest frame registry must expose the generic Hypervisor mechanism
   // cases whose behavior vocabulary the controller already seals. Otherwise a

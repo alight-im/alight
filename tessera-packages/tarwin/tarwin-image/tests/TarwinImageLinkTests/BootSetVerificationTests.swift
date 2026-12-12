@@ -129,7 +129,10 @@ private func tarbootNativeAdmission(
     evidence.trustedFeatures.withUnsafeBytes { trusted in
       admitBootSetNativeImages(
         bootSet, in: archive, machine: KernelImageArchitecture.aarch64.machine,
-        trustedFeatures: trusted, processVScale: evidence.processVScale)
+        currentTrain: evidence.currentTrain,
+        trustedFeatures: trusted, processVScale: evidence.processVScale,
+        standardInstallation: true, developerMode: false,
+        nativeImageAdmission: { _, _, _ in .tesseraRelease })
     }
   }
 }
@@ -427,8 +430,20 @@ func verificationBootSet(
   /// the independently supplied current train is not the train note's exact
   /// kernel TIR version.
   @Test func kernelFromAnotherTrainIsRefusedByMachineAdmission() throws {
-    let fixture = try verificationBootSet(signed: true)
     let laterTrain = Tarboot.LoaderTrainVersion(year: 26, month: 11, week: 2)!
+    func validAtLaterTrain(_ role: ImageRole) throws -> [UInt8] {
+      try bootSetImage(role) { metadata in
+        metadata.expiryTrain = KernelImageVersion(year: 26, month: 11, week: 2)
+      }
+    }
+    // The deterministic early-image order runs before the kernel. Keep every
+    // non-kernel member inside the later train window so the first refusal is
+    // the kernel evidence this test isolates.
+    let fixture = try verificationBootSet(
+      driver: validAtLaterTrain(.driver),
+      initProcess: validAtLaterTrain(.systemExecutable),
+      deviceKitManager: validAtLaterTrain(.systemExecutable),
+      libTessera: validAtLaterTrain(.systemFramework), signed: true)
     let evidence = try verificationMachineEvidence(currentTrain: laterTrain)
     #expect(
       throws: BootSetVerificationRejection.machineAdmission(
@@ -437,6 +452,44 @@ func verificationBootSet(
       try verifyBootSetArtifact(
         fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
         machineEvidence: evidence)
+    }
+  }
+
+  /// Early-process train evidence is part of tarboot's machine-time boundary
+  /// rather than a launch-time surprise: a build after the independently
+  /// supplied current train and an expiry before it both refuse the first
+  /// early image in deterministic boot order, exactly as the production
+  /// boot-set admission primitive does.
+  @Test func earlyImageTrainEvidenceMatchesTarbootAdmissionRefusal() throws {
+    let laterBuild = try bootSetImage(.systemExecutable) { metadata in
+      metadata.buildTrain = KernelImageVersion(year: 26, month: 11, week: 3)
+      metadata.expiryTrain = KernelImageVersion(year: 26, month: 11, week: 4)
+    }
+    for (initImage, memberFailure) in [
+      (
+        laterBuild,
+        BootSetNativeImageRefusal.builtForAnotherTrain(.initProcess)
+      ),
+      (
+        try bootSetImage(.systemExecutable),
+        BootSetNativeImageRefusal.deliveryUnitExpired(.initProcess)
+      ),
+    ] {
+      let fixture = try verificationBootSet(initProcess: initImage, signed: true)
+      let laterTrain = Tarboot.LoaderTrainVersion(year: 26, month: 11, week: 2)!
+      let evidence = try verificationMachineEvidence(currentTrain: laterTrain)
+      #expect(
+        throws: BootSetVerificationRejection.machineAdmission(
+          member: "tessera.init", failure: .nativeImage(memberFailure)))
+      {
+        try verifyBootSetArtifact(
+          fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+          machineEvidence: evidence)
+      }
+      let bootSet = try #require(authenticateVerificationBootSet(fixture.archive))
+      #expect(
+        tarbootNativeAdmission(bootSet, archiveBytes: fixture.archive, evidence: evidence)
+          == .refused(memberFailure))
     }
   }
 

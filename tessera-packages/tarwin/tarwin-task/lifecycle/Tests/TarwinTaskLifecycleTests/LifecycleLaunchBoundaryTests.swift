@@ -355,6 +355,20 @@ final class LifecycleLaunchBoundaryTests: XCTestCase {
     XCTAssertEqual(context.started, [77])
   }
 
+  func testProcessStartMalformedScalarWidthIsRefusedBeforeDelegation() {
+    for words in [[], [77, 77]] as [[UInt64]] {
+      let context = CreationBoundaryContext()
+      var calls = makeCreationCalls(context, defaultStackSize: 1024)
+
+      let result = words.withUnsafeBufferPointer { buffer in
+        calls.invoke(number: TarwinCall.processStart, words: buffer)
+      }
+
+      XCTAssertEqual(result.code, 1)
+      XCTAssertTrue(context.started.isEmpty)
+    }
+  }
+
   func testProcessLaunchForwardsValidatedBytesAndResolvedStack() {
     let context = LaunchBoundaryContext()
     context.memory = validLaunchMemory()

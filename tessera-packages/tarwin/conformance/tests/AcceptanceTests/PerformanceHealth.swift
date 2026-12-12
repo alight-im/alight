@@ -89,6 +89,50 @@ private func writeSeries(
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
 }
 
+@Test func trivialProbeEvidenceRequiresTheSealedInterleavedHitStatistic() throws {
+  let (root, ref, budget, collection) = try performanceFixture(key: "probe.trivial-ns")
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  // A mean or otherwise generic measurement is a different experiment even
+  // when its number is below 50 ns: the target case's method is the difference
+  // between the best armed round and best unarmed-control round across seven
+  // interleaved repetitions of 4,096 hook hits.
+  for trial in 1...10 {
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "tarwin", trial: trial, value: 40,
+      collection: collection, statistic: "measurement",
+      samples: probeTrivialOverheadMinimumSamples,
+      measurementCores: probeTrivialOverheadMeasurementCores)
+  }
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  for trial in 1...10 {
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "tarwin", trial: trial, value: 40,
+      collection: collection, samples: probeTrivialOverheadMinimumSamples,
+      measurementCores: probeTrivialOverheadMeasurementCores)
+  }
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // Dropping even one repetition observation means the row cannot claim
+  // the sealed repetition shape. This is positive method failure rather than missing
+  // archive structure because the malformed fact is inside a complete row.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples - 1,
+    measurementCores: probeTrivialOverheadMeasurementCores)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // Hook-hit overhead is per-CPU. A machine-wide or normalized multi-core
+  // experiment cannot be the ≤50-ns-per-hit measurement even with the right
+  // statistic and sample population.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores + 1)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+}
+
 @Test func compilerBoundPerformanceEvidenceRequiresOneToolchainAcrossSystems() throws {
   let (root, ref, budget, collection) = try performanceFixture(key: "spec2017.rate")
   defer { try? FileManager.default.removeItem(at: root) }
@@ -445,6 +489,12 @@ private func writeSeries(
   #expect(interactive.contains("minimum-samples-100"))
   let deadline = try #require(rows.first { $0.contains("deadline.release-p999-us") })
   #expect(deadline.contains("minimum-samples-1000"))
+  let probe = try #require(rows.first { $0.contains("probe.trivial-ns") })
+  #expect(probe.contains(probeTrivialOverheadStatistic))
+  #expect(probe.contains("minimum-samples-" + String(probeTrivialOverheadMinimumSamples)))
+  #expect(
+    probe.contains(
+      "exact-measurement-cores-" + String(probeTrivialOverheadMeasurementCores)))
   let spec = try #require(rows.first { $0.contains("spec2017.rate") })
   #expect(spec.contains("compiler-bound"))
   #expect(spec.contains("spec-cpu-2017"))

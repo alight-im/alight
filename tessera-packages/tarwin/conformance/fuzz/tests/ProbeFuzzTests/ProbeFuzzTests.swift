@@ -42,6 +42,12 @@ import Testing
     "bounds:extent:insert:kept", "bounds:extent:insert:overlaps", "bounds:extent:insert:wraps",
     "bounds:extent:insert:full", "bounds:extent:lookup:true", "bounds:cost:sequence:exact",
     "bounds:cost:sequence:over", "bounds:cost:loop:exact", "bounds:cost:loop:over",
+    // Instruction meters: sparse high-bit evidence is not a smaller-prefix
+    // admission, only the completed exact population admits, and counter reads
+    // stay gated by per-CPU evidence inside and outside the population.
+    "meter:record:new", "meter:record:duplicate", "meter:record:outside",
+    "meter:population-query:0:false", "meter:population-query:1:false",
+    "meter:population-query:3:true", "meter:read:true", "meter:read:false",
   ] {
     #expect(engine.knownEdges.contains(edge), "\(edge)")
   }

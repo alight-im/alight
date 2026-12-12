@@ -107,7 +107,7 @@ final class FenceWordPinTests: XCTestCase {
   }
 
   func testWordsAFenceMayNotUseAreRefusedAndLeaveNothingPinned() {
-    let host = Harness(objects: 4, frames: 16, pins: 4)
+    let host = Harness(objects: 6, frames: 16, pins: 4)
     let (koid, handle) = host.object()
     let end = UInt64(host.objectPages * pageBytes)
     XCTAssertEqual(host.refusal(koid, 4), FenceWordPins.invalid)
@@ -131,18 +131,34 @@ final class FenceWordPinTests: XCTestCase {
     let cloneKoid = fileKoid + 1
     XCTAssertTrue(host.memory.bind(koid: cloneKoid, object: fileClone, options: 0))
     XCTAssertEqual(host.refusal(cloneKoid, 0), FenceWordPins.invalid)
+    // A shared window has no file metadata of its own; its authority is the
+    // backing object it writes through to. That indirection must not launder
+    // pager-owned bytes into fence memory.
+    guard let fileView = host.memory.objects.sliceShared(
+      file, offset: 1, count: host.objectPages - 1)
+    else { return XCTFail("no shared file window") }
+    let fileViewKoid = fileKoid + 2
+    XCTAssertTrue(host.memory.bind(koid: fileViewKoid, object: fileView, options: 0))
+    XCTAssertEqual(host.refusal(fileViewKoid, 0), FenceWordPins.invalid)
     XCTAssertEqual(host.pins.liveCount, 0)
     XCTAssertTrue(host.memory.destroyObject(handle))
     XCTAssertTrue(host.memory.destroyObject(sealed))
+    XCTAssertTrue(host.memory.destroyObject(fileView))
     XCTAssertTrue(host.memory.destroyObject(fileClone))
     XCTAssertTrue(host.memory.destroyObject(file))
   }
 
   func testContiguousRAMMayBackAFenceButPhysicalDeviceMemoryMayNot() {
     let host = Harness(
-      objects: 4, frames: 24, pins: 2,
+      objects: 8, frames: 24, pins: 2,
       contiguousPages: 0..<4, physicalPages: 4..<8)
     let (contiguousKoid, contiguous) = host.object(kind: .contiguous)
+    guard let contiguousView = host.memory.objects.sliceShared(
+      contiguous, offset: 1, count: host.objectPages - 1)
+    else { return XCTFail("no shared contiguous window") }
+    let contiguousViewKoid = contiguousKoid + 0x100
+    XCTAssertTrue(host.memory.bind(koid: contiguousViewKoid, object: contiguousView, options: 0))
+
     guard let pinned = host.pin(contiguousKoid, 0) else {
       return XCTFail("DMA-contiguous RAM was refused")
     }
@@ -150,6 +166,18 @@ final class FenceWordPinTests: XCTestCase {
     XCTAssertEqual(host.read(contiguous, 0), 17)
     host.pins.release(pinned.pin)
     XCTAssertEqual(host.pins.drain(memory: host.memory), 1)
+
+    // A shared window of ordinary DMA-contiguous RAM remains RAM: resolving
+    // the backing for the refusal rule does not reject the view itself.
+    guard let viewPinned = host.pin(contiguousViewKoid, 8) else {
+      return XCTFail("a shared contiguous RAM window was refused")
+    }
+    viewPinned.word.pointee.store(19, ordering: .relaxed)
+    XCTAssertEqual(host.read(contiguous, pageBytes + 8), 19)
+    XCTAssertEqual(host.read(contiguousView, 8), 19)
+    host.pins.release(viewPinned.pin)
+    XCTAssertEqual(host.pins.drain(memory: host.memory), 1)
+    XCTAssertTrue(host.memory.destroyObject(contiguousView))
     XCTAssertTrue(host.memory.destroyObject(contiguous))
 
     for (firstPage, use) in [(4, PhysicalMemoryUse.mmioRange), (6, .firmwareTable)] {
@@ -160,6 +188,17 @@ final class FenceWordPinTests: XCTestCase {
       let koid = UInt64(0x7200 + firstPage)
       XCTAssertTrue(host.memory.bind(koid: koid, object: physical, options: 0))
       XCTAssertEqual(host.refusal(koid, 0), FenceWordPins.invalid)
+
+      // MMIO was already refused through the shared-backing device-memory
+      // query; firmware memory needs the same backing resolution so a window
+      // cannot hide its `PhysicalMemoryUse` in the view's empty metadata.
+      guard let physicalView = host.memory.objects.sliceShared(
+        physical, offset: 1, count: host.objectPages - 1)
+      else { return XCTFail("no shared physical window") }
+      let viewKoid = koid + 1
+      XCTAssertTrue(host.memory.bind(koid: viewKoid, object: physicalView, options: 0))
+      XCTAssertEqual(host.refusal(viewKoid, 0), FenceWordPins.invalid)
+      XCTAssertTrue(host.memory.destroyObject(physicalView))
       XCTAssertTrue(host.memory.destroyObject(physical))
     }
     XCTAssertEqual(host.pins.liveCount, 0)

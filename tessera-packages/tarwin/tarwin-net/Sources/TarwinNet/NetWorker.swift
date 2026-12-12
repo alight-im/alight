@@ -160,8 +160,9 @@ public final class NetWorker {
   /// endpoint enables the option.
   private let fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)?
   private let fastOpenCookieLifetime: UInt64
-  /// Active tunnel endpoint objects in fixed owner memory (decision
-  /// NET-167) and the longest-prefix table selecting traffic into them in
+  /// Active tunnel endpoint objects and every ring byte behind them in
+  /// fixed owner memory (decisions NET-167 and NET-179), and the
+  /// longest-prefix table selecting traffic into them in
   /// fixed owner memory beside them (decision NET-169). Routes are
   /// worker-generation state: a driver epoch change discards them with
   /// every other binding of the old interface. The hosted stores only
@@ -173,6 +174,13 @@ public final class NetWorker {
   /// Fixed simultaneous tunnel-route and per-tunnel route geometry.
   public let tunnelRouteCapacity: Int
   public let tunnelRouteLimitPerTunnel: Int
+  /// Explicit simultaneous tunnel-object and per-slot ring geometry. This
+  /// memory is independent of endpoint-object admission: a worker can host
+  /// many ordinary endpoints while reserving exactly the VPN memory its
+  /// composition chooses (decision NET-179).
+  public let tunnelCapacity: Int
+  public let tunnelSlotPacketLimit: Int
+  public let tunnelSlotByteLimit: Int
   /// Valid addresses composition has assigned to this interface generation.
   /// They are the only source inventory a wildcard or unbound endpoint may
   /// use; the network service updates them whenever address policy changes.
@@ -232,7 +240,10 @@ public final class NetWorker {
     referencedTransmitVectorCapacity requestedReferencedTransmitVectorCapacity: Int? = nil,
     tunnelRouteCapacity requestedTunnelRouteCapacity: Int? = nil,
     tunnelRouteLimitPerTunnel requestedTunnelRouteLimitPerTunnel: Int? = nil,
-    tunnelRouteMemoSlots: Int = 1024
+    tunnelRouteMemoSlots: Int = 1024,
+    tunnelCapacity requestedTunnelCapacity: Int? = nil,
+    tunnelSlotPacketLimit: Int = 256,
+    tunnelSlotByteLimit: Int = 1 << 20
   ) {
     // Invariant: the fixed composition capacities below are positive and far
     // under their tables' arithmetic bounds, so their measured storage formats.
@@ -262,6 +273,16 @@ public final class NetWorker {
     else { preconditionFailure("application-policy memory does not format") }
     self.applicationPolicyStore = applicationPolicyStore
     applicationPolicy = applicationPolicyStore.table
+    // Hosted omission reserves eight default-sized tunnel rings. That is a
+    // concrete composition bound rather than hidden activation-time growth;
+    // a service with a different VPN policy states its memory explicitly.
+    let tunnelCapacity = requestedTunnelCapacity ?? min(endpointLimit, 8)
+    precondition(tunnelCapacity > 0)
+    precondition(tunnelSlotPacketLimit > 0 && tunnelSlotPacketLimit <= TunnelRing.packetBound)
+    precondition(tunnelSlotByteLimit > 0 && tunnelSlotByteLimit <= TunnelRing.byteBound)
+    self.tunnelCapacity = tunnelCapacity
+    self.tunnelSlotPacketLimit = tunnelSlotPacketLimit
+    self.tunnelSlotByteLimit = tunnelSlotByteLimit
     let tunnelRouteCapacity = requestedTunnelRouteCapacity ?? endpointLimit
     self.tunnelRouteCapacity = tunnelRouteCapacity
     // Omission chooses the ordinary 64-route policy where global memory can
@@ -278,7 +299,7 @@ public final class NetWorker {
     // draws the live key exactly where the growing form constructed its
     // first table, preserving entropy ordering for every other consumer.
     guard let tunnelRouteStore = TunnelRouteStore(
-      routes: tunnelRouteCapacity, tunnels: endpointLimit,
+      routes: tunnelRouteCapacity, tunnels: tunnelCapacity,
       routeLimitPerTunnel: tunnelRouteLimitPerTunnel, memoSlots: tunnelRouteMemoSlots,
       key: (0, 0))
     else { preconditionFailure("tunnel-route memory does not format") }
@@ -393,7 +414,10 @@ public final class NetWorker {
     else { preconditionFailure("endpoint local-state memory does not format") }
     self.endpointLocalStateStore = endpointLocalStateStore
     endpointLocalStates = endpointLocalStateStore.table
-    guard let tunnelObjectStore = TunnelObjectStore(capacity: endpointLimit)
+    guard
+      let tunnelObjectStore = TunnelObjectStore(
+        capacity: tunnelCapacity, packetLimit: tunnelSlotPacketLimit,
+        byteLimit: tunnelSlotByteLimit)
     else { preconditionFailure("tunnel object memory does not format") }
     self.tunnelObjectStore = tunnelObjectStore
     tunnelObjects = tunnelObjectStore.table
@@ -503,7 +527,10 @@ public final class NetWorker {
     referencedTransmitVectorCapacity requestedReferencedTransmitVectorCapacity: Int? = nil,
     tunnelRouteCapacity requestedTunnelRouteCapacity: Int? = nil,
     tunnelRouteLimitPerTunnel requestedTunnelRouteLimitPerTunnel: Int? = nil,
-    tunnelRouteMemoSlots: Int = 1024
+    tunnelRouteMemoSlots: Int = 1024,
+    tunnelCapacity requestedTunnelCapacity: Int? = nil,
+    tunnelSlotPacketLimit: Int = 256,
+    tunnelSlotByteLimit: Int = 1 << 20
   ) {
     self.init(
       capacity: capacity, interface: interface, epoch: epoch, bridge: bridge,
@@ -524,7 +551,10 @@ public final class NetWorker {
       referencedTransmitVectorCapacity: requestedReferencedTransmitVectorCapacity,
       tunnelRouteCapacity: requestedTunnelRouteCapacity,
       tunnelRouteLimitPerTunnel: requestedTunnelRouteLimitPerTunnel,
-      tunnelRouteMemoSlots: tunnelRouteMemoSlots)
+      tunnelRouteMemoSlots: tunnelRouteMemoSlots,
+      tunnelCapacity: requestedTunnelCapacity,
+      tunnelSlotPacketLimit: tunnelSlotPacketLimit,
+      tunnelSlotByteLimit: tunnelSlotByteLimit)
   }
 
   /// Compose a worker directly from its interface registration. This is the
@@ -542,7 +572,10 @@ public final class NetWorker {
     streamSourceCapacity: Int? = nil, referencedTransmitCapacity: Int? = nil,
     referencedTransmitVectorCapacity: Int? = nil,
     tunnelRouteCapacity: Int? = nil, tunnelRouteLimitPerTunnel: Int? = nil,
-    tunnelRouteMemoSlots: Int = 1024
+    tunnelRouteMemoSlots: Int = 1024,
+    tunnelCapacity: Int? = nil,
+    tunnelSlotPacketLimit: Int = 256,
+    tunnelSlotByteLimit: Int = 1 << 20
   ) {
     // IPv4 total length and the non-jumbogram IPv6 wire format used by this
     // stack both cap packets at 65535 bytes; a larger link MTU is not a
@@ -569,7 +602,10 @@ public final class NetWorker {
       referencedTransmitVectorCapacity: referencedTransmitVectorCapacity,
       tunnelRouteCapacity: tunnelRouteCapacity,
       tunnelRouteLimitPerTunnel: tunnelRouteLimitPerTunnel,
-      tunnelRouteMemoSlots: tunnelRouteMemoSlots)
+      tunnelRouteMemoSlots: tunnelRouteMemoSlots,
+      tunnelCapacity: tunnelCapacity,
+      tunnelSlotPacketLimit: tunnelSlotPacketLimit,
+      tunnelSlotByteLimit: tunnelSlotByteLimit)
     // A NetInterface's own fixed list enforces the same limit as it is
     // mutated, so this initial replacement cannot fail. The handoff copies
     // fixed record to fixed record rather than materializing the interface
@@ -1171,9 +1207,14 @@ public final class NetWorker {
     guard !applicationPolicy.refuses(koid) else { return .denied }
     guard entitlements & Self.networkVpn != 0 else { return .denied }
     guard case .unbound? = endpoints[koid] else { return .wrongState }
-    guard let tunnel = NetworkTunnel(packetLimit: packetLimit, byteLimit: byteLimit) else {
-      return .invalidTuple
-    }
+    guard packetLimit > 0, packetLimit <= TunnelRing.packetBound,
+      byteLimit > 0, byteLimit <= TunnelRing.byteBound
+    else { return .invalidTuple }
+    // Ring memory is the worker generation's explicit fixed geometry. A
+    // request beyond that geometry is honest memory exhaustion even when
+    // the mechanism's hard bounds would admit it.
+    guard packetLimit <= tunnelSlotPacketLimit, byteLimit <= tunnelSlotByteLimit
+    else { return .tableFull }
     if tunnelObjects.isEmpty {
       // No tunnel, so no route: key the selection index afresh without
       // replacing its fixed memory.
@@ -1181,7 +1222,7 @@ public final class NetWorker {
       precondition(tunnelRoutes.rekey(key: (word(), word())))
     }
     endpoints[koid] = .tunnel
-    guard tunnelObjects.insert(koid, tunnel) else {
+    guard tunnelObjects.insert(koid, packetLimit: packetLimit, byteLimit: byteLimit) else {
       endpoints[koid] = .unbound
       return .tableFull
     }

@@ -20,6 +20,9 @@ import Testing
     "outcome:busy:busy", "busy:second:wire", "busy:second:verification",
     "busy:first:admitted", "busy:first:foreignDevice",
     "busy:released:admitted", "busy:released:foreignDevice",
+    "outcome:pair:admitted", "outcome:pair:malformedWire", "outcome:pair:signatureInvalid",
+    "pair:mode:1", "pair:mode:2", "pair:mode:3", "pair:mode:4", "pair:mode:5",
+    "pair:mode:6", "pair:mode:7",
   ] {
     #expect(engine.knownEdges.contains(edge), "seeds do not reach \(edge)")
   }

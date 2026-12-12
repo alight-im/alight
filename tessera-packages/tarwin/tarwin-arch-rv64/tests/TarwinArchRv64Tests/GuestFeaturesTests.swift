@@ -120,3 +120,35 @@ import Testing
   #expect(absent?.features.rawValue == 0)
   #expect(absent?.vectorUnit == nil)
 }
+
+@Test func rv64GuestFeatureProjectionBindsSystemStateCapabilitiesExactly() {
+  let withSv57 = RV64GuestFeatures(rawValue: RV64GuestFeatures.sv57.rawValue)
+  guard let wide = withSv57.systemCapabilities(
+    guestPhysicalBits: 44, asidBits: 9, counterOverflowDelegated: true)
+  else {
+    Issue.record("coherent rv64 system capabilities refused")
+    return
+  }
+  #expect(wide.guestPhysicalBits == 44)
+  #expect(wide.asidBits == 9)
+  #expect(wide.sv57)
+  #expect(wide.counterOverflowDelegated)
+
+  guard let narrow = RV64GuestFeatures(rawValue: 0).systemCapabilities(
+    guestPhysicalBits: 44, asidBits: 0, counterOverflowDelegated: false)
+  else {
+    Issue.record("empty rv64 system capabilities refused")
+    return
+  }
+  #expect(!narrow.sv57)
+  #expect(!narrow.counterOverflowDelegated)
+
+  // Width and delegation remain separate machine facts, while bits outside
+  // the implemented create word are malformed rather than silently dropped.
+  #expect(withSv57.systemCapabilities(
+    guestPhysicalBits: 31, asidBits: 9, counterOverflowDelegated: true) == nil)
+  #expect(withSv57.systemCapabilities(
+    guestPhysicalBits: 44, asidBits: 17, counterOverflowDelegated: true) == nil)
+  #expect(RV64GuestFeatures(rawValue: 1 << 5).systemCapabilities(
+    guestPhysicalBits: 44, asidBits: 9, counterOverflowDelegated: true) == nil)
+}

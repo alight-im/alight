@@ -409,10 +409,16 @@ private func withIntegrationVerifier<R>(
         let drained = point.pointee.unpublishAndDrain(image: 0x1000)
         #expect(drained)
 
-        let firstMeterArmed = meters.pointee.recordArmed(cpu: 0)
-        #expect(firstMeterArmed)
-        let secondMeterArmed = meters.pointee.recordArmed(cpu: 1)
-        #expect(secondMeterArmed)
+        // Arm the high CPU first. The population count is nonzero but cannot
+        // identify which CPU published, so the production source must still
+        // withhold admission until CPU 0 is armed as well.
+        #expect(!source.admissionArmed)
+        let highMeterArmed = meters.pointee.recordArmed(cpu: 1)
+        #expect(highMeterArmed)
+        #expect(!source.admissionArmed)
+        let lowMeterArmed = meters.pointee.recordArmed(cpu: 0)
+        #expect(lowMeterArmed)
+        #expect(source.admissionArmed)
         let inactiveWithMeters = integration.meteredHit(
           point: point, cpu: 0, context: { nil }, meterSource: source)
         guard case .inactive = inactiveWithMeters else {

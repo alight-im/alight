@@ -347,6 +347,88 @@ public func armGuestScalableVectorImagesDisjoint(
     UnsafeRawBufferPointer(destination), machineWideFeatures: machineWideFeatures)
 }
 
+/// One admitted vCPU's complete optional scalable-vector execution contract.
+///
+/// Machine evidence answers whether a create word may exist; it is not the
+/// vCPU's exposure policy. A machine can implement SVE2 and SME2 while a
+/// particular virtual machine was created without either group. This value
+/// binds the admitted feature closure to the exact machine-wide vector
+/// lengths that lazy transfer state uses, so validation and CPTR_EL2 exposure
+/// are decisions of the guest contract rather than accidental exposure of
+/// host-implemented state. Lengths of unselected units are zero: they are not
+/// part of the vCPU's architectural contract even when the machine implements
+/// them.
+public struct ArmGuestScalableVectorContract: Equatable, Sendable {
+  /// Coherent machine-creation feature closure admitted for this vCPU.
+  public let features: ArmGuestFeatures
+  /// Machine-wide non-streaming SVE length in bits when `features` contains
+  /// `sve2`, otherwise zero.
+  public let sveVectorLengthBits: UInt16
+  /// Machine-wide SME streaming length in bits when `features` contains
+  /// `sme2`, otherwise zero.
+  public let streamingVectorLengthBits: UInt16
+
+  /// Bind one admitted feature closure to machine evidence. The evidence's
+  /// admission answer must be exactly this closure: malformed words, absent
+  /// host groups and malformed lazy-state length evidence all refuse rather
+  /// than narrowing the contract. Length evidence of an unselected unit is
+  /// irrelevant and remains zero here.
+  @_semantics("tarwin.context.any")
+  public init?(
+    features: ArmGuestFeatures,
+    machine: ArmGuestFeatureMachineEvidence
+  ) {
+    guard machine.admit(word: features.rawValue) == .admitted(features) else { return nil }
+    self.features = features
+    sveVectorLengthBits = features.contains(.sve2) ? machine.sveVectorLengthBits : 0
+    streamingVectorLengthBits = features.contains(.sme2) ? machine.smeStreamingVectorLengthBits : 0
+  }
+
+  /// Non-streaming transfer length in bytes. Zero means the unit was never
+  /// admitted; architectural lengths are multiples of sixteen bytes so the
+  /// conversion of an admitted length is exact.
+  @_semantics("tarwin.context.any")
+  public var sveVectorLengthBytes: UInt64 { UInt64(sveVectorLengthBits / 8) }
+
+  /// Streaming transfer length in bytes, or zero when SME was never admitted.
+  @_semantics("tarwin.context.any")
+  public var streamingVectorLengthBytes: UInt64 { UInt64(streamingVectorLengthBits / 8) }
+
+  /// Validate one stopped optional-vector snapshot against this vCPU's
+  /// feature contract, not the host's wider implementation. An SVE image in
+  /// a guest created without SVE2 is malformed cross-state evidence even on
+  /// an SVE2 machine, and likewise streaming or ZA state in a guest created
+  /// without SME2.
+  @_semantics("tarwin.context.any")
+  public func snapshotValid(
+    svcr: UInt64?,
+    nonStreaming: UnsafeRawBufferPointer?,
+    streaming: UnsafeRawBufferPointer?,
+    za: UnsafeRawBufferPointer?
+  ) -> Bool {
+    guard let projection = features.systemStateFeatures else { return false }
+    return unsafe armGuestScalableVectorSnapshotValid(
+      svcr: svcr, nonStreaming: nonStreaming, streaming: streaming, za: za,
+      machineVectorLengthBytes: sveVectorLengthBytes,
+      machineStreamingVectorLengthBytes: streamingVectorLengthBytes,
+      machineWideFeatures: projection)
+  }
+
+  /// CPTR_EL2 value for entering this vCPU. Base floating-point exposure is
+  /// unchanged; the SVE and SME pairs follow exactly this admitted feature
+  /// closure. Host implementation is already admission evidence of the
+  /// contract and is not consulted again as a substitute for guest selection.
+  @_semantics("tarwin.context.any")
+  public func cptrValue(current: UInt64) -> UInt64? {
+    guard let projection = features.systemStateFeatures else { return nil }
+    return ArmGuestScalableVectorExposure.cptrValue(
+      current: current,
+      sve: features.contains(.sve2),
+      sme: features.contains(.sme2),
+      machineWideFeatures: projection)
+  }
+}
+
 /// The VHE-layout CPTR_EL2 exposure contract for guest execution of the
 /// optional vector units.
 ///

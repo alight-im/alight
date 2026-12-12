@@ -57,6 +57,24 @@ extension RV64GuestFeatures {
     guard let features = RV64GuestFeatures(word: word) else { return .invalid }
     return host.contains(features) ? .admitted(features) : .featureUnavailable
   }
+
+  /// System-state validation capabilities for a virtual machine whose create
+  /// word admitted exactly this feature contract. Sv57 exposure is feature
+  /// policy and therefore comes from this value; address width, ASID width
+  /// and the hypervisor's counter-overflow delegation remain independent
+  /// machine facts. Bits outside the implemented create-word closure are
+  /// malformed evidence and produce nil rather than a projection that would
+  /// silently discard them.
+  @_semantics("tarwin.context.any")
+  public func systemCapabilities(
+    guestPhysicalBits: UInt8, asidBits: UInt8,
+    counterOverflowDelegated: Bool
+  ) -> Rv64GuestSystemCapabilities? {
+    guard RV64GuestFeatures(word: rawValue) != nil else { return nil }
+    return Rv64GuestSystemCapabilities(
+      guestPhysicalBits: guestPhysicalBits, asidBits: asidBits,
+      sv57: contains(.sv57), counterOverflowDelegated: counterOverflowDelegated)
+  }
 }
 
 /// Machine-wide rv64 evidence needed before a coherent CPU feature word can

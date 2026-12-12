@@ -104,12 +104,14 @@ public struct LifecycleProcessCreationContext<C: ProcessCreationContext>: Proces
 
 /// Lifecycle's `Process.create`/`Process.start` provider boundary. Scalar
 /// input to creation is assessed by `ProcessCreateScalarContract` before the
-/// object owner's preflight or any user-memory copy can be consumed. The
-/// fixed argument block itself is still copied once by the generic creation
-/// provider because its `ProcessCreateRequest` construction evidence is
-/// module-owned; `LifecycleProcessCreationContext` remains the canonical-wire
-/// validation adapter around that handoff. This composition therefore gives
-/// lifecycle one canonical scalar edge without copying user memory twice or
+/// object owner's preflight or any user-memory copy can be consumed, while
+/// the one-word start shape is assessed by `ProcessLifecycleScalarContract`
+/// before object authority is delegated. The fixed argument block itself is
+/// still copied once by the generic creation provider because its
+/// `ProcessCreateRequest` construction evidence is module-owned;
+/// `LifecycleProcessCreationContext` remains the canonical-wire validation
+/// adapter around that handoff. This composition therefore gives lifecycle
+/// one canonical scalar edge without copying user memory twice or
 /// reconstructing object-owner request evidence unsafely.
 public struct LifecycleProcessCreationCalls<C: ProcessCreationContext>: CallProvider {
   private var base: ProcessCreationCalls<LifecycleProcessCreationContext<C>>
@@ -121,7 +123,14 @@ public struct LifecycleProcessCreationCalls<C: ProcessCreationContext>: CallProv
   }
 
   public func argumentCount(for number: UInt64) -> UInt32? {
-    base.argumentCount(for: number)
+    switch number {
+    case TarwinCall.processCreate:
+      UInt32(ProcessCreateScalarContract.argumentCount)
+    case TarwinCall.processStart:
+      UInt32(ProcessLifecycleScalarContract.oneArgumentCount)
+    default:
+      nil
+    }
   }
 
   public func copyUserWords(
@@ -141,6 +150,9 @@ public struct LifecycleProcessCreationCalls<C: ProcessCreationContext>: CallProv
     if number == TarwinCall.processCreate {
       guard case .valid = unsafe ProcessCreateScalarContract.assess(
         words: words, userRange: base.context.userRange)
+      else { return Self.error(1) }
+    } else if number == TarwinCall.processStart {
+      guard case .valid(.start(_)) = unsafe ProcessLifecycleScalarContract.assessStart(words: words)
       else { return Self.error(1) }
     }
     return base.invoke(number: number, words: words)

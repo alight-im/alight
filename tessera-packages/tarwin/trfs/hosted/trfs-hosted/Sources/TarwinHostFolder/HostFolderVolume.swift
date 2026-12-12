@@ -108,6 +108,23 @@ public final class HostFolderVolume: @unchecked Sendable {
   }
   private let watchState = Mutex(WatchState.untried)
   #if os(macOS)
+  /// The host object a dirty descriptor pins. Inode identity, not the
+  /// volume's node number, is the durability key: an outside replacement can
+  /// make one path-named node write several different inodes before one
+  /// volume sync, and every one of those inodes remains evidence the server
+  /// must carry. The retained descriptor itself prevents reuse of its inode
+  /// number, so the pair is exact for the lifetime of the entry.
+  private struct DirtyObject: Hashable {
+    var device: UInt64
+    var inode: UInt64
+    init?(_ fd: Int32) {
+      var st = stat()
+      guard fstat(fd, &st) == 0 else { return nil }
+      device = UInt64(truncatingIfNeeded: st.st_dev)
+      inode = UInt64(truncatingIfNeeded: st.st_ino)
+    }
+  }
+
   /// Open descriptors for the objects this server changed since the last
   /// successful volume sync. Darwin has no syncfs operation, while fsync is
   /// object-scoped; retaining a descriptor is what keeps the exact object
@@ -116,7 +133,7 @@ public final class HostFolderVolume: @unchecked Sendable {
   /// immediately where possible, and otherwise the volume records that it can
   /// no longer prove a later sync rather than falsely answering success.
   private struct DirtyState {
-    var fds: [UInt64: Int32] = [:]
+    var fds: [DirtyObject: Int32] = [:]
     var lost = false
   }
   private let dirty = Mutex(DirtyState())
@@ -175,31 +192,39 @@ public final class HostFolderVolume: @unchecked Sendable {
     }
   }
 
-  /// Whether two open descriptors name the same host inode. A path can be
-  /// replaced while the volume retains durability proof for the inode that
-  /// used to occupy it, so path equality is never evidence for dropping that
-  /// proof.
-  private static func sameObject(_ a: Int32, _ b: Int32) -> Bool {
-    var sa = stat(), sb = stat()
-    guard fstat(a, &sa) == 0, fstat(b, &sb) == 0 else { return false }
-    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino
+  /// Whether two metadata reads name the same host inode. POSIX rename is a
+  /// successful no-op when both names are already hard links to that inode;
+  /// confusing that answer for a move would make the volume forget paths
+  /// that never changed.
+  private static func sameInode(_ a: stat, _ b: stat) -> Bool {
+    a.st_dev == b.st_dev && a.st_ino == b.st_ino
   }
 
   #if os(macOS)
-  /// Remember that `node` changed, using a duplicate of the operation's open
-  /// descriptor. The duplicate means the later sync names the same inode even
-  /// when every path to it has since moved or disappeared. If duplication
-  /// fails, syncing the operation descriptor before it closes still covers
-  /// all mutations of that inode to date; only a failure of that immediate
-  /// sync makes durability unprovable.
-  private func trackDirty(_ node: UInt64, fd: Int32) {
+  /// Remember the object behind one mutation, using a duplicate of the
+  /// operation's open descriptor. The duplicate means the later sync names
+  /// the same inode even when every path to it has since moved or
+  /// disappeared. If duplication fails, syncing the operation descriptor
+  /// before it closes still covers all mutations of that inode to date; only
+  /// a failure of that immediate sync makes durability unprovable.
+  private func trackDirty(fd: Int32) {
+    guard let object = DirtyObject(fd) else {
+      // The fd came from a successful host operation, so losing its identity
+      // here means the object evidence itself is uncertain. The immediate
+      // object sync is the only remaining proof; if even that fails, volume
+      // sync must stay failed rather than dropping the mutation silently.
+      if !Self.synchronizeFD(fd) {
+        dirty.withLock { $0.lost = true }
+      }
+      return
+    }
     let copy = fcntl(fd, F_DUPFD_CLOEXEC, Int32(0))
     guard copy >= 0 else {
       if Self.synchronizeFD(fd) {
         dirty.withLock { state in
-          if let old = state.fds[node] {
+          if let old = state.fds[object] {
             close(old)
-            state.fds[node] = nil
+            state.fds[object] = nil
           }
         }
       } else {
@@ -208,8 +233,8 @@ public final class HostFolderVolume: @unchecked Sendable {
       return
     }
     dirty.withLock { state in
-      if let old = state.fds[node] { close(old) }
-      state.fds[node] = copy
+      if let old = state.fds[object] { close(old) }
+      state.fds[object] = copy
     }
   }
 
@@ -237,7 +262,7 @@ public final class HostFolderVolume: @unchecked Sendable {
   #else
   /// Linux uses syncfs for volume durability, so retaining per-object dirty
   /// descriptors is unnecessary there.
-  private func trackDirty(_ node: UInt64, fd: Int32) {}
+  private func trackDirty(fd: Int32) {}
   #endif
 
   // MARK: node table
@@ -745,7 +770,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         }
       } while n < 0 && errno == EINTR
       guard n >= 0 else { return (Self.status(errno), 0) }
-      if n > 0 { trackDirty(r.node, fd: fd) }
+      if n > 0 { trackDirty(fd: fd) }
       return (.ok, UInt32(n))
 
     case .allocate:
@@ -808,7 +833,7 @@ public final class HostFolderVolume: @unchecked Sendable {
           if errno == ENOTSUP || errno == ENOSYS || errno == EINVAL { return (.unsupported, 0) }
           return (Self.status(errno), 0)
         }
-        trackDirty(r.node, fd: fd)
+        trackDirty(fd: fd)
         return (.ok, 0)
       }
       if !zero {
@@ -837,7 +862,7 @@ public final class HostFolderVolume: @unchecked Sendable {
           return (Self.status(errno), 0)
         }
         guard store.fst_bytesalloc >= off_t(length) else { return (.io, 0) }
-        trackDirty(r.node, fd: fd)
+        trackDirty(fd: fd)
         return (.ok, 0)
       }
       // Zeroing is an ordinary write of zeros, but only inside the file:
@@ -860,17 +885,17 @@ public final class HostFolderVolume: @unchecked Sendable {
           // Earlier pieces of this zero range have already mutated the
           // file even though the operation as a whole failed. Volume sync
           // must still carry those bytes to stable storage.
-          if at > 0 { trackDirty(r.node, fd: fd) }
+          if at > 0 { trackDirty(fd: fd) }
           return (Self.status(writeError), 0)
         }
         guard n > 0 else {
-          if at > 0 { trackDirty(r.node, fd: fd) }
+          if at > 0 { trackDirty(fd: fd) }
           return (.io, 0)
         }
         at += UInt64(n)
       }
       zeros.removeAll()
-      trackDirty(r.node, fd: fd)
+      trackDirty(fd: fd)
       return (.ok, 0)
       #endif
 
@@ -880,7 +905,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
       guard ftruncate(fd, off_t(r.offset)) == 0 else { return (Self.status(errno), 0) }
-      trackDirty(r.node, fd: fd)
+      trackDirty(fd: fd)
       return (.ok, 0)
 
     case .create:
@@ -897,7 +922,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         return f >= 0
       }
       guard ok else { return (Self.status(errno), 0) }
-      trackDirty(r.node, fd: d)
+      trackDirty(fd: d)
       invalidateListings(r.node)
       return reply(le(id(for: path + [n])))
 
@@ -929,7 +954,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         }
         return (Self.status(errno), 0)
       }
-      trackDirty(r.node, fd: destination)
+      trackDirty(fd: destination)
       return (.ok, 0)
       #else
       return (.unsupported, 0)
@@ -965,7 +990,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         }
       }
       guard rc == 0 else { return (Self.status(errno), 0) }
-      trackDirty(r.other, fd: destinationDirectory)
+      trackDirty(fd: destinationDirectory)
       invalidateListings(r.other)
       _ = id(for: destination + [n])
       return (.ok, 0)
@@ -993,7 +1018,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         }
       }
       guard created == 0 else { return (Self.status(errno), 0) }
-      trackDirty(r.node, fd: d)
+      trackDirty(fd: d)
       invalidateListings(r.node)
       return reply(le(id(for: path + [linkName])))
 
@@ -1007,7 +1032,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       let rc = Self.cstr(n) { unlinkat(d, $0, Self.kind(st).dir ? AT_REMOVEDIR : 0) }
       // Symbolic links themselves are removed here; their target is never opened.
       guard rc == 0 else { return (Self.status(errno), 0) }
-      trackDirty(r.node, fd: d)
+      trackDirty(fd: d)
       invalidateListings(r.node)
       forget(path + [n])
       return (.ok, 0)
@@ -1028,6 +1053,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       guard !dest.starts(with: from) || dest == from else { return (.invalid, 0) }
       guard let sourceState = lstat(from) else { return (.notFound, 0) }
       let targetState = lstat(dest)
+      let sameObject = targetState.map { Self.sameInode(sourceState, $0) } ?? false
       // A directory moves only to an absent destination, and replace and
       // exchange never displace a directory.
       if Self.kind(sourceState).dir, targetState != nil { return (.unsupported, 0) }
@@ -1062,8 +1088,17 @@ public final class HostFolderVolume: @unchecked Sendable {
         if let status = Self.renameModeStatus(errno) { return (status, 0) }
         return (Self.status(errno), 0)
       }
-      trackDirty(r.node, fd: a)
-      trackDirty(r.other, fd: b)
+      if sameObject {
+        // POSIX rename of two hard links to one inode — including one name
+        // onto itself — succeeds without a namespace transition. Updating
+        // the path table as though a move or exchange had happened would
+        // first forget the destination and thereby discard the live node's
+        // only path evidence. Nothing was dirtied either: the operation's
+        // successful terminal state is byte-for-byte the state before it.
+        return (.ok, 0)
+      }
+      trackDirty(fd: a)
+      trackDirty(fd: b)
       invalidateListings(r.node, r.other)
       if mode == .exchange { exchangePaths(from, dest) } else { move(from, dest) }
       return (.ok, 0)
@@ -1113,14 +1148,16 @@ public final class HostFolderVolume: @unchecked Sendable {
       if synchronized, r.op == .flush {
         // This descriptor was opened after the server's serialized mutation,
         // so its full sync covers every earlier mutation of the same object
-        // too. Volume sync need not retain redundant proof for that node —
+        // too. Volume sync need not retain redundant proof for that inode —
         // but only when the path still names that object. If outside mutation
         // replaced it, this flush concerned the replacement and the retained
         // inode remains exactly the proof volume sync must keep.
-        dirty.withLock { state in
-          if let old = state.fds[r.node], Self.sameObject(fd, old) {
-            close(old)
-            state.fds[r.node] = nil
+        if let object = DirtyObject(fd) {
+          dirty.withLock { state in
+            if let old = state.fds[object] {
+              close(old)
+              state.fds[object] = nil
+            }
           }
         }
       }
@@ -1183,7 +1220,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
       guard xattrSet(fd, n, value: value) == 0 else { return (Self.status(errno), 0) }
-      trackDirty(r.node, fd: fd)
+      trackDirty(fd: fd)
       return (.ok, 0)
 
     case .listXattr:
@@ -1218,7 +1255,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
       guard xattrRemove(fd, n) == 0 else { return (Self.status(errno), 0) }
-      trackDirty(r.node, fd: fd)
+      trackDirty(fd: fd)
       return (.ok, 0)
 
     case .statFileSystem:

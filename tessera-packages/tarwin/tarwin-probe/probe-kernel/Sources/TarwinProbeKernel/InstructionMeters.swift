@@ -30,7 +30,9 @@ public enum ProbeInstructionMeterArmResult: Equatable, Sendable {
 /// fact with `recordArmed(cpu:)` or supplies the reservation operation to
 /// `armAll`. Attachment then queries `armed(cpus:)` through the monotone
 /// armed count in constant time: the fast path never scans CPU words, probe
-/// history or hook state. Individual CPU evidence remains available through
+/// history or hook state. That answer is exact only for the population this
+/// object represents; smaller or larger populations are refusal evidence, not
+/// prefix projections. Individual CPU evidence remains available through
 /// `armed(cpu:)` for boot diagnostics.
 @safe
 public struct ProbeInstructionMeters: ~Copyable, @unchecked Sendable {
@@ -98,17 +100,22 @@ public struct ProbeInstructionMeters: ~Copyable, @unchecked Sendable {
     return unsafe word.pointee.load(ordering: .acquiring) & location.mask != 0
   }
 
-  /// Whether every CPU below `population` has recorded meter evidence. The
-  /// answer is false when `population` exceeds this object's exact population.
-  /// Because bits are never cleared and each successfully recorded CPU is
-  /// unique, the monotone count is the complete population answer. The query
-  /// is two loads and comparisons, independent of CPU, probe, hook or
-  /// attachment population. While concurrent boot arming is still publishing
-  /// count increments a query may fail closed; once `recordArmed` has returned
-  /// for every CPU the answer is exact.
+  /// Whether every CPU in this object's exact population has recorded meter
+  /// evidence. A different population is false rather than a prefix query:
+  /// this bitset is composition evidence for exactly one population. While
+  /// the count is incomplete it carries no proof about which CPUs are armed,
+  /// and even a completed count is evidence for this composition rather than
+  /// authority to answer for another population. Because bits are never
+  /// cleared and each successfully recorded CPU is unique, the count
+  /// comparison is the complete exact-population answer. The query is two
+  /// loads and comparisons, independent of CPU, probe, hook or attachment
+  /// population.
+  /// While concurrent boot arming is still publishing count increments a
+  /// query may fail closed; once `recordArmed` has returned for every CPU the
+  /// answer is exact.
   public func armed(cpus population: UInt64) -> Bool {
-    guard population != 0, population <= cpus else { return false }
-    return unsafe armedCount.pointee.load(ordering: .acquiring) >= population
+    guard population == cpus else { return false }
+    return unsafe armedCount.pointee.load(ordering: .acquiring) == population
   }
 
   /// Record that the architecture completed `cpu`'s boot-persistent meter
@@ -215,7 +222,9 @@ public struct ProbeInstructionMeterSource: @unchecked Sendable {
   }
 
   /// Whether every CPU in this exact population has recorded evidence. This
-  /// is the constant-time admission query of `ProbeInstructionMeters`.
+  /// is the constant-time admission query of `ProbeInstructionMeters`; the
+  /// population copied at initialization is the only population the answer
+  /// can prove, so partial or mismatched evidence remains false.
   @inlinable @inline(__always)
   public var admissionArmed: Bool {
     unsafe evidence.pointee.armed(cpus: cpus)

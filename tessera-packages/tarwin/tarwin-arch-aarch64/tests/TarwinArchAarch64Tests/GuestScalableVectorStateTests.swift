@@ -317,3 +317,75 @@ private func zaSize(_ length: UInt64) -> Int {
   #expect(ArmGuestScalableVectorExposure.pairsExact(0))
   #expect(!ArmGuestScalableVectorExposure.exposed(UInt64(1) << 16, unit: .sve))
 }
+
+@Test func scalableVectorContractBindsFeatureSelectionToLengthAndExposure() {
+  let machine = ArmGuestFeatureMachineEvidence(
+    hostFeatures: .all, sveVectorLengthBits: 256, smeStreamingVectorLengthBits: 128)
+  let vectorFeatures = ArmGuestFeatures(
+    rawValue: ArmGuestFeatures.sve2.rawValue | ArmGuestFeatures.sme2.rawValue)
+  guard let contract = ArmGuestScalableVectorContract(
+    features: vectorFeatures, machine: machine)
+  else {
+    Issue.record("scalable-vector contract refused coherent evidence")
+    return
+  }
+  #expect(contract.features == vectorFeatures)
+  #expect(contract.sveVectorLengthBits == 256)
+  #expect(contract.streamingVectorLengthBits == 128)
+  #expect(contract.sveVectorLengthBytes == 32)
+  #expect(contract.streamingVectorLengthBytes == 16)
+
+  let current = UInt64(1) << 63 | ArmGuestScalableVectorExposure.zenPair
+    | ArmGuestScalableVectorExposure.smenPair
+  #expect(
+    contract.cptrValue(current: current)
+      == current | ArmGuestScalableVectorExposure.fpenPair)
+
+  // A guest created without the vector groups does not inherit exposure or
+  // transfer state merely because the machine implements them.
+  guard let empty = ArmGuestScalableVectorContract(
+    features: ArmGuestFeatures(rawValue: 0), machine: machine)
+  else {
+    Issue.record("empty scalable-vector contract refused")
+    return
+  }
+  #expect(empty.sveVectorLengthBits == 0 && empty.streamingVectorLengthBits == 0)
+  #expect(
+    empty.cptrValue(current: current)
+      == (current & ~(ArmGuestScalableVectorExposure.zenPair
+        | ArmGuestScalableVectorExposure.smenPair))
+        | ArmGuestScalableVectorExposure.fpenPair)
+
+  withGuestImage(byteCount: sveSize(32)) { image in
+    #expect(resetArmGuestSVETransferImage(into: image, vectorLengthBytes: 32))
+    let raw = UnsafeRawBufferPointer(image)
+    #expect(contract.snapshotValid(svcr: nil, nonStreaming: raw, streaming: nil, za: nil))
+    #expect(!empty.snapshotValid(svcr: nil, nonStreaming: raw, streaming: nil, za: nil))
+    #expect(empty.snapshotValid(svcr: nil, nonStreaming: nil, streaming: nil, za: nil))
+    // SME state cannot appear in an SVE-only contract even though machine
+    // evidence implements SME2.
+    let sveOnlyFeatures = ArmGuestFeatures(rawValue: ArmGuestFeatures.sve2.rawValue)
+    guard let sveOnly = ArmGuestScalableVectorContract(
+      features: sveOnlyFeatures, machine: machine)
+    else {
+      Issue.record("SVE-only scalable-vector contract refused")
+      return
+    }
+    #expect(sveOnly.snapshotValid(svcr: nil, nonStreaming: raw, streaming: nil, za: nil))
+    #expect(!sveOnly.snapshotValid(svcr: 0, nonStreaming: raw, streaming: nil, za: nil))
+  }
+
+  // Missing host evidence and malformed lazy-state length evidence never
+  // narrow into a smaller contract.
+  let missingSME = ArmGuestFeatureMachineEvidence(
+    hostFeatures: ArmGuestFeatures(rawValue: ArmGuestFeatures.sve2.rawValue),
+    sveVectorLengthBits: 256, smeStreamingVectorLengthBits: 128)
+  #expect(ArmGuestScalableVectorContract(features: vectorFeatures, machine: missingSME) == nil)
+  let malformedLength = ArmGuestFeatureMachineEvidence(
+    hostFeatures: .all, sveVectorLengthBits: 96, smeStreamingVectorLengthBits: 128)
+  #expect(ArmGuestScalableVectorContract(features: vectorFeatures, machine: malformedLength) == nil)
+  #expect(
+    ArmGuestScalableVectorContract(
+      features: ArmGuestFeatures(rawValue: ArmGuestFeatures.sme2.rawValue),
+      machine: machine) == nil)
+}

@@ -28,18 +28,27 @@ public struct Rv64GuestRunAdmission: Equatable, Sendable {
 
   /// Validate both state images against the machine evidence they will run
   /// with, then validate every cross-state fact neither image can prove on
-  /// its own. Nil is fail-closed admission evidence; no field is normalized
-  /// into a nearby valid shape.
+  /// its own. `processorFeatures` is the machine-wide hart intersection of
+  /// section 5.1 and `machineASIDBits` the narrowest implemented stage-one
+  /// ASID width read back on those harts; both bind the system-state
+  /// contract itself, not merely the image currently being entered. Nil is
+  /// fail-closed admission evidence; no field is normalized into a nearby
+  /// valid shape.
   @_semantics("tarwin.context.any")
   public init?(
     control: Rv64HypervisorControlState,
     system: Rv64GuestSystemState,
     hypervisorCapabilities: Rv64HypervisorExecutionCapabilities,
     systemCapabilities: Rv64GuestSystemCapabilities,
+    processorFeatures: RvProcessorSetFeatures,
+    machineASIDBits: UInt8,
     allocator: borrowing Rv64VMIDAllocator
   ) {
-    guard Rv64HypervisorControlState.valid(
-      control.words, capabilities: hypervisorCapabilities),
+    guard processorFeatures.supportsTarwin, machineASIDBits <= 16,
+      systemCapabilities.asidBits <= machineASIDBits,
+      !systemCapabilities.sv57 || processorFeatures.featureIsMachineWide(.sv57),
+      Rv64HypervisorControlState.valid(
+        control.words, capabilities: hypervisorCapabilities),
       control.admitsGuestEntry(capabilities: hypervisorCapabilities),
       Rv64GuestSystemState.valid(system.words, capabilities: systemCapabilities)
     else { return nil }
@@ -50,7 +59,8 @@ public struct Rv64GuestRunAdmission: Equatable, Sendable {
         <= Rv64GuestTranslationGeometry.guestPhysicalBits(mode)
     else { return nil }
     let vmid = UInt16((hgatp >> 44) & 0x3fff)
-    guard vmid != 0, allocator.owns(vmid),
+    guard vmid != 0, allocator.vmidBits == hypervisorCapabilities.vmidBits,
+      allocator.owns(vmid),
       control.words[Rv64HypervisorControlLayout.htimedelta]
         == system.words[Rv64GuestSystemStateLayout.htimedelta]
     else { return nil }

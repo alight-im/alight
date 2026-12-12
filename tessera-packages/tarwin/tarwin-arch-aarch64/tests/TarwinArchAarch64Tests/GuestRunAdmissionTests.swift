@@ -6,7 +6,8 @@ private func admissionMachine(
   asid16: Bool = false,
   physicalEncoding: UInt64 = 2,
   hardwareUpdate: UInt64 = 0,
-  lpa2Stage2: Bool = false
+  lpa2Stage2: Bool = false,
+  mte2: Bool = false
 ) throws -> ArmProcessorSetFeatures {
   let fields = [
     (1, 16, 1), (1, 20, 1), (1, 8, 1), (1, 24, 1), (2, 4, 1), (2, 0, 1),
@@ -22,6 +23,7 @@ private func admissionMachine(
   if asid16 { words[6] |= UInt64(2) << 4 }
   if hardwareUpdate != 0 { words[7] |= hardwareUpdate }
   if lpa2Stage2 { words[6] |= UInt64(3) << 32 }
+  if mte2 { words[2] |= UInt64(2) << 8 }
   for (row, shift, value) in fields { words[row] |= UInt64(value) << shift }
   let cpu = try #require(words.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
   var machine = ArmProcessorSetFeatures()
@@ -31,15 +33,16 @@ private func admissionMachine(
 
 private func admissionSystemCapabilities(
   guestPhysicalBits: UInt8 = 40,
-  asidBits: UInt8 = 8
+  asidBits: UInt8 = 8,
+  features: ArmOptionalProcessorFeatures = []
 ) throws -> ArmGuestSystemCapabilities {
   try #require(
     ArmGuestSystemCapabilities(
-      guestPhysicalBits: guestPhysicalBits, asidBits: asidBits, features: []))
+      guestPhysicalBits: guestPhysicalBits, asidBits: asidBits, features: features))
 }
 
-private func admissionAllocator() -> ArmVMIDAllocator {
-  guard var allocator = ArmVMIDAllocator(vmidBits: 8) else {
+private func admissionAllocator(vmidBits: UInt8 = 8) -> ArmVMIDAllocator {
+  guard var allocator = ArmVMIDAllocator(vmidBits: vmidBits) else {
     preconditionFailure("test VMID allocator malformed")
   }
   var allocated: UInt16?
@@ -146,11 +149,14 @@ private func admission(
   _ = allocator.beginRetirement(of: 3, cachedProcessors: ArmProcessorBitmap())
   #expect(try admission(allocator: allocator) == nil)
   // An allocator that never owned identifier three is positive evidence the
-  // translation namespace is not live.
+  // translation namespace is not live. A sixteen-bit allocator that happens
+  // to own the same low number is still the wrong ownership domain for an
+  // eight-bit stage-two control.
   guard let fresh = ArmVMIDAllocator(vmidBits: 8) else {
     preconditionFailure("test VMID allocator malformed")
   }
   #expect(try admission(allocator: fresh) == nil)
+  #expect(try admission(allocator: admissionAllocator(vmidBits: 16)) == nil)
 }
 
 @Test func guestRunAdmissionRejectsWidthMismatch() throws {
@@ -181,6 +187,17 @@ private func admission(
   #expect(try admission(systemCapabilities: wideASID) == nil)
   let wideMachine = try admissionMachine(asid16: true)
   #expect(try admission(machine: wideMachine, systemCapabilities: wideASID) != nil)
+}
+
+@Test func guestRunAdmissionRejectsSystemFeatureEvidenceOutsideTheMachineIntersection() throws {
+  // The reset image itself happens not to use MTE, but a capabilities
+  // contract claiming MTE evidence would validate later images no CPU in
+  // this machine can execute. Admission binds the contract, not merely the
+  // current bit pattern produced under it.
+  let mteCapabilities = try admissionSystemCapabilities(features: [.mte2])
+  #expect(try admission(systemCapabilities: mteCapabilities) == nil)
+  let mteMachine = try admissionMachine(mte2: true)
+  #expect(try admission(machine: mteMachine, systemCapabilities: mteCapabilities) != nil)
 }
 
 @Test func guestRunAdmissionRejectsHardwareUpdateWithoutMachineEvidence() throws {

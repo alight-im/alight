@@ -381,10 +381,15 @@ public final class HostedTrfsDisk: @unchecked Sendable {
   public static func openData(path: String, blocks: UInt64) throws -> HostedTrfsDisk {
     do {
       // The creation lock is uncontended whenever no creation transaction is
-      // running, so an ordinary open pays only one directory flock. Taking it
-      // is what keeps that ordinary open out of the winner's close/reopen
-      // publication handoff.
-      return try withCreationLock(of: path) { try openMountedData(path: path) }
+      // running. Taking it keeps this open out of the winner's close/reopen
+      // publication handoff, but it cannot prove that a crashed winner had
+      // already synchronized the directory: a process death drops flock state
+      // without recording how far publication reached. Opening an existing
+      // image therefore repeats the directory synchronization. That is one
+      // bounded host sync at volume open, not media work per file operation,
+      // and it is the only answer that does not depend on another process
+      // having survived long enough to finish the transaction.
+      return try withCreationLock(of: path) { try openPublishedData(path: path) }
     } catch let error as HostedTrfsError {
       guard error == .disk(.notFound) else { throw error }
       return try createDataAtomically(path: path, blocks: blocks)

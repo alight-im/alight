@@ -24,9 +24,11 @@ public protocol ProbeVerifiedBacking: ~Copyable {
   /// nonreturning `__stack_chk_fail` entry. The vector copies both while it
   /// is writable; zero is never a valid protection state.
   func verifiedProbeStackProtection() -> (guard: UInt64, failure: UInt64)
-  /// Whether every CPU below `cpus` has its exact kernel-mode retired-
-  /// instruction meter armed. The answer is boot composition evidence and
-  /// must not be derived from probe or user-controlled bytes.
+  /// Whether every CPU in the exact population `cpus` has its kernel-mode
+  /// retired-instruction meter armed. The answer is boot composition evidence
+  /// and must not be derived from probe or user-controlled bytes. It is not a
+  /// prefix projection: the evidence belongs to one exact composition, so a
+  /// mismatched population fails closed rather than reusing its answer.
   func verifiedProbeInstructionMetersArmed(cpus: UInt64) -> Bool
 }
 

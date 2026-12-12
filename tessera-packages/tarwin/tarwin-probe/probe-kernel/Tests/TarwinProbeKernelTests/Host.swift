@@ -359,8 +359,9 @@ final class Host: @unchecked Sendable {
       XCTAssertNotNil(host.pinned.removeValue(forKey: token), "unpinned a map that was not pinned")
     }
     func probeMapKey() -> (UInt64, UInt64) { (0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321) }
-    func probeInstructionMetersArmed(cpus: UInt64) -> Bool {
-      guard cpus <= 64 else { return false }
+    func probeInstructionMetersArmed(cpus population: UInt64) -> Bool {
+      let cpus = host.policy.cpus
+      guard population == cpus, cpus <= 64 else { return false }
       let mask = cpus == 64 ? UInt64.max : (UInt64(1) << cpus) - 1
       return host.armedInstructionMeters & mask == mask
     }

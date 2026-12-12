@@ -33,7 +33,7 @@ public struct LifecycleThreadCreationCalls<C: ThreadCreationContext>: CallProvid
   public func argumentCount(for number: UInt64) -> UInt32? {
     switch number {
     case TarwinCall.threadCreate: UInt32(ThreadCreateScalarContract.argumentCount)
-    case TarwinCall.threadStart: 1
+    case TarwinCall.threadStart: UInt32(ThreadLifecycleScalarContract.oneArgumentCount)
     default: nil
     }
   }
@@ -70,11 +70,11 @@ public struct LifecycleThreadCreationCalls<C: ThreadCreationContext>: CallProvid
   // invocation. User addresses remain integers and are copied only by the
   // context's fault-recoverable edge.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    guard let count = argumentCount(for: number), words.count == Int(count) else {
-      return Self.error(argumentCount(for: number) == nil ? 10 : 1)
-    }
     if number == TarwinCall.threadStart {
-      switch unsafe context.startThread(named: words[0]) {
+      guard case .valid(.start(let thread)) = unsafe ThreadLifecycleScalarContract
+        .assessStart(words: words)
+      else { return Self.error(1) }
+      switch context.startThread(named: thread) {
       case .started: return CallResult()
       case .invalidHandle: return Self.error(2)
       case .wrongType: return Self.error(3)
@@ -82,6 +82,7 @@ public struct LifecycleThreadCreationCalls<C: ThreadCreationContext>: CallProvid
       case .badState: return Self.error(23)
       }
     }
+    guard number == TarwinCall.threadCreate else { return Self.error(10) }
 
     guard case .valid(let contract) = unsafe ThreadCreateScalarContract.assess(
       words: words, userRange: context.userRange)

@@ -21,10 +21,9 @@ import TarwinImage
 /// or composition, never from a target note in the artifact. `processVScale`
 /// is the fixed process scale tarboot is admitting early processes at, or
 /// nil where that process state is vector-length agnostic. The current train
-/// is needed for the kernel member because a kernel image is admitted only
-/// for the exact TIR train it accompanies; non-kernel members receive their
-/// full train and expiry judgement later from the kernel loader, exactly as
-/// tarboot's boot path orders those boundaries.
+/// bounds every early image's build and expiry evidence before measurement;
+/// the kernel member additionally requires the exact TIR train it
+/// accompanies.
 public struct BootSetMachineEvidence: Equatable, Sendable {
   public var currentTrain: LoaderTrainVersion
   public var architectureBaselineSupported: Bool
@@ -162,6 +161,22 @@ func bootSetNativeImageMachineFailure(
       guard image.entry == 0 else {
         return .wrongEntryPointShape(memberRole, requiresEntry: false)
       }
+    }
+    guard let trainRange = image.notes.train,
+      trainRange.lowerBound >= 0, trainRange.upperBound <= member.count
+    else { return .malformedTrainEvidence(memberRole) }
+    switch trainNoteAdmission(
+      UnsafeRawBufferPointer(rebasing: member[trainRange]), profile: actualProfile,
+      current: evidence.currentTrain)
+    {
+    case .admitted:
+      break
+    case .invalid:
+      return .invalidTrainNote(memberRole)
+    case .deliveryUnitExpired:
+      return .deliveryUnitExpired(memberRole)
+    case .builtForAnotherTrain:
+      return .builtForAnotherTrain(memberRole)
     }
     guard let targetRange = image.notes.target,
       targetRange.lowerBound >= 0, targetRange.upperBound <= member.count

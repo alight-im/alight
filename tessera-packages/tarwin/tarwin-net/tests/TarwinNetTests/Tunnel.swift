@@ -80,21 +80,47 @@ final class TunnelTests: XCTestCase {
   }
 
   func testFixedTunnelObjectTableCapacityMutationAndReuse() {
-    let store = TunnelObjectStore(capacity: 1)!
-    XCTAssertTrue(store.table.insert(11, NetworkTunnel(packetLimit: 2, byteLimit: 64)!))
+    let store = TunnelObjectStore(capacity: 1, packetLimit: 2, byteLimit: 64)!
+    XCTAssertTrue(store.table.insert(11, packetLimit: 1, byteLimit: 16))
     XCTAssertFalse(
-      store.table.insert(22, NetworkTunnel(packetLimit: 2, byteLimit: 64)!),
+      store.table.insert(22, packetLimit: 2, byteLimit: 64),
       "fixed tunnel-object geometry is full")
     let egress = NetEgress(connection: 1, bytes: [1, 2, 3], notBefore: 0, flow: 7, background: false)
     XCTAssertEqual(store.table.withTunnel(11) { $0.enqueue(egress) }, true)
     XCTAssertEqual(store.table.withTunnel(11) { $0.queuedPackets }, 1)
 
-    guard let removed = store.table.remove(11) else {
-      return XCTFail("live tunnel object did not move out")
-    }
-    XCTAssertEqual(removed.queuedPackets, 1)
-    XCTAssertTrue(store.table.insert(22, NetworkTunnel(packetLimit: 2, byteLimit: 64)!))
+    XCTAssertTrue(store.table.remove(11))
+    XCTAssertTrue(store.table.insert(22, packetLimit: 2, byteLimit: 64))
     XCTAssertEqual(store.table.withTunnel(22) { $0.queuedPackets }, 0)
+  }
+
+
+  func testTunnelObjectGeometryIsExplicitAtActivation() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) },
+      tunnelCapacity: 1, tunnelSlotPacketLimit: 4, tunnelSlotByteLimit: 512)
+    XCTAssertTrue(worker.createEndpoint(koid: 9))
+    XCTAssertEqual(
+      worker.activateTunnelEndpoint(
+        koid: 9, entitlements: NetWorker.networkVpn, packetLimit: 5, byteLimit: 512),
+      .tableFull)
+    XCTAssertEqual(
+      worker.activateTunnelEndpoint(
+        koid: 9, entitlements: NetWorker.networkVpn, packetLimit: 4, byteLimit: 513),
+      .tableFull)
+    XCTAssertNil(
+      worker.activateTunnelEndpoint(
+        koid: 9, entitlements: NetWorker.networkVpn, packetLimit: 4, byteLimit: 512))
+    XCTAssertTrue(worker.createEndpoint(koid: 10))
+    XCTAssertEqual(
+      worker.activateTunnelEndpoint(
+        koid: 10, entitlements: NetWorker.networkVpn, packetLimit: 2, byteLimit: 128),
+      .tableFull,
+      "the one fixed tunnel-object slot is occupied")
+    worker.destroyEndpoint(koid: 9)
+    XCTAssertNil(
+      worker.activateTunnelEndpoint(
+        koid: 10, entitlements: NetWorker.networkVpn, packetLimit: 2, byteLimit: 128))
   }
 
   func testTunnelSelectionKeyDrawsRemainAtActivation() {
@@ -190,22 +216,27 @@ final class TunnelTests: XCTestCase {
     else { return XCTFail("UDP output did not encode") }
     XCTAssertNotEqual(partial, complete)
 
-    var tunnel = NetworkTunnel(packetLimit: 2, byteLimit: 4096)!
+    let tunnelStore = TunnelObjectStore(capacity: 1, packetLimit: 2, byteLimit: 4096)!
+    XCTAssertTrue(tunnelStore.table.insert(1, packetLimit: 2, byteLimit: 4096))
     let egress = NetEgress(
       connection: 44, bytes: partial, notBefore: 99, flow: 77, background: true)
-    XCTAssertTrue(tunnel.enqueue(egress, finishUdpChecksum: true))
-    guard let selected = tunnel.drain(maxPackets: 1).first else { return XCTFail("no tunnel packet") }
+    XCTAssertEqual(tunnelStore.table.withTunnel(1) { $0.enqueue(egress, finishUdpChecksum: true) }, true)
+    guard
+      let selected = tunnelStore.table.withTunnel(1, { $0.drain(maxPackets: 1) })?.first
+    else { return XCTFail("no tunnel packet") }
     XCTAssertEqual(selected.bytes, complete)
     XCTAssertEqual(selected.connection, 44)
     XCTAssertEqual(selected.notBefore, 99)
     XCTAssertEqual(selected.flow, 77)
     XCTAssertTrue(selected.background)
 
-    var softwareGeneration = NetworkTunnel(packetLimit: 1, byteLimit: 4096)!
+    let softwareStore = TunnelObjectStore(capacity: 1, packetLimit: 1, byteLimit: 4096)!
+    XCTAssertTrue(softwareStore.table.insert(1, packetLimit: 1, byteLimit: 4096))
     let wireExact = NetEgress(
       connection: 44, bytes: partial, notBefore: 99, flow: 77, background: true)
-    XCTAssertTrue(softwareGeneration.enqueue(wireExact))
-    XCTAssertEqual(softwareGeneration.drain(maxPackets: 1).first?.bytes, partial)
+    XCTAssertEqual(softwareStore.table.withTunnel(1) { $0.enqueue(wireExact) }, true)
+    XCTAssertEqual(
+      softwareStore.table.withTunnel(1) { $0.drain(maxPackets: 1) }?.first?.bytes, partial)
   }
 
   func testTunnelCaptureExpandsTcpSuperframeIntoWirePackets() {
@@ -313,19 +344,24 @@ final class TunnelTests: XCTestCase {
     let payload = [UInt8](repeating: 0x5a, count: 1200)
     guard case .packet(let partial) = udpOutput(route, payload, checksumOffload: true)
     else { return XCTFail("UDP output did not encode") }
-    var tunnel = NetworkTunnel(packetLimit: 1_024, byteLimit: 2 << 20)!
+    let tunnelStore = TunnelObjectStore(capacity: 1, packetLimit: 1_024, byteLimit: 2 << 20)!
+    XCTAssertTrue(tunnelStore.table.insert(1, packetLimit: 1_024, byteLimit: 2 << 20))
     var best = Int64.max
     for _ in 0..<12 {
       let start = ContinuousClock.now
       for index in 0..<1_000 {
-        if !tunnel.enqueue(NetEgress(
-          connection: 1, bytes: partial, notBefore: UInt64(index), flow: 7, background: false),
-          finishUdpChecksum: true)
-        {
+        let admitted = tunnelStore.table.withTunnel(1) {
+          $0.enqueue(
+            NetEgress(
+              connection: 1, bytes: partial, notBefore: UInt64(index), flow: 7,
+              background: false),
+            finishUdpChecksum: true)
+        }
+        if admitted != true {
           XCTFail("bounded tunnel refused within its batch capacity")
         }
       }
-      let drained = tunnel.drain(maxPackets: 1_024).count
+      let drained = tunnelStore.table.withTunnel(1) { $0.drain(maxPackets: 1_024) }?.count
       let elapsed = ContinuousClock.now - start
       let parts = elapsed.components
       best = min(best, parts.seconds * 1_000_000_000 + parts.attoseconds / 1_000_000_000)

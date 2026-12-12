@@ -89,10 +89,12 @@ public protocol ProbeVerifiedBackingPorts {
   func verifiedProbeMapEntropy() -> (UInt64, UInt64)
   /// Current kernel stack-protector guard and nonreturning failure entry.
   func verifiedProbeStackProtection() -> (guard: UInt64, failure: UInt64)
-  /// Whether every CPU below `cpus` has reserved its exact kernel-mode
-  /// retired-instruction counter for probe metering. Once true for a CPU the
-  /// reservation is boot-persistent; false refuses attachment rather than
-  /// letting a zero-reading meter satisfy the run-time bound vacuously.
+  /// Whether every CPU in the exact population `cpus` has reserved its
+  /// kernel-mode retired-instruction counter for probe metering. Once true
+  /// for the population the reservation is boot-persistent; a mismatched or
+  /// partial population is false rather than a prefix approximation, and
+  /// refuses attachment rather than letting a zero-reading meter satisfy the
+  /// run-time bound vacuously.
   func verifiedProbeInstructionMetersArmed(cpus: UInt64) -> Bool
 }
 

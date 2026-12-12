@@ -41,6 +41,49 @@ private func withMeters<R>(cpus: UInt64, _ body: (UnsafeMutablePointer<ProbeInst
   }
 }
 
+@Test func instructionMeterPopulationAdmissionIsExactNotAMonotonePrefix() {
+  withMeters(cpus: 4) { meters in
+    // Arm only the highest CPU. The total count is now nonzero, but that
+    // count says nothing about CPUs 0, 1 or 2; treating a smaller population
+    // as a prefix query would admit a machine whose first CPUs have no
+    // retired-instruction meter.
+    let highRecorded = meters.pointee.recordArmed(cpu: 3)
+    let highArmed = meters.pointee.armed(cpu: 3)
+    #expect(highRecorded)
+    #expect(highArmed)
+    var population: UInt64 = 0
+    while population < 4 {
+      let partialAnswer = meters.pointee.armed(cpus: population)
+      #expect(!partialAnswer)
+      population += 1
+    }
+    let exactBeforeCompletion = meters.pointee.armed(cpus: 4)
+    let overBeforeCompletion = meters.pointee.armed(cpus: 5)
+    #expect(!exactBeforeCompletion)
+    #expect(!overBeforeCompletion)
+
+    // Completing the exact population is the only positive answer. The same
+    // mismatched populations remain refusal evidence rather than becoming
+    // approximately armed because enough unrelated CPUs have bits.
+    let cpu0Recorded = meters.pointee.recordArmed(cpu: 0)
+    let cpu1Recorded = meters.pointee.recordArmed(cpu: 1)
+    let cpu2Recorded = meters.pointee.recordArmed(cpu: 2)
+    let exactAfterCompletion = meters.pointee.armed(cpus: 4)
+    #expect(cpu0Recorded)
+    #expect(cpu1Recorded)
+    #expect(cpu2Recorded)
+    #expect(exactAfterCompletion)
+    population = 0
+    while population < 4 {
+      let completedMismatchedAnswer = meters.pointee.armed(cpus: population)
+      #expect(!completedMismatchedAnswer)
+      population += 1
+    }
+    let overAfterCompletion = meters.pointee.armed(cpus: 5)
+    #expect(!overAfterCompletion)
+  }
+}
+
 @Test func instructionMeterArmingRetriesOnlyMissingCPUs() {
   withMeters(cpus: 5) { meters in
     var calls: [UInt64] = []

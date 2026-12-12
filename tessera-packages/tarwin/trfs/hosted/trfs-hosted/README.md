@@ -10,11 +10,13 @@ public API.
   then published with an atomic no-replace rename and a full directory sync
   while its creator still holds the image lock. Creation transactions are
   serialized by a flock on the containing directory across the close/reopen
-  handoff to the final image, so an opener cannot steal that lock in between;
-  a loser rechecks the final name inside the critical section, synchronizes
-  that directory itself, and answers on the image lock. A stale staging image
-  is reclaimed only while its creator's lock is provably gone, so an
-  interrupted creation never leaves a partial final image.
+  handoff to the final image, so an opener cannot steal that lock in between.
+  Every opener of the final name synchronizes that directory itself inside
+  the critical section before answering on the image lock: flock release is
+  crash evidence, not proof of how far the dead winner's publication reached.
+  A stale staging image is reclaimed only while its creator's lock is
+  provably gone, so an interrupted creation never leaves a partial final
+  image.
   An existing image is only mounted and never reformatted, so a damaged
   disk fails instead of losing data.
   Volume names admitted by `imagePath` are exact file-name components under
@@ -167,8 +169,11 @@ reports the consumed byte count and treats offset `UInt64.max` as an
 in `offset` (1 file, 2 directory) and returns the node; `remove` takes the
 name; `rename` takes `old 0x00 new` from directory `node` to directory
 `other`, with the host's atomic no-replace and exchange operations where its
-backing filesystem has them and an unsupported answer where it does not;
-`symbolicLink` takes `name 0x00 target` (a target of at most 4,096
+backing filesystem has them and an unsupported answer where it does not.
+When source and destination already hard-link one inode, POSIX defines the
+rename as a successful no-op; the volume preserves both node identities
+rather than mistaking that answer for a move. `symbolicLink` takes
+`name 0x00 target` (a target of at most 4,096
 bytes) and returns the new node; `readLink` returns exact link contents and
 `.noSpace` without a prefix when the output share is too small;
 `setAttributes` sets the size to `offset`; `flush` synchronizes the inode
@@ -177,9 +182,11 @@ writes but not reads; `statFileSystem` returns the fixed 64-byte
 `FsVolumeStatistics` payload in host allocation units. Linux answers volume
 `sync` with `syncfs`, whose durability scope is the backing filesystem rather
 than only the grant directory. Darwin has no `syncfs`; the volume retains an
-open descriptor for every object it mutates, across rename and unlink, and
-volume `sync` full-synchronizes each retained object, closing the descriptors
-only after every one succeeds. Allocation zeroing keeps the size on both
+open descriptor for every inode it mutates, keyed by that inode rather than
+by the volume node whose path may have been replaced outside the server, and
+keeps each descriptor across rename and unlink. Volume `sync`
+full-synchronizes every retained object, closing the descriptors only after
+every one succeeds. Allocation zeroing keeps the size on both
 hosts; Linux uses `fallocate` for preallocation, exact hole punching and
 zeroing. macOS uses `F_PREALLOCATE` for backing bytes beginning exactly at
 EOF with the logical size unchanged, and `F_PUNCHHOLE` for a hole exactly

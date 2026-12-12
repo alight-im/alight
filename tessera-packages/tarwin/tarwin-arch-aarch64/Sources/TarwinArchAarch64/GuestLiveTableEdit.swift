@@ -110,9 +110,10 @@ public func armStage2LiveEdit(
 
 /// What one step of a stage-two live edit must invalidate. The VMID is part
 /// of the operation because the TLBI instructions select that translation
-/// context in VTTBR_EL2. Tarwin-owned live edits never use VMID zero: the
-/// same operand value is the host context's own translation regime, not a
-/// fence scoped to one guest.
+/// context in VTTBR_EL2. VMID zero is valid here exactly as it is in
+/// VTTBR_EL2: these instructions carry no VMID operand and therefore have
+/// no zero-valued wildcard form. Ownership and uniqueness remain the
+/// allocator's evidence, not a numeric reservation in the edit operation.
 public enum ArmStage2LiveEditInvalidation: Equatable, Sendable {
   /// Every 16 KiB page of the guest-physical interval `[start, end)` in one
   /// VMID, with the last-level-only instruction when `leafOnly`.
@@ -129,16 +130,16 @@ public enum ArmStage2LiveEditInvalidation: Equatable, Sendable {
 public let armStage2LiveEditMaximumInvalidations: UInt64 = 512
 
 /// The invalidation for an edit of the entry at `level` that translates
-/// guest-physical `ipa`. nil is malformed evidence: VMID zero, an input
-/// width outside the stage-two encoding, or an address outside the input
-/// range of the translation regime.
+/// guest-physical `ipa`. nil is malformed evidence: an input width outside
+/// the stage-two encoding or an address outside the input range of the
+/// translation regime. The VMID's width and ownership are proved by the
+/// exact translation context and allocator that admit the edit sequence.
 @_semantics("tarwin.context.any")
 public func armStage2LiveEditInvalidation(
   ipa: UInt64, level: UInt8, leafOnly: Bool, vmid: UInt16,
   inputAddressBits: UInt8, rangeInstructionsAvailable: Bool
 ) -> ArmStage2LiveEditInvalidation? {
-  guard vmid != 0,
-    armStage2InputAddressBitsValid(inputAddressBits),
+  guard armStage2InputAddressBitsValid(inputAddressBits),
     let span = armStage2LevelBytes(level),
     ipa < UInt64(1) << inputAddressBits
   else { return nil }
@@ -157,6 +158,56 @@ public func armStage2LiveEditInvalidation(
     return .guestAddressSpace(vmid: vmid)
   }
   return .pages(start: start, end: end, leafOnly: leafOnly, vmid: vmid)
+}
+
+/// Admit execution of one live-edit invalidation through the architecture's
+/// exact guest-shootdown surface. The live edit itself names only the VMID
+/// because that is the identifier the allocator owns; execution needs the
+/// whole control/root/VMID context because AArch64 TLBI operands do not
+/// carry a VMID and must run with the correct VTTBR_EL2/VTCR_EL2 installed.
+/// Nil is a VMID the allocator does not own, a context whose VMID is merely
+/// numerically different, or an extent the exact context cannot encode. The
+/// returned value is the same pinned request the remote shootdown routines
+/// execute; this function never lowers the edit to a bare VMID or an
+/// independent input-width guess.
+@_semantics("tarwin.context.any")
+public func armStage2LiveEditShootdown(
+  _ invalidation: ArmStage2LiveEditInvalidation,
+  context: ArmGuestTranslationContext,
+  allocator: borrowing ArmVMIDAllocator,
+  rangeInstructionsAvailable: Bool
+) -> ArmGuestShootdown? {
+  let vmid: UInt16
+  let extent: ArmGuestShootdownExtent
+  switch invalidation {
+  case .pages(let start, let end, let leafOnly, let invalidationVMID):
+    vmid = invalidationVMID
+    extent = .pages(startIPA: start, endIPA: end, leafOnly: leafOnly)
+  case .guestAddressSpace(let invalidationVMID):
+    vmid = invalidationVMID
+    extent = .context
+  }
+  guard context.vmid == vmid, allocator.owns(vmid) else { return nil }
+  return ArmGuestShootdown(
+    extent, context: context,
+    rangeInstructionsAvailable: rangeInstructionsAvailable)
+}
+
+/// Machine-evidence form of `armStage2LiveEditShootdown`. FEAT_TLBIRANGE is
+/// optional, so nonuniform or absent evidence still admits the exact extent
+/// through the mandatory single-page fallback rather than refusing the edit
+/// or rounding the interval.
+@_semantics("tarwin.context.any")
+public func armStage2LiveEditShootdown(
+  _ invalidation: ArmStage2LiveEditInvalidation,
+  context: ArmGuestTranslationContext,
+  allocator: borrowing ArmVMIDAllocator,
+  machine: ArmProcessorSetFeatures
+) -> ArmGuestShootdown? {
+  guard machine.supportsTarwin else { return nil }
+  return armStage2LiveEditShootdown(
+    invalidation, context: context, allocator: allocator,
+    rangeInstructionsAvailable: machine.featureIsMachineWide(.tlbiRange))
 }
 
 /// One action of a stage-two live edit, in the order they must happen.

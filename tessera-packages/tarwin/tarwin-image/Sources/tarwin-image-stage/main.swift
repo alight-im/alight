@@ -86,11 +86,18 @@ import TarwinImageStage
 // --machine-entry (rv64) enters in M-mode with no supervisor firmware: the
 // staging code is then the machine-mode stand-in of MachineFirmware.swift.
 // Every hart of the machine enters it; hart 0 goes on to the kernel. With
-// --machine-reset it answers the SBI system-reset call by writing a SiFive
-// test finisher's reset command at that address. With --machine-clint it
-// answers SBI HSM: the other harts wait, stopped, for the kernel's
-// `hart_start`, which wakes one through its `msip` in the CLINT at that
-// address. Every other SBI call is answered "not supported".
+// --machine-reset it answers the SBI system-reset call through a SiFive
+// test finisher at that address: shutdown is its power-down command, while
+// cold and warm reboot are its reset command. With --machine-clint it
+// answers SBI HSM, IPI, RFENCE and TIME: the other harts wait,
+// stopped, for the kernel's `hart_start`, while cross-hart operations use
+// each target's `msip` in the CLINT at that address as M-mode delivery
+// evidence and `set_timer` programs that hart's `mtimecmp` there. Timer
+// expiry reaches M-mode, which retires the machine comparator event and
+// raises the supervisor timer interrupt. A future replacement deadline
+// clears the older supervisor pending bit exactly as SBI requires. HSM
+// start and non-retentive resume addresses outside the staged RAM are
+// invalid-address input. Every other SBI call is answered "not supported".
 //
 // It exists so that a linked kernel can be booted under an emulator without
 // firmware. Everything the kernel validates is produced by the code tarboot
@@ -238,15 +245,15 @@ let ramEnd = framebufferBase
 var machineReset: UInt64?
 if let text = options["machine-reset"] {
   guard architecture == .rv64, options["machine-entry"] != nil, let address = number(text),
-    address != 0, address % 4096 == 0, address < 1 << 31
-  else { fail("--machine-reset needs rv64 --machine-entry and a page-aligned address below 2 GiB") }
+    address != 0, address % 4096 == 0
+  else { fail("--machine-reset needs rv64 --machine-entry and a page-aligned address") }
   machineReset = address
 }
 var machineClint: UInt64?
 if let text = options["machine-clint"] {
   guard architecture == .rv64, options["machine-entry"] != nil, let address = number(text),
-    address & 0xfff == 0, address < 1 << 31
-  else { fail("--machine-clint needs rv64 --machine-entry and a page-aligned address below 2 GiB") }
+    address & 0xfff == 0
+  else { fail("--machine-clint needs rv64 --machine-entry and a page-aligned address") }
   machineClint = address
 }
 
@@ -639,20 +646,29 @@ case .rv64:
   // entry; a0 stays the hart identifier the environment supplied.
   func supervisorEntry(_ code: inout RvCode) {
     let here = UInt64(code.byteCount)
-    let displacement = Int64(bitPattern: staged.entry &- (load + here + 8))
+    // auipc a1, <page>; addi a1, a1, -here in signed-twelve-bit pieces;
+    // auipc t0, hi; jalr x0, lo(t0). The machine-services stand-in is large
+    // enough that `here` is outside one immediate's range.
+    code.word(UInt32(page >> 12) << 12 | RvCode.a1 << 7 | 0x17)
+    var remainingHere = Int(here)
+    while remainingHere != 0 {
+      let amount = min(remainingHere, 2048)
+      code.addi(RvCode.a1, RvCode.a1, -Int32(amount))
+      remainingHere -= amount
+    }
+    let displacement = Int64(bitPattern: staged.entry &- (load + UInt64(code.byteCount)))
     let high = UInt32(truncatingIfNeeded: (displacement + 0x800) >> 12) & 0xfffff
     let low = UInt32(truncatingIfNeeded: displacement) & 0xfff
-    // auipc a1, <page>; addi a1, a1, -here; auipc t0, hi; jalr x0, lo(t0)
-    code.word(UInt32(page >> 12) << 12 | RvCode.a1 << 7 | 0x17)
-    code.addi(RvCode.a1, RvCode.a1, -Int32(here))
     code.word(high << 12 | RvCode.t0 << 7 | 0x17)
     code.word(low << 20 | RvCode.t0 << 15 | 0x67)
   }
   let words: [UInt32]
   if options["machine-entry"] != nil {
     // Entered in M-mode with no supervisor firmware: MachineFirmware.swift.
-    words = MachineFirmware(reset: machineReset, clint: machineClint)
-      .assemble(supervisorEntry: supervisorEntry)
+    words = MachineFirmware(
+      memoryStart: ramStart, memoryEnd: ramStart + ramBytes,
+      reset: machineReset, clint: machineClint
+    ).assemble(supervisorEntry: supervisorEntry)
   } else {
     var code = RvCode()
     supervisorEntry(&code)

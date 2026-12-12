@@ -319,7 +319,9 @@ final class ProbeSpaceTests: XCTestCase {
 
   func testAttachIsUnsupportedUntilEveryCPUHasAnInstructionMeter() {
     let host = Host(cpuCount: 2)
-    host.armedInstructionMeters = 1
+    // Only the high CPU has evidence: even one armed CPU is not admission
+    // evidence for the exact two-CPU policy population.
+    host.armedInstructionMeters = 2
     let point = host.hooks.pointee.register(.tracepoint)!
     var client = Client(host)
     let resource = client.probeResource()

@@ -306,6 +306,23 @@ public struct Rv64VMIDRetirement: Equatable, Sendable {
     return pendingHarts.remove(processor)
   }
 
+  /// Consume the completed outcome of one pinned remote or local shootdown
+  /// record. This is stronger evidence than a detached operand triple: the
+  /// record has already compared its published HFENCE.GVMA operands with the
+  /// immutable validated shootdown the sender posted. Pending, failed,
+  /// malformed or foreign completion retires nothing.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func recordFenceCompletion(
+    on processor: UInt64,
+    record: borrowing Rv64GuestShootdownRecord
+  ) -> Bool {
+    guard let outcome = record.outcome(),
+      case .completed(let evidence) = outcome
+    else { return false }
+    return recordFenceCompletion(on: processor, evidence: evidence)
+  }
+
   /// HFENCE.GVMA operands that invalidate every guest-physical translation
   /// cached for this VMID on one hart. These operands must be executed on
   /// every hart in `cachedHarts` and their resulting evidence consumed by

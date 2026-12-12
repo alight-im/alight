@@ -63,10 +63,13 @@ public protocol ProbeCallMachine: CallMachine {
   func unpinProbeMap(_ token: UInt64)
   /// Two words of entropy: the key of a hash-table map's keyed hash.
   func probeMapKey() -> (UInt64, UInt64)
-  /// Whether every CPU below `cpus` has its exact kernel-mode retired-
-  /// instruction meter armed. Meters are boot-time reservations and are never
-  /// disarmed while probes can be attached; false is fail-closed because a
-  /// hit whose before and after readings are both zero has no enforced bound.
+  /// Whether every CPU in the exact population `cpus` has its kernel-mode
+  /// retired-instruction meter armed. This is exact-population evidence, not
+  /// a prefix projection: the answer belongs to one machine composition and
+  /// a mismatched population is false rather than an approximation derived
+  /// from it. Meters are boot-time reservations and are never disarmed while
+  /// probes can be attached; false is fail-closed because a hit whose before
+  /// and after readings are both zero has no enforced bound.
   func probeInstructionMetersArmed(cpus: UInt64) -> Bool
 
   /// Authenticate and inspect exactly the resident image/signature pair as

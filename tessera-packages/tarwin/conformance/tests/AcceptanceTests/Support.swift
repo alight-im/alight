@@ -152,8 +152,11 @@ func writePerformanceCapture(
   let configurationDigest =
     configuration ?? referenceTestDigest("reference configuration for " + budget.name)
   let lineRate = budget.name == performanceOneFlowLineRateKey
-  let measuredCores =
-    measurementCores ?? (lineRate ? min(machineProcessors, 4) : machineProcessors)
+  let defaultCores =
+    budget.name == "probe.trivial-ns"
+    ? probeTrivialOverheadMeasurementCores
+    : (lineRate ? min(machineProcessors, 4) : machineProcessors)
+  let measuredCores = measurementCores ?? defaultCores
   let stem = root.appendingPathComponent(ref.serial).appendingPathComponent(budget.name)
     .appendingPathComponent("\(system)-\(trial)")
   try FileManager.default.createDirectory(

@@ -238,6 +238,247 @@ private func deallocateAtomicSummaryBitsetWords(
   #expect(exact)
 }
 
+@Test func atomicSummaryBitsetExactRunClaimsRepairIndexesAcrossWordBoundaries() {
+  let bitCount = 10_000
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicSummaryBitset(
+      words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  var exact = !bits.claimRun(start: -1, length: 1)
+  exact = exact && !bits.claimRun(start: 0, length: 0)
+  exact = exact && !bits.claimRun(start: bitCount - 1, length: 2)
+  exact = exact && !bits.clearRunRelease(start: bitCount, length: 1)
+
+  // Bits 61..190 cross three leaf words. The middle word is entirely inside
+  // the extent, exercising the full-word mask form.
+  exact = exact && bits.claimRun(start: 61, length: 130)
+  for bit in 0..<192 {
+    let expected = bit >= 61 && bit < 191
+    exact = exact && bits.containsSeqCst(bit) == expected
+  }
+  exact = exact && bits.validate()
+  exact = exact && bits.firstSetSeqCst() == 61
+  exact = exact && bits.firstClearSeqCst() == 0
+
+  // An overlapping exact reservation fails without disturbing the successful
+  // claim or either selection tree.
+  exact = exact && !bits.claimRun(start: 60, length: 2)
+  exact = exact && !bits.claimRun(start: 190, length: 20)
+  exact = exact && bits.validate()
+  exact = exact && bits.containsSeqCst(61) && bits.containsSeqCst(190)
+
+  // The final partial leaf word is part of the exact extent domain; bits
+  // above bitCount remain nonexistent rather than becoming ownership.
+  exact = exact && bits.claimRun(start: bitCount - 67, length: 67)
+  exact = exact && bits.validate()
+  exact = exact && bits.containsSeqCst(bitCount - 1)
+  exact = exact && !bits.claimRun(start: bitCount - 1, length: 1)
+
+  exact = exact && bits.clearRunRelease(start: 61, length: 130)
+  for bit in 55..<196 {
+    let expected = bit >= bitCount - 67
+    exact = exact && bits.containsSeqCst(bit) == expected
+  }
+  exact = exact && bits.validate()
+  exact = exact && bits.firstClearSeqCst() == 0
+
+  // A one-word exact claim can fill a leaf completely, making its clear lane
+  // empty; releasing it repairs the same transition in reverse.
+  exact = exact && bits.claimRun(start: 0, length: 64)
+  exact = exact && bits.firstClearSeqCst() == 64
+  exact = exact && bits.validate()
+  exact = exact && bits.clearRunRelease(start: 0, length: 64)
+  exact = exact && bits.firstClearSeqCst() == 0
+  exact = exact && bits.validate()
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetFailedExactRunRollsBackEveryPartialWord() {
+  let bitCount = 2_048
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicSummaryBitset(
+      words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  // Bit 80 is foreign ownership in the second word. The failed claim first
+  // wins bits 30...63 in word zero and must roll them back without clearing
+  // the foreign bit or poisoning either summary tree.
+  let blockingBitWasAlreadySet = bits.testAndSetSeqCst(80)
+  #expect(blockingBitWasAlreadySet == false)
+  let blockedClaim = bits.claimRun(start: 30, length: 100)
+  #expect(!blockedClaim)
+  var exact = true
+  for bit in 0..<130 {
+    exact = exact && bits.containsSeqCst(bit) == (bit == 80)
+  }
+  exact = exact && bits.validate()
+  exact = exact && bits.firstSetSeqCst() == 80
+  exact = exact && bits.firstClearSeqCst() == 0
+
+  // Once the foreign owner releases the blocking bit, the same extent can be
+  // claimed exactly. This proves rollback left no ownership behind.
+  exact = exact && bits.testAndClearSeqCst(80) == true
+  exact = exact && bits.claimRun(start: 30, length: 100)
+  for bit in 0..<130 {
+    exact = exact && bits.containsSeqCst(bit) == (bit >= 30 && bit < 130)
+  }
+  exact = exact && bits.validate()
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetExactRunChurnMatchesAReferenceBitmap() {
+  let bitCount = 4_096
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicSummaryBitset(
+      words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  var model = [Bool](repeating: false, count: bitCount)
+  var activeRuns: [(start: Int, length: Int)] = []
+  var exact = true
+  for step in 0..<320 {
+    let length = 1 + (step * 37 + step / 5) % 129
+    let start = (step * 691 + step / 3) % (bitCount - length + 1)
+    var available = true
+    for bit in start..<(start + length) where model[bit] {
+      available = false
+      break
+    }
+    let claimed = bits.claimRun(start: start, length: length)
+    exact = exact && claimed == available
+    if claimed {
+      for bit in start..<(start + length) { model[bit] = true }
+      activeRuns.append((start, length))
+    } else {
+      // A refused claim is failure-atomic: every bit, inside and outside the
+      // overlap that caused refusal, still matches the authoritative model.
+      for bit in start..<(start + length) {
+        exact = exact && bits.containsSeqCst(bit) == model[bit]
+      }
+    }
+
+    if step % 7 == 6, !activeRuns.isEmpty {
+      let oldest = activeRuns.removeFirst()
+      exact = exact && bits.clearRunRelease(start: oldest.start, length: oldest.length)
+      for bit in oldest.start..<(oldest.start + oldest.length) { model[bit] = false }
+    }
+    if step % 31 == 0 {
+      let sample = (step * 211 + 17) % bitCount
+      exact = exact && bits.containsSeqCst(sample) == model[sample]
+    }
+  }
+
+  for run in activeRuns {
+    exact = exact && bits.clearRunRelease(start: run.start, length: run.length)
+    for bit in run.start..<(run.start + run.length) { model[bit] = false }
+  }
+  exact = exact && bits.validate()
+  exact = exact && bits.firstSetSeqCst() == nil
+  exact = exact && bits.firstClearSeqCst() == 0
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetExactRunClaimAdmitsOneOwnerAcrossContendingProcessors() {
+  let bitCount = 4_096
+  let threadCount = 8
+  let rounds = 80
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic summary bitset storage was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  let contestedSuccesses = UnsafeMutablePointer<Int>.allocate(capacity: threadCount)
+  let privateFailures = UnsafeMutablePointer<Int>.allocate(capacity: threadCount)
+  contestedSuccesses.initialize(repeating: 0, count: threadCount)
+  privateFailures.initialize(repeating: 0, count: threadCount)
+  defer {
+    contestedSuccesses.deallocate()
+    privateFailures.deallocate()
+  }
+  nonisolated(unsafe) let leafWords = allocation.leafWords
+  nonisolated(unsafe) let summaryWords = allocation.summaryWords
+  nonisolated(unsafe) let successes = contestedSuccesses
+  nonisolated(unsafe) let failures = privateFailures
+  let group = DispatchGroup()
+
+  for thread in 0..<threadCount {
+    group.enter()
+    Thread.detachNewThread {
+      defer { group.leave() }
+      guard let bits = KernelAtomicSummaryBitset(
+        words: leafWords, summary: summaryWords, bitCount: bitCount)
+      else {
+        failures[thread] = -1
+        return
+      }
+      var won = 0
+      var failed = 0
+      for round in 0..<rounds {
+        // Every processor contends for one cross-word extent. At most one
+        // compare-exchange owner can ever receive it.
+        if bits.claimRun(start: 731, length: 141) { won += 1 }
+
+        // Concurrent disjoint claims and releases force the failed contested
+        // claims to roll back while unrelated parts of the same leaf words
+        // are changing. The ranges are separated by thread and never overlap.
+        let privateStart = 2_048 + thread * 128 + (round & 1)
+        if !bits.claimRun(start: privateStart, length: 67)
+          || !bits.clearRunRelease(start: privateStart, length: 67)
+        {
+          failed += 1
+        }
+      }
+      successes[thread] = won
+      failures[thread] = failed
+    }
+  }
+  group.wait()
+
+  var totalWins = 0
+  var totalPrivateFailures = 0
+  for thread in 0..<threadCount {
+    totalWins += contestedSuccesses[thread]
+    totalPrivateFailures += privateFailures[thread]
+  }
+
+  var quiescentExact = false
+  var contestedStateExact = false
+  if let bits = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  {
+    contestedStateExact = true
+    for bit in 731..<872 {
+      contestedStateExact = contestedStateExact && bits.containsSeqCst(bit)
+    }
+    for thread in 0..<threadCount {
+      for round in 0..<2 {
+        let privateStart = 2_048 + thread * 128 + round
+        for bit in privateStart..<(privateStart + 67) {
+          contestedStateExact = contestedStateExact && !bits.containsSeqCst(bit)
+        }
+      }
+    }
+    quiescentExact = bits.validate()
+  }
+  #expect(totalWins == 1)
+  #expect(totalPrivateFailures == 0)
+  #expect(contestedStateExact && quiescentExact)
+}
+
 @Test func atomicSummaryBitsetConcurrentChurnLeavesExactQuiescentTrees() {
   let bitCount = 4_096
   let threadCount = 4
@@ -482,5 +723,46 @@ private func deallocateAtomicSummaryBitsetWords(
   let large = measure(bitCount: 1 << 22)
   print(
     "atomic summary bitset: \(probes) set/clear pairs in \(small) at 64 bits, \(large) at 4194304 bits")
+  #expect(large < small * 30 + .milliseconds(15))
+}
+
+/// Benchmark: an exact cross-word claim and release touches the fixed number
+/// of leaf words in the extent and one bounded repair path per word. It must
+/// not scan unrelated leaves as the bitmap grows.
+@Test func atomicSummaryBitsetExactRunMutationDoesNotGrowWithCapacity() {
+  let clock = ContinuousClock()
+  let probes = 10_000
+  let length = 130
+  func measure(bitCount: Int) -> Duration {
+    guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+      let bits = KernelAtomicSummaryBitset(
+        words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+    else {
+      Issue.record("atomic summary bitset exact-run benchmark storage was refused")
+      return .zero
+    }
+    defer { deallocateAtomicSummaryBitsetWords(allocation) }
+    let start = bitCount - length
+    var best: Duration?
+    for _ in 0..<5 {
+      var exact = true
+      let elapsed = clock.measure {
+        for _ in 0..<probes {
+          exact = bits.claimRun(start: start, length: length) && exact
+          exact = bits.clearRunRelease(start: start, length: length) && exact
+        }
+      }
+      #expect(exact)
+      best = best.map { min($0, elapsed) } ?? elapsed
+    }
+    let validAfterBenchmark = bits.validate()
+    #expect(validAfterBenchmark)
+    return best ?? .zero
+  }
+
+  let small = measure(bitCount: 4_096)
+  let large = measure(bitCount: 1 << 22)
+  print(
+    "atomic summary bitset: \(probes) exact 130-bit claim/release pairs in \(small) at 4096 bits, \(large) at 4194304 bits")
   #expect(large < small * 30 + .milliseconds(15))
 }

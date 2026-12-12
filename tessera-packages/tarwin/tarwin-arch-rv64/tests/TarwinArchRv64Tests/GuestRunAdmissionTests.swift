@@ -2,6 +2,50 @@ import Foundation
 import TarwinArchRv64
 import Testing
 
+private let runAdmissionUserBits: [UInt64] = [
+  RvExtensionBit.i, RvExtensionBit.m, RvExtensionBit.a, RvExtensionBit.f,
+  RvExtensionBit.d, RvExtensionBit.c, RvExtensionBit.zba, RvExtensionBit.zbb,
+  RvExtensionBit.zbs, RvExtensionBit.zicsr, RvExtensionBit.zicntr,
+  RvExtensionBit.zihpm, RvExtensionBit.ziccif, RvExtensionBit.ziccrse,
+  RvExtensionBit.ziccamoa, RvExtensionBit.zicclsm, RvExtensionBit.za64rs,
+  RvExtensionBit.zihintpause, RvExtensionBit.zic64b, RvExtensionBit.zicbom,
+  RvExtensionBit.zicbop, RvExtensionBit.zicboz, RvExtensionBit.zfhmin,
+  RvExtensionBit.zkt, RvExtensionBit.v, RvExtensionBit.zvfhmin,
+  RvExtensionBit.zvbb, RvExtensionBit.zvkt, RvExtensionBit.zihintntl,
+  RvExtensionBit.zicond, RvExtensionBit.zimop, RvExtensionBit.zcmop,
+  RvExtensionBit.zcb, RvExtensionBit.zfa, RvExtensionBit.zawrs,
+  RvExtensionBit.supm, RvExtensionBit.zicfiss, RvExtensionBit.zicfilp,
+]
+
+private let runAdmissionSupervisorBits: [UInt64] = [
+  RvExtensionBit.zifencei, RvExtensionBit.ss1p13, RvExtensionBit.svbare,
+  RvExtensionBit.sv39, RvExtensionBit.svade, RvExtensionBit.ssccptr,
+  RvExtensionBit.sstvecd, RvExtensionBit.sstvala, RvExtensionBit.sscounterenw,
+  RvExtensionBit.svpbmt, RvExtensionBit.svinval, RvExtensionBit.svnapot,
+  RvExtensionBit.sstc, RvExtensionBit.sscofpmf, RvExtensionBit.ssnpm,
+  RvExtensionBit.ssu64xl, RvExtensionBit.h, RvExtensionBit.ssstateen,
+  RvExtensionBit.shcounterenw, RvExtensionBit.shvstvala, RvExtensionBit.shtvala,
+  RvExtensionBit.shvstvecd, RvExtensionBit.shvsatpa, RvExtensionBit.shgatpa,
+]
+
+private func runAdmissionProcessorFeatures(sv57: Bool = true) -> RvProcessorSetFeatures {
+  var snapshot = [UInt64](repeating: 0, count: 7)
+  snapshot[0] = 1
+  for bit in runAdmissionUserBits + runAdmissionSupervisorBits + [RvExtensionBit.ssaia] {
+    snapshot[1 + Int(bit / 64)] |= UInt64(1) << (bit % 64)
+  }
+  snapshot[4] = 2 << 24
+  snapshot[5] = 1 | (sv57 ? 2 : 0)
+  snapshot[6] = 16
+  guard let hart = snapshot.withUnsafeBufferPointer({ RvProcessorFeatures($0) }) else {
+    preconditionFailure("test hart feature snapshot malformed")
+  }
+  var machine = RvProcessorSetFeatures()
+  machine.insert(
+    hart, interrupts: RvInterruptEvidence(interruptFile: true, wiredDomain: true))
+  return machine
+}
+
 private func runAdmissionMachine(
   sv48x4: Bool = true
 ) -> Rv64HypervisorExecutionCapabilities {
@@ -23,8 +67,8 @@ private func runAdmissionSystemCapabilities(
   return capabilities
 }
 
-private func runAdmissionAllocator() -> Rv64VMIDAllocator {
-  guard var allocator = Rv64VMIDAllocator(vmidBits: 7) else {
+private func runAdmissionAllocator(vmidBits: UInt8 = 7) -> Rv64VMIDAllocator {
+  guard var allocator = Rv64VMIDAllocator(vmidBits: vmidBits) else {
     preconditionFailure("test VMID allocator malformed")
   }
   while let vmid = allocator.allocate() {
@@ -67,6 +111,8 @@ private func runAdmission(
   system: Rv64GuestSystemState? = nil,
   hypervisorCapabilities: Rv64HypervisorExecutionCapabilities? = nil,
   systemCapabilities: Rv64GuestSystemCapabilities? = nil,
+  processorFeatures: RvProcessorSetFeatures? = nil,
+  machineASIDBits: UInt8 = 9,
   allocator: Rv64VMIDAllocator? = nil
 ) -> Rv64GuestRunAdmission? {
   let machine = hypervisorCapabilities ?? runAdmissionMachine()
@@ -76,6 +122,8 @@ private func runAdmission(
     system: system ?? runAdmissionSystem(capabilities: systemShape),
     hypervisorCapabilities: machine,
     systemCapabilities: systemShape,
+    processorFeatures: processorFeatures ?? runAdmissionProcessorFeatures(),
+    machineASIDBits: machineASIDBits,
     allocator: allocator ?? runAdmissionAllocator())
 }
 
@@ -100,6 +148,9 @@ private func runAdmission(
   #expect(runAdmission(allocator: allocator) == nil)
   let unowned = runAdmission(allocator: Rv64VMIDAllocator(vmidBits: 7)!)
   #expect(unowned == nil)
+  // Owning the same low number in an eight-bit namespace is not ownership
+  // evidence for a seven-bit machine translation context.
+  #expect(runAdmission(allocator: runAdmissionAllocator(vmidBits: 8)) == nil)
 }
 
 @Test func guestRunAdmissionRejectsBareAndWidthMachineMismatch() {
@@ -115,12 +166,26 @@ private func runAdmission(
   #expect(runAdmission(control: mismatchedControl, hypervisorCapabilities: noSv48) == nil)
 }
 
+@Test func guestRunAdmissionRejectsSystemEvidenceBeyondMachineHarts() {
+  // The capabilities contract can validate five-level stage-one state only
+  // when every hart has Sv57; the reset image's current SATP shape is not
+  // evidence that a migration target implements that translation regime.
+  #expect(runAdmission(processorFeatures: runAdmissionProcessorFeatures(sv57: false)) == nil)
+  // A system contract wider than the narrowest implemented ASID width can
+  // admit identifiers later images cannot execute on some hart.
+  #expect(runAdmission(machineASIDBits: 8) == nil)
+  #expect(runAdmission(machineASIDBits: 9) != nil)
+  #expect(runAdmission(machineASIDBits: 17) == nil)
+  #expect(runAdmission(processorFeatures: RvProcessorSetFeatures()) == nil)
+}
+
 @Test func guestRunAdmissionValidationIsFixedWorkAtScale() {
   let machine = runAdmissionMachine()
   let systemShape = runAdmissionSystemCapabilities()
   let control = runAdmissionControl(machine: machine)
   let system = runAdmissionSystem(capabilities: systemShape)
   let allocator = runAdmissionAllocator()
+  let processorFeatures = runAdmissionProcessorFeatures()
   let clock = ContinuousClock()
   var accepted = 0
   let elapsed = clock.measure {
@@ -128,6 +193,7 @@ private func runAdmission(
       if Rv64GuestRunAdmission(
         control: control, system: system,
         hypervisorCapabilities: machine, systemCapabilities: systemShape,
+        processorFeatures: processorFeatures, machineASIDBits: 9,
         allocator: allocator) != nil {
         accepted += 1
       }

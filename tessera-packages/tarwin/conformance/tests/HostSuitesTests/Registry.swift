@@ -338,6 +338,45 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   #expect(missing.isEmpty, Comment(rawValue: missing.sorted().joined(separator: ",")))
 }
 
+// Every malformed-input fuzz target is conformance evidence only when the
+// registry can select it: the runner executes SwiftPM test targets, so a
+// target added to the fuzz package without a registry entry would build and
+// even pass in a filtered run yet never execute in `--all`. The wiring is
+// exact in both directions — each test target directory of the package names
+// exactly one entry filter and each fuzz-package entry names a target that
+// exists — so a renamed, dropped or merely documented target is corrupt
+// wiring rather than silent loss.
+@Test func registryCoversExactlyTheFuzzPackageTestTargets() throws {
+  let fuzzTests = tarwinRoot().appendingPathComponent("conformance/fuzz/tests")
+  guard
+    let contents = try? FileManager.default.contentsOfDirectory(
+      at: fuzzTests, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+  else {
+    Issue.record("cannot enumerate fuzz test targets")
+    return
+  }
+  var present: Set<String> = []
+  for directory in contents {
+    let values = try? directory.resourceValues(forKeys: [.isDirectoryKey])
+    guard values?.isDirectory == true else { continue }
+    present.insert(directory.lastPathComponent)
+  }
+  let wired = Set(
+    hostSuiteEntries.compactMap { entry -> String? in
+      guard case .swiftTest(let packagePath, let filter) = entry.execution,
+        packagePath == "conformance/fuzz"
+      else { return nil }
+      return filter
+    })
+  #expect(!present.isEmpty)
+  #expect(!wired.isEmpty)
+  #expect(
+    present == wired,
+    Comment(rawValue:
+      "unwired: \(present.subtracting(wired).sorted().joined(separator: ","));"
+        + " foreign: \(wired.subtracting(present).sorted().joined(separator: ","))"))
+}
+
 // Host-capability requirements are part of every script's contract: without
 // them a missing debugger or timeout utility is misreported as a kernel
 // failure instead of missing harness evidence.

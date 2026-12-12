@@ -301,6 +301,21 @@ public struct ArmVMIDRetirement: Equatable, Sendable {
     return ArmGuestShootdown(.context, context: context, machine: machine)
   }
 
+  /// Consume the outcome pinned in one remote shootdown record. The record
+  /// binds the architectural result to the exact immutable shootdown the
+  /// sender posted, so composition cannot accidentally pair a completion bit
+  /// from one CPU or extent with the request of another. Pending,
+  /// mismatched, failed or foreign completion retires nothing.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func recordCompletion(
+    on processor: UInt64,
+    record: borrowing ArmGuestShootdownRecord
+  ) -> Bool {
+    guard let outcome = record.outcome() else { return false }
+    return recordCompletion(on: processor, outcome: outcome, shootdown: record.shootdown)
+  }
+
   /// Consume one local or remote shootdown result. False means the processor
   /// was not still pending, the outcome is not completion, or the shootdown
   /// evidence is not the whole-context form for this VMID, so no retirement

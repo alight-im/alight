@@ -77,6 +77,45 @@ extension ArmGuestFeatures {
     guard let features = ArmGuestFeatures(word: word) else { return .invalid }
     return host.contains(features) ? .admitted(features) : .featureUnavailable
   }
+
+  /// Projection of this admitted guest contract into the optional-feature
+  /// vocabulary used by EL1 system-state validation. Nil means the value was
+  /// constructed outside the coherent create-word closure, for example MTE3
+  /// without MTE2; malformed evidence is never partially projected. Machine-
+  /// control features such as direct injection, nested virtualization and
+  /// confidential computing are deliberately absent because they are not
+  /// guest CPU feature groups.
+  @_semantics("tarwin.context.any")
+  public var systemStateFeatures: ArmOptionalProcessorFeatures? {
+    guard ArmGuestFeatures(word: rawValue) != nil else { return nil }
+    var features = ArmOptionalProcessorFeatures(rawValue: 0)
+    if contains(.mte2) { features.insert(.mte2) }
+    if contains(.mte3) { features.insert(.mte3) }
+    if contains(.guardedControlStack) { features.insert(.gcs) }
+    if contains(.fpac) { features.insert(.fpac) }
+    if contains(.epan) { features.insert(.epan) }
+    if contains(.lpa2) {
+      features.insert(.lpa2Stage1)
+      features.insert(.lpa2Stage2)
+    }
+    if contains(.sve2) { features.insert(.sve2) }
+    if contains(.sme2) { features.insert(.sme2) }
+    return features
+  }
+
+  /// System-state validation capabilities for a virtual machine whose create
+  /// word admitted exactly this feature contract. Widths are separate virtual
+  /// machine facts; no machine width or machine-wide host bit is invented
+  /// here. The result is nil when either those facts or this feature closure
+  /// is malformed.
+  @_semantics("tarwin.context.any")
+  public func systemCapabilities(
+    guestPhysicalBits: UInt8, asidBits: UInt8
+  ) -> ArmGuestSystemCapabilities? {
+    guard let features = systemStateFeatures else { return nil }
+    return ArmGuestSystemCapabilities(
+      guestPhysicalBits: guestPhysicalBits, asidBits: asidBits, features: features)
+  }
 }
 
 /// Machine-wide aarch64 evidence needed before a coherent CPU feature word

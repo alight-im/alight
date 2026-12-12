@@ -661,6 +661,31 @@ canonically ordered. Caller memory overlapping any control word or slot is
 refused as malformed, so a peer-controlled alias cannot mutate queue
 evidence while it is copied. Tests: `KMetalUserRingTests`.
 
+`KMetalUserQueueClient` and `KMetalUserQueueDevice` compose the two endpoint
+pairs into one serialized lane. The client half raises its doorbell hook only
+after a command position is release-published; a full valid command ring is
+definite non-submission and raises no edge. The device half consumes a
+command only when one fixed completion-ownership record can carry its exact
+terminal evidence: completion bytes are copied into private storage before
+publication, full completion-ring space is honest retained backpressure in
+FIFO evidence order, and the interrupt hook runs only after at least one
+completion position is published. Active commands, retained completions and
+reset/quarantine drain leases are generation-tagged exactly-once ownership
+records. Live work completes normally; a non-live lane can transfer accepted
+commands and retained receipts for drain. `takeUnconsumedCommandForDrain`
+closes the remaining ownership gap for a valid command still published in
+the command ring when the lane stops: after older active and retained
+ownership has drained, the ring consumer position advances exactly once,
+the private command copy moves under a drain token, and positive transport
+drain is impossible until that lease finishes. Ordinary `quarantine()` is
+conservative and treats shared ring bytes as no longer proving publication;
+`quarantinePreservingCommandRingEvidence()` is the narrower conviction
+for an external fault such as doorbell misuse while the endpoint's transport
+evidence remains intact, and it is what permits seizure. Corruption observed
+during seizure latches transport loss rather than inventing ownership from
+bytes a peer may rewrite. Tests: `KMetalUserQueueLaneTests` and
+`KMetalUserQueueLaneScaleBenchmarkTests`.
+
 ## Queue timeline waits and signals
 
 A presentation queue is serial, and Tarwin.md section 22.9 rule 1 lets a
@@ -722,18 +747,35 @@ composition boundary for that drain.
 `KMetalDriverEventFenceTable` is the fixed parallel export binding that
 makes such an event the Tarwin fence of section 22.2. Its slots are parallel
 to the event table's, so binding and publication are direct generation-checked
-operations. One event generation has at most one fence: additional client
-handles are rights-reduced duplicates of that kernel object, never independent
-timelines. Binding pins the event before invoking the composition's factory,
+operations. The stored fence value is explicitly copyable: a noncopyable
+platform fence is adapted behind a copyable handle-plus-gate value rather than
+making fixed export storage depend on move-only destruction behavior. One event
+generation has at most one fence: additional client handles are rights-reduced
+duplicates of that kernel object, never independent timelines. A repeated bind
+of that exact generation remains the duplicate-export answer even after the
+event closes and even after positive drain has closed the driver handle:
+neither close nor unbinding can manufacture a second timeline for the same
+event generation, while a later generation of the same slot binds normally.
+Binding pins the event before invoking the composition's factory,
 which constructs the driver-owned fence at the event's exact current value;
 factory refusal rolls back the pin with no publication. Publication is only
 of a value the event has already reached, duplicate or backward publication
 is the same successful no-op as the event's monotonic rule, and a fence
-refusal is terminal for the binding. Unbinding is positive drain evidence,
-not client teardown convenience: the object must be closed, every use except
-the export pin must be gone, and the fence must hold the final value or be
-lost. Only then may the driver's signaling handle close and the event pin
-end. Tests: `KMetalDriverEventTableTests` and
+refusal is terminal for the binding. One combined signal publishes the fence
+after the event value itself and before the first listener notification of
+that value, so no listener can observe the driver timeline advanced while
+its exported fence still necessarily shows the preceding value. Queue and
+device-completion paths may present the opaque timeline identity directly;
+it is still resolved as the same generation-tagged ticket, never trusted as
+index evidence. Device-slot revocation is positive terminal loss evidence:
+after the kernel fence composition has disconnected that owner and woken
+the fence's waiters with device loss, the export binding records the loss
+without inventing a final event value or attempting another signal.
+Unbinding is positive drain evidence, not client teardown convenience: the
+object must be closed, every use except the export pin must be gone, and
+the fence must hold the final value or be lost. Only then may the driver's
+signaling handle close and the event pin end. Tests:
+`KMetalDriverEventTableTests` and
 `KMetalDriverEventFenceTableTests`, the event-backed execution test in
 `KMetalExecutionTests` and the event-backed presentation tests in
 `KMetalTimelineOperationTests`.

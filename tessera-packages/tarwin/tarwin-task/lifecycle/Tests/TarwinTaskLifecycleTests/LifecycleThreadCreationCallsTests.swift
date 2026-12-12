@@ -207,6 +207,20 @@ final class LifecycleThreadCreationCallsTests: XCTestCase {
     }
   }
 
+  func testThreadStartMalformedScalarWidthIsRefusedBeforeDelegation() {
+    for input in [[], [77, 77]] as [[UInt64]] {
+      let base = CanonicalThreadCreationContext(selfAddress: CanonicalCreationGeometry.controlBlock)
+      var calls = LifecycleThreadCreationCalls(context: base)
+
+      let result = input.withUnsafeBufferPointer { buffer in
+        calls.invoke(number: TarwinCall.threadStart, words: buffer)
+      }
+
+      XCTAssertEqual(result.code, 1)
+      XCTAssertTrue(base.starts.isEmpty)
+    }
+  }
+
   func testArgumentCountsAndWrongShapesFailClosed() {
     let base = CanonicalThreadCreationContext(selfAddress: CanonicalCreationGeometry.controlBlock)
     var calls = LifecycleThreadCreationCalls(context: base)

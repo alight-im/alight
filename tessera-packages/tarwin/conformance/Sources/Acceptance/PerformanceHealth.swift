@@ -48,7 +48,9 @@ struct PerformanceHealth: Equatable {
         && networkLinkBitsPerSecond == performance100GbELineRateBitsPerSecond
       : networkFlows == nil && networkLinkBitsPerSecond == nil
     return machineProcessors >= 1 && machineProcessors <= referenceMaximumLogicalCPUs
-      && measurementCores >= 1 && measurementCores <= machineProcessors && networkValid
+      && measurementCores >= 1 && measurementCores <= machineProcessors
+      && (performanceExactMeasurementCores(key).map({ measurementCores == $0 }) ?? true)
+      && networkValid
       && samples >= performanceMinimumSamples(key) && independent && isolated && rawComplete
       && statistic == performanceStatistic(key) && compilerPairConsistent
       && (!performanceCompilerBound(key) || compilerBound)
@@ -58,15 +60,43 @@ struct PerformanceHealth: Equatable {
 
 /// The statistic §34.2 requires a budget's per-trial value to represent.
 /// Interactive and deadline targets are percentile-under-load measurements;
-/// averaging or repeating an idle measurement cannot satisfy them.
+/// averaging or repeating an idle measurement cannot satisfy them. The probe
+/// overhead target is the same isolated exact per-hit difference of best
+/// round totals the on-target probe case measures: seven interleaved
+/// repetitions of 4,096 unarmed-control and armed hook hits, so a single
+/// interrupted or emulator-disturbed repetition cannot erase the measurement
+/// while the hit population stays large enough to expose fixed hook cost.
 func performanceStatistic(_ key: String) -> String {
   switch key {
   case "interactive.wake-p99-us": return "p99-under-load"
   case "deadline.release-p999-us": return "p999-under-load"
   case "switch.same-process-us", "switch.cross-process-us": return "measurement-under-load"
   case performanceOneFlowLineRateKey: return "one-flow-line-rate"
+  case "probe.trivial-ns": return probeTrivialOverheadStatistic
   default: return "measurement"
   }
+}
+
+/// The sealed statistic name and repetition population of the trivial-probe
+/// measurement. The spellings are numeric because they are the experiment,
+/// not a documentation example: a row made from one long run, an arithmetic
+/// mean, or a different repetition shape is measuring another statistic. The
+/// sample count is repetitions because the clock is read around one complete
+/// 4,096-hit round, not around every hit; the round population itself is part
+/// of the sealed statistic rather than a batch size an adapter may choose.
+let probeTrivialOverheadStatistic =
+  "exact-per-hit-difference-of-best-armed-and-unarmed-7x4096-hit-rounds"
+let probeTrivialOverheadMinimumSamples: UInt64 = 7
+/// Hook-hit overhead is a per-CPU measurement: normalizing or averaging it
+/// over a wider processor population measures a different experiment.
+let probeTrivialOverheadMeasurementCores: UInt64 = 1
+
+/// Budgets whose measurement width is part of the experiment rather than an
+/// adapter choice. The value is exact, unlike the one-flow network target's
+/// ceiling: a wider or narrower measurement is a different experiment even
+/// when every other health row is consistent.
+func performanceExactMeasurementCores(_ key: String) -> UInt64? {
+  key == "probe.trivial-ns" ? probeTrivialOverheadMeasurementCores : nil
 }
 
 /// The §21.6 one-flow line-rate target is an absolute network measurement,
@@ -80,12 +110,15 @@ let performanceOneFlowLineRateMaximumCores: UInt64 = 4
 /// The least sample population from which the statistic of one trial can be
 /// what it claims to be. A 99th percentile cannot be measured from fewer
 /// than one hundred independent observations, nor a 99.9th percentile from
-/// fewer than one thousand; reporting one anyway is a method failure even
-/// when its number meets the budget.
+/// fewer than one thousand. The probe statistic names its hit-round shape
+/// exactly, so its minimum is the seven repetition observations that shape
+/// contains. Reporting fewer anyway is a method failure even when
+/// its number meets the budget.
 func performanceMinimumSamples(_ key: String) -> UInt64 {
   switch performanceStatistic(key) {
   case "p99-under-load": return 100
   case "p999-under-load": return 1_000
+  case probeTrivialOverheadStatistic: return probeTrivialOverheadMinimumSamples
   default: return 1
   }
 }
@@ -136,6 +169,9 @@ func performanceEvidenceRow(_ budget: Budget) -> String {
       "network-flows-1", "network-link-bits-per-second-100000000000",
       "maximum-measurement-cores-" + String(performanceOneFlowLineRateMaximumCores),
     ]
+  }
+  if let exactCores = performanceExactMeasurementCores(budget.name) {
+    fields += ["exact-measurement-cores-" + String(exactCores)]
   }
   return fields.joined(separator: "\t")
 }
@@ -239,7 +275,7 @@ func performanceHealth(
     compilerOptions == "-" || lowerHexDigest(compilerOptions),
     let statistic = singles["statistic"],
     ["measurement", "p99-under-load", "p999-under-load", "measurement-under-load",
-     "one-flow-line-rate"].contains(statistic),
+     "one-flow-line-rate", probeTrivialOverheadStatistic].contains(statistic),
     singles["unit"] == unit,
     let samples = singles["samples"].flatMap(performanceDecimal),
     let independentText = singles["independent"], independentText == "yes" || independentText == "no",

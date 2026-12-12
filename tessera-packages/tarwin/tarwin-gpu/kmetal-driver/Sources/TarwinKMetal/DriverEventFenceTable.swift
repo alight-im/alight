@@ -1,8 +1,12 @@
 /// Caller-owned storage of the one Tarwin-fence export binding a driver event
 /// can have. The slot is parallel to the event table's slot of the same
 /// index; `eventRaw` repeats the exact generation-tagged ticket so a retired
-/// event's binding can never become authority over a replacement object.
-public struct KMetalDriverEventFenceSlot<Fence: KMetalEventFence> {
+/// event's binding can never become authority over a replacement object. The
+/// ticket remains after the binding closes, because export is a fact of the
+/// whole event generation rather than only of the live driver handle: closing
+/// and draining one export never makes a second export of that same event a
+/// first export.
+public struct KMetalDriverEventFenceSlot<Fence: KMetalEventFence & Copyable> {
   internal var live = false
   internal var eventRaw: UInt64 = 0
   internal var signaled: UInt64 = 0
@@ -28,6 +32,8 @@ public enum KMetalDriverEventFenceBind: Equatable {
   case closedEvent
   /// This exact event generation already has its one fence binding. Further
   /// client handles are duplications of that fence, not second timelines.
+  /// This answer is generation-exact and therefore also applies when the
+  /// event has since closed: a repeated bind is never a first export.
   case alreadyExported
   /// The event's fixed use count is exhausted, so even the export pin could
   /// not be admitted. No fence factory ran and no binding state changed.
@@ -105,11 +111,13 @@ public struct KMetalDriverEventFenceState: Equatable {
 /// exported wait from missing the final advancement of work admitted before
 /// the event closed.
 ///
-/// `Fence` is intentionally copyable value storage: the canonical Tarwin
-/// fence wrapper is a copyable handle-plus-gate value. A family with a
-/// noncopyable platform fence adapts it behind such a value rather than
-/// making fixed object storage depend on move-only destruction behavior.
-public struct KMetalDriverEventFenceTable<Fence: KMetalEventFence>: ~Copyable {
+/// `Fence` is intentionally copyable value storage, and the generic constraint
+/// states that requirement rather than letting fixed storage fail with an
+/// indirect copyability diagnostic: the canonical Tarwin fence wrapper is a
+/// copyable handle-plus-gate value. A family with a noncopyable platform fence
+/// adapts it behind such a value rather than making fixed object storage depend
+/// on move-only destruction behavior.
+public struct KMetalDriverEventFenceTable<Fence: KMetalEventFence & Copyable>: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<KMetalDriverEventFenceSlot<Fence>>
   /// Live export bindings, including lost bindings not yet positively closed.
   public private(set) var count = 0
@@ -150,8 +158,13 @@ public struct KMetalDriverEventFenceTable<Fence: KMetalEventFence>: ~Copyable {
     guard let eventIndex = events.eventIndex(of: event.raw), eventIndex < slots.count
     else { return .unknownEvent }
     guard let state = events.state(of: event) else { return .unknownEvent }
+    // The exact-generation answer wins over admission state: once this
+    // object generation has its one fence, a repeated bind is a duplicate
+    // export attempt even if the event has since closed. It must not be
+    // mistaken for a first export refused by close, and it never runs the
+    // factory.
+    if slots[eventIndex].eventRaw == event.raw { return .alreadyExported }
     if state.closed { return .closedEvent }
-    if slots[eventIndex].live { return .alreadyExported }
     // Closed and unknown events were excluded above; in this exact path a
     // refused pin can only be exhaustion of the event's fixed use count.
     guard events.beginUse(event) else { return .eventUseLimit }
@@ -235,6 +248,16 @@ public struct KMetalDriverEventFenceTable<Fence: KMetalEventFence>: ~Copyable {
     return Self.publishReached(slots: slots, index: index, value: value)
   }
 
+  /// Publish directly from the opaque timeline identity carried by a device
+  /// completion or queue operation. As with the combined signal below, the
+  /// generation-tagged identity is resolved rather than trusted.
+  public mutating func publish(
+    timelineIdentity identity: UInt64, value: UInt64,
+    events: borrowing KMetalDriverEventTable
+  ) -> KMetalDriverEventFencePublication {
+    publish(KMetalDriverEvent(raw: identity), value: value, events: events)
+  }
+
   /// Signal the paired event and, when that signal advanced it, publish the
   /// same advancement to its export binding. The fence edge runs after the
   /// event value is published but before the first listener notification of
@@ -270,6 +293,49 @@ public struct KMetalDriverEventFenceTable<Fence: KMetalEventFence>: ~Copyable {
     return KMetalDriverEventFenceSignal(event: eventSignal, fence: publication)
   }
 
+  /// Signal directly from the opaque timeline identity carried by a queue
+  /// operation. The identity is the same generation-tagged ticket bits, so
+  /// resolving it here adds no authority: a stale or unknown identity is
+  /// refused by the paired event table exactly as a stale event value is.
+  public mutating func signal(
+    timelineIdentity identity: UInt64, value: UInt64,
+    events: inout KMetalDriverEventTable,
+    fire: (KMetalEventNotification) -> Void
+  ) -> KMetalDriverEventFenceSignal {
+    signal(KMetalDriverEvent(raw: identity), value: value, events: &events, fire: fire)
+  }
+
+  /// Mark this exact export binding terminally lost because its device slot
+  /// was revoked or removed. The caller runs this only after the kernel fence
+  /// composition has positively disconnected the device owner: that operation,
+  /// not this table, wakes the fence's waiters with device loss and refuses
+  /// later fence calls. No final event value is fabricated and no signal is
+  /// attempted. The mark is what lets normal drain close the driver handle
+  /// when removal means the final value can never be positively accepted.
+  ///
+  /// False means the ticket is stale or has no live export. Repeating the
+  /// operation for the same live lost binding is true and changes nothing:
+  /// terminal loss is a state, not another fence edge.
+  @discardableResult
+  public mutating func disconnect(
+    _ event: KMetalDriverEvent, events: borrowing KMetalDriverEventTable
+  ) -> Bool {
+    guard let index = index(of: event, events: events) else { return false }
+    slots[index].lost = true
+    return true
+  }
+
+  /// Record positive device loss directly from the opaque timeline identity
+  /// carried by recovery and queue-drain evidence. Resolution remains the
+  /// same generation-tagged ticket check; no index or stale generation gains
+  /// authority from the identity bits alone.
+  @discardableResult
+  public mutating func disconnect(
+    timelineIdentity identity: UInt64, events: borrowing KMetalDriverEventTable
+  ) -> Bool {
+    disconnect(KMetalDriverEvent(raw: identity), events: events)
+  }
+
   /// End this exact export binding after the event's final value is already
   /// visible through the fence (or the fence is terminally lost). `close`
   /// performs the composition's positive close of the driver-owned fence
@@ -294,7 +360,14 @@ public struct KMetalDriverEventFenceTable<Fence: KMetalEventFence>: ~Copyable {
       slots[index].fence != nil
     else { return false }
     if close(&slots[index].fence!) {
+      let exportedRaw = slots[index].eventRaw
       slots[index] = KMetalDriverEventFenceSlot<Fence>()
+      // Positive close ends the driver handle and its publication state, not
+      // the generation fact that this event was exported. Keeping the exact
+      // ticket here costs nothing and lets a replacement generation bind
+      // normally while the still-live closed generation can never gain a
+      // second kernel timeline.
+      slots[index].eventRaw = exportedRaw
       count -= 1
       // The pin was taken before publication and the exact live object is
       // still resolved above, so this end is the matching exactly-once use.

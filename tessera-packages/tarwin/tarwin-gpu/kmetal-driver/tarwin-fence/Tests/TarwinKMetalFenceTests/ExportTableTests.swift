@@ -179,16 +179,21 @@ final class KMetalDriverEventExportTableTests: XCTestCase {
         guard case .registered = events.notify(event, target: 5)
         else { return XCTFail("listener registration failed") }
         var fenceValuesAtListener: [UInt64] = []
-        let signaled = exports.signal(event, value: 5, events: &events, fire: { notification in
-          XCTAssertEqual(notification.value, 5)
-          fenceValuesAtListener.append(timelines[0].value)
-        })
+        let signaled = exports.signal(
+          timelineIdentity: event.timelineIdentity, value: 5, events: &events,
+          fire: { notification in
+            XCTAssertEqual(notification.value, 5)
+            fenceValuesAtListener.append(timelines[0].value)
+          })
         XCTAssertEqual(signaled.event, .advanced)
         XCTAssertEqual(signaled.fence, .advanced)
         XCTAssertEqual(timelines[0].value, 5)
         XCTAssertEqual(fenceValuesAtListener, [5])
         XCTAssertNoThrow(try clientTessera.fenceWait(client, value: 5))
-        XCTAssertEqual(exports.publish(event, value: 5, events: events), .alreadyReached)
+        XCTAssertEqual(
+          exports.publish(
+            timelineIdentity: event.timelineIdentity, value: 5, events: events),
+          .alreadyReached)
         XCTAssertEqual(exports.publish(event, value: 6, events: events), .unreachedValue)
         XCTAssertEqual(timelines[0].value, 5)
 
@@ -215,6 +220,51 @@ final class KMetalDriverEventExportTableTests: XCTestCase {
         XCTAssertEqual(events.state(of: event)?.uses, 0)
         XCTAssertEqual(exports.count, 0)
         XCTAssertNoThrow(try clientTessera.fenceWait(client, value: 5))
+
+        // Closing the driver's handle does not make a second export of this
+        // same closed event generation a first export. No kernel fence-create
+        // call runs behind the duplicates already issued.
+        XCTAssertEqual(exports.bind(event, events: &events, makeFence: makeFence), .alreadyExported)
+        XCTAssertEqual(timelines.count, 1)
+        XCTAssertEqual(timelines[0].made.count, 1)
+        XCTAssertTrue(events.retire(event, drained: { true }))
+      }
+    }
+  }
+
+  func testKernelDeviceSlotLossAllowsExportDrainWithoutAFinalSignal() {
+    for isa in [CallISA.aarch64, .x64, .rv64] {
+      withExports(isa) { events, exports, _ in
+        guard let event = events.create() else { return XCTFail() }
+        var timelines: [ExportTimeline] = []
+        let makeFence: (UInt64) -> ExportFence? = { initial in
+          let timeline = ExportTimeline()
+          timelines.append(timeline)
+          return try? KMetalTarwinFence(
+            tessera: exportTessera(timeline, isa), slot: Handle(raw: 0x71),
+            memory: Handle(raw: 0x72), offset: 16, initialValue: initial)
+        }
+        XCTAssertEqual(exports.bind(event, events: &events, makeFence: makeFence), .bound)
+
+        // The event advances through a device-completion path whose export
+        // publication has not yet run, then the device slot is revoked before
+        // that completion can finish. An initial value of zero is already a
+        // reached final value, so the advancement is necessary to test loss
+        // rather than ordinary positive drain.
+        XCTAssertEqual(events.signal(event, value: 3, fire: { _ in }), .advanced)
+        XCTAssertTrue(events.close(event))
+        XCTAssertFalse(exports.unbind(event, events: &events, close: {
+          (try? $0.close()) != nil
+        }))
+        timelines[0].lost = true
+        XCTAssertTrue(
+          exports.disconnect(timelineIdentity: event.timelineIdentity, events: events))
+        XCTAssertEqual(events.signaledValue(of: event), 3)
+        XCTAssertEqual(timelines[0].value, 0, "loss fabricated a positive fence signal")
+        XCTAssertTrue(exports.unbind(event, events: &events, close: {
+          (try? $0.close()) != nil
+        }))
+        XCTAssertEqual(events.state(of: event)?.uses, 0)
         XCTAssertTrue(events.retire(event, drained: { true }))
       }
     }

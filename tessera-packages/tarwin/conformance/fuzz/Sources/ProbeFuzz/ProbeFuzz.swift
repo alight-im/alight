@@ -14,9 +14,10 @@ import TarwinProbe
 ///   5  a ring map whose consumer cursor and producer cursor are hostile
 ///   6  hook hits that return arbitrary verdict words and instruction counts
 ///   7  packet reads, image text extents and the cost algebra
+///   8  instruction-meter evidence under sparse and duplicate CPU records
 public enum ProbeFuzz: FuzzTarget {
   public static let name = "probe"
-  public static let surface = "probe-image-attach-helpers"
+  public static let surface = "probe-image-attach-helpers-meters"
   public static let maximumInputBytes = 384
   public static let failureVocabulary = [
     "manifest-over-instruction-limit", "manifest-map-over-capacity", "manifest-wrong-target",
@@ -41,16 +42,18 @@ public enum ProbeFuzz: FuzzTarget {
     "hit-entered-wrong-context", "hit-result-differs", "filter-decision-differs",
     "context-exposes-extra-lanes", "packet-read-differs", "packet-read-outside-packet",
     "extent-differs", "cost-undercounts", "cost-differs",
+    "meter-install-refused", "meter-record-differs", "meter-cpu-evidence-differs",
+    "meter-population-admission-differs", "meter-source-admission-differs", "meter-read-gate-differs",
   ]
 
   public static func seeds() -> [[UInt8]] {
     manifestSeeds() + imageSeeds() + attachSeeds() + elementSeeds() + hashSeeds() + ringSeeds()
-      + hitSeeds() + boundSeeds()
+      + hitSeeds() + boundSeeds() + meterSeeds()
   }
 
   public static func evaluate(_ input: [UInt8]) -> FuzzEvaluation {
     var bytes = FuzzBytes(input)
-    switch bytes.u8() % 8 {
+    switch bytes.u8() % 9 {
     case 0: return manifest(&bytes)
     case 1: return image(&bytes)
     case 2: return attach(&bytes)
@@ -58,7 +61,8 @@ public enum ProbeFuzz: FuzzTarget {
     case 4: return hash(&bytes)
     case 5: return ring(&bytes)
     case 6: return hits(&bytes)
-    default: return bounds(&bytes)
+    case 7: return bounds(&bytes)
+    default: return instructionMeters(&bytes)
     }
   }
 

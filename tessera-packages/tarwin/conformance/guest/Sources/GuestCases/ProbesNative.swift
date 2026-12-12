@@ -2475,6 +2475,13 @@ private func signedNative(_ checks: inout Observations) {
     checks.fail("the exact per-CPU instruction-meter evidence is armed")
     return
   }
+  checks.expect(
+    integrationFixture.meters.pointee.armed(cpus: kernelCpus)
+      && !integrationFixture.meters.pointee.armed(cpus: 0)
+      && !integrationFixture.meters.pointee.armed(cpus: 1)
+      && !integrationFixture.meters.pointee.armed(cpus: kernelCpus - 1)
+      && !integrationFixture.meters.pointee.armed(cpus: kernelCpus + 1),
+    "completed instruction-meter evidence admits only the exact CPU population")
 
   // The positive hit runs through VerifiedProbeKernelIntegration.meteredHit:
   // exact evidence identity, constant-time admission, first-sample reuse,

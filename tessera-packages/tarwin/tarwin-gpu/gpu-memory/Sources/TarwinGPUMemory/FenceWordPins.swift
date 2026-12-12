@@ -100,8 +100,10 @@ public struct FenceWordPins: @unchecked Sendable {
   /// Refused as `invalid`: an offset that is not a multiple of eight or does
   /// not lie in the object, an object that is not bound, cannot be written
   /// (sealed, or a read-only view), or is device or firmware memory, and a
-  /// page whose frame belongs to a file's pager. Refused as `exhausted`: no
-  /// free pin, or the page cannot be made resident now.
+  /// page whose frame belongs to a file's pager. A shared window is judged by
+  /// the backing object it writes through to, so the window cannot launder
+  /// file-backed, firmware or device memory into a fence. Refused as
+  /// `exhausted`: no free pin, or the page cannot be made resident now.
   // Invariant: `slots`, `index` and `frames` are what the initializer was
   // promised. A slot taken from the free list is the worker's alone until
   // its token is returned; the address formed is inside the frame the
@@ -112,8 +114,9 @@ public struct FenceWordPins: @unchecked Sendable {
     let pageBytes = UInt64(memory.objects.pageSize)
     guard offset & 7 == 0, let object = memory.object(forKoid: koid),
       let info = memory.objects.info(object), offset / pageBytes < UInt64(info.pages),
-      memory.objects.physicalUse(object) == nil, !memory.objects.isDeviceMemory(object),
-      !memory.objects.namesFile(object)
+      let backing = memory.objects.cachePolicyDomain(object)?.object,
+      memory.objects.physicalUse(backing) == nil, !memory.objects.isDeviceMemory(object),
+      !memory.objects.namesFile(backing)
     else { return .refused(Self.invalid) }
     let page = Int(offset / pageBytes)
     guard memory.objects.permitsWriting(object, pageRange: page..<page + 1) else {

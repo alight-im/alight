@@ -962,14 +962,138 @@ public enum ProbeVerifiedAdmissionFuzz: FuzzTarget {
     return evaluation
   }
 
+  /// Exercise the detached-pair admission form the production kernel attach
+  /// path uses (PR-100): `KernelProbeContext` copies the wire into one pinned
+  /// slot but hands admission two independent extents, the image half and the
+  /// signature half, through `admitVerifiedProbeImage`. Unlike the wire form,
+  /// the two extents do not share one delimiter, so their lengths are
+  /// independent attacker-influenced facts: the signature may be short, long
+  /// or exactly sized while the image is empty, oversized, truncated, extended
+  /// or one of the correctly signed variants, and either half may be exchanged
+  /// for the matching half of another signed image. Every combination is
+  /// judged against the verifier and canonical-image contracts: length shape
+  /// failures are malformed input before cryptography, authentic bytes of one
+  /// image paired with the signature of another are a signature failure, and
+  /// only the exact signed pair admits.
+  static func pairSurface(_ bytes: inout FuzzBytes) -> FuzzEvaluation {
+    var evaluation = FuzzEvaluation(outcome: "pair")
+    guard let fixture = probeVerifiedAdmissionFixture else {
+      evaluation.fail("verified-admission-fixture-invalid")
+      return evaluation
+    }
+
+    let signatureCount = Int(ProbeDeviceSignatureLayout.bytes)
+    let exactSignature = Array(fixture.wire[fixture.image.count...])
+    var image = fixture.image
+    var signature = exactSignature
+    var expected = ProbeAdmissionOutcomeName.admitted
+
+    let mode = bytes.u8() % 8
+    // The workspace exactness boundary is part of admission: an image whose
+    // length is exactly the verifier's maximum remains admissible, because
+    // residency is a byte comparison rather than a padded allocation class.
+    let tightWorkspace = bytes.u8() & 1 == 1
+    switch mode {
+    case 0:
+      // The exact detached pair admits, as the resident kernel copy does.
+      break
+    case 1:
+      // A detached signature shorter than the hybrid layout is malformed
+      // input, never a truncated wire artifact.
+      let drop = 1 + Int(bytes.u8()) % signatureCount
+      signature = Array(signature.prefix(signatureCount - drop))
+      expected = ProbeAdmissionOutcomeName.malformedWire
+    case 2:
+      // So is one extended beyond it: length exactness is part of the
+      // detachedSignature contract rather than a trailing-byte tolerance.
+      signature += [UInt8](repeating: bytes.u8(), count: 1 + Int(bytes.u8() % 16))
+      expected = ProbeAdmissionOutcomeName.malformedWire
+    case 3:
+      // An empty image half is malformed input before the signature is
+      // consulted; a nonempty truncated image no longer matches the input the
+      // signature covers because the canonical signing input embeds the exact
+      // image length.
+      let length = Int(bytes.u16()) % (fixture.image.count + 1)
+      image = Array(image.prefix(length))
+      expected = length == 0
+        ? ProbeAdmissionOutcomeName.malformedWire
+        : length == fixture.image.count
+          ? ProbeAdmissionOutcomeName.admitted : ProbeAdmissionOutcomeName.signatureInvalid
+    case 4:
+      // Extra bytes inside the image extent are part of the authenticated
+      // input, so the exact signature of the unextended image must fail even
+      // when the extension is zero-valued.
+      image += [UInt8](repeating: 0, count: 1 + Int(bytes.u8() % 16))
+      expected = ProbeAdmissionOutcomeName.signatureInvalid
+    case 5:
+      // Pairing the valid image with another signed variant's exact signature,
+      // or a variant image with the valid signature, mixes two authentic
+      // artifacts. Authentication is over one byte string, so every mixture
+      // fails as a signature rather than admitting either half's evidence.
+      // Variants are distinct images, and the valid image is index zero.
+      let other = 1 + Int(bytes.u8()) % (fixture.variants.count - 1)
+      if bytes.u8() & 1 == 0 {
+        signature = Array(fixture.variants[other].wire[fixture.variants[other].image.count...])
+      } else {
+        image = fixture.variants[other].image
+      }
+      expected = ProbeAdmissionOutcomeName.signatureInvalid
+    case 6:
+      // An image half larger than the verifier's fixed workspace is malformed
+      // input however its bytes are signed; padding with zeroes keeps the
+      // original signature authentic for a smaller image yet irrelevant here.
+      let maximumImageBytes: UInt64 = 8192
+      if image.count <= Int(maximumImageBytes) {
+        image += [UInt8](
+          repeating: 0, count: Int(maximumImageBytes) + 1 - image.count)
+      }
+      expected = ProbeAdmissionOutcomeName.malformedWire
+    default:
+      // Any post-signing change inside the signature half, including one in
+      // the ML-DSA part, fails authentication; a zero XOR is no change.
+      let at = Int(bytes.u16()) % signatureCount
+      let change = bytes.u8()
+      signature[at] ^= change
+      expected = change == 0
+        ? ProbeAdmissionOutcomeName.admitted : ProbeAdmissionOutcomeName.signatureInvalid
+    }
+
+    // Tight sizing is an exact-fit admission probe, so it applies only where
+    // the exact pair is presented; sizing the workspace to a mutated or
+    // oversized image would measure the mutation rather than the boundary.
+    let maximumImageBytes: UInt64 = tightWorkspace && mode == 0 ? UInt64(image.count) : 8192
+    var admission: ProbeWireAdmission?
+    image.withUnsafeBytes { imageBuffer in
+      signature.withUnsafeBytes { signatureBuffer in
+        admission = withAdmissionVerifier(
+          fixture.keys, admissionTrain: fixture.train,
+          maximumImageBytes: maximumImageBytes
+        ) { verifier in
+          admitVerifiedProbeImage(
+            image: imageBuffer, signature: signatureBuffer, verifier: verifier,
+            architecture: .x64, hardening: fixture.hardening, train: fixture.train)
+        }
+      }
+    }
+    requireAdmission(&evaluation, admission, expected: expected)
+    evaluation.edge("pair:mode:\(mode)")
+    if expected == ProbeAdmissionOutcomeName.admitted {
+      checkAdmittedImage(&evaluation, admission: admission, fixture: fixture)
+    }
+    evaluation.outcome = "pair:\(probeAdmissionKind(admission ?? .malformedWire))"
+    evaluation.edge("outcome:\(evaluation.outcome)")
+    return evaluation
+  }
+
   public static func evaluate(_ input: [UInt8]) -> FuzzEvaluation {
     var bytes = FuzzBytes(input)
-    switch bytes.u8() % 5 {
+    switch bytes.u8() % 6 {
     case 0: return wireSurface(&bytes)
     case 1: return trustSurface(&bytes)
     case 2: return signedVariantSurface(&bytes)
     case 3: return storageSurface(&bytes)
-    default: return busySurface(&bytes)
+    case 4: return busySurface(&bytes)
+    default: return pairSurface(&bytes)
     }
   }
 
@@ -1012,6 +1136,24 @@ public enum ProbeVerifiedAdmissionFuzz: FuzzTarget {
     // Busy workspace occupancy: raw and attach-wire second surfaces, each
     // with local and foreign device-key evidence, then released reuse.
     for selector in 0..<4 as Range<UInt8> { out.append([4, selector]) }
+    // Detached pair: the exact pair, short and long signature halves, empty
+    // and truncated images, zero-extended images, both mixture directions,
+    // an oversized image half and one-bit signature damage.
+    out.append([5, 0])
+    out.append([5, 0, 1])
+    out.append([5, 1, 0, 0])
+    out.append([5, 1, 0, 0xff])
+    out.append([5, 2, 0, 0xaa, 0])
+    out.append([5, 3, 0, 0, 0])
+    out.append([5, 3, 0, 0x10, 0])
+    out.append([5, 3, 0, 0xff, 0xff])
+    out.append([5, 4, 0, 0])
+    out.append([5, 5, 0, 0, 0])
+    out.append([5, 5, 0, 0, 1])
+    out.append([5, 5, 0, 4, 0])
+    out.append([5, 6])
+    out.append([5, 7, 0, 0, 0, 1])
+    out.append([5, 7, 0, 0xff, 0xff, 0x80])
     return out
   }
 }

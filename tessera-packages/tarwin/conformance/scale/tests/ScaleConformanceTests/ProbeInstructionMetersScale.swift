@@ -80,9 +80,14 @@ func scaleProbeCurrentFrame() -> UnsafeMutableRawPointer? { nil }
   let outOfPopulationArmed = meters.pointee.armed(cpu: cpus)
   let overPopulationArmed = meters.pointee.armed(cpus: cpus + 1)
   let emptyPopulationArmed = meters.pointee.armed(cpus: 0)
+  let smallerPopulationArmed = meters.pointee.armed(cpus: cpus - 1)
   #expect(!outOfPopulationArmed)
   #expect(!overPopulationArmed)
   #expect(!emptyPopulationArmed)
+  // Even with every bit in the exact population armed, a smaller population
+  // is not admission evidence: the constant monotone count is authoritative
+  // only for the population the bitset represents exactly.
+  #expect(!smallerPopulationArmed)
 }
 
 @Test func concurrentMaximumProbeInstructionMeterRecordingAdmitsEachCpuExactlyOnce() {

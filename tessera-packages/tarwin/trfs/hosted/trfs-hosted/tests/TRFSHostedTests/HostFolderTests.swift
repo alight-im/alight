@@ -273,6 +273,37 @@ final class HostFolderTests: XCTestCase {
     #endif
   }
 
+  /// Dirty proof is inode-keyed, not node-keyed. If an outside writer
+  /// replaces the path between two writes through one volume node, the server
+  /// has mutated two different inodes before the first volume sync. Retaining
+  /// only the newer descriptor would drop durability evidence for the first
+  /// write even though the old inode is still pinned by that descriptor.
+  func testDirtyProofSurvivesOutsideReplacementBeforeSecondWrite() throws {
+    let f = id(call(.create, 1, offset: 1, input: Array("twice".utf8), out: 8).1)
+    func write(_ text: String) {
+      shares.input = Array(text.utf8)
+      let record = FsRecord(
+        op: .write, id: nextID, node: f, other: 0, offset: 0, input: 1, output: 0,
+        inputBytes: UInt32(text.utf8.count), outputBytes: 0)
+      nextID += 1
+      XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
+    }
+    write("first")
+    #if os(macOS)
+    XCTAssertEqual(v.syncProofDescriptors, 2)
+    #endif
+    XCTAssertEqual(unlink(dir + "/twice"), 0)
+    writeFile(dir + "/twice", "outside")
+    write("second")
+    #if os(macOS)
+    XCTAssertEqual(v.syncProofDescriptors, 3)
+    #endif
+    XCTAssertEqual(call(.sync, 1).0, .ok)
+    #if os(macOS)
+    XCTAssertEqual(v.syncProofDescriptors, 0)
+    #endif
+  }
+
   func testCreateWriteRenameRemove() throws {
     let (s, b) = call(.create, 1, offset: 2, input: Array("new".utf8), out: 8)
     XCTAssertEqual(s, .ok)
@@ -498,6 +529,37 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(call(.remove, 1, input: Array("moved".utf8)).0, .ok)
     XCTAssertEqual(call(.remove, 1, input: Array("second".utf8)).0, .ok)
     _ = sub
+  }
+
+  /// POSIX rename of two names that already hard-link one inode is a
+  /// successful no-op, never evidence that the source displaced the
+  /// destination. The volume's path table must therefore keep both exact
+  /// node identities; treating the answer as a move would first forget the
+  /// destination path and strand every capability that still names the file.
+  func testRenameBetweenHardLinksIsASuccessfulNoop() throws {
+    let docs = try XCTUnwrap(lookup(1, "docs"))
+    let file = try XCTUnwrap(lookup(docs, "a.txt"))
+    let sameName = Array("a.txt".utf8) + [0] + Array("a.txt".utf8)
+    XCTAssertEqual(call(.rename, docs, other: docs, offset: 2, input: sameName).0, .ok)
+    XCTAssertEqual(lookup(docs, "a.txt"), file, "same-name replace kept the live node")
+    XCTAssertEqual(call(.read, file, out: 8).1, Array("alpha".utf8))
+
+    XCTAssertEqual(call(.link, file, other: docs, input: Array("copy.txt".utf8)).0, .ok)
+    let copy = try XCTUnwrap(lookup(docs, "copy.txt"))
+    let pair = Array("a.txt".utf8) + [0] + Array("copy.txt".utf8)
+    XCTAssertEqual(call(.rename, docs, other: docs, offset: 1, input: pair).0, .exists)
+    XCTAssertEqual(call(.rename, docs, other: docs, offset: 2, input: pair).0, .ok)
+    XCTAssertEqual(lookup(docs, "a.txt"), file, "replace no-op kept the source node")
+    XCTAssertEqual(lookup(docs, "copy.txt"), copy, "replace no-op kept the destination node")
+    XCTAssertEqual(call(.read, file, out: 8).1, Array("alpha".utf8))
+    XCTAssertEqual(call(.read, copy, out: 8).1, Array("alpha".utf8))
+
+    let reversed = Array("copy.txt".utf8) + [0] + Array("a.txt".utf8)
+    XCTAssertEqual(call(.rename, docs, other: docs, offset: 3, input: reversed).0, .ok)
+    XCTAssertEqual(lookup(docs, "a.txt"), file, "exchange no-op kept the first node")
+    XCTAssertEqual(lookup(docs, "copy.txt"), copy, "exchange no-op kept the second node")
+    XCTAssertEqual(readFile(dir + "/docs/a.txt"), "alpha")
+    XCTAssertEqual(readFile(dir + "/docs/copy.txt"), "alpha")
   }
 
   func testRenameModeCapabilityFailuresAreUnsupported() {

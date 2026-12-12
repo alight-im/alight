@@ -45,7 +45,7 @@ private final class BackingPort: ProbeVerifiedBackingPorts {
   }
   func verifiedProbeInstructionMetersArmed(cpus: UInt64) -> Bool {
     events.append("meters:\(cpus)")
-    return cpus <= 2
+    return cpus == 2
   }
 }
 
@@ -253,10 +253,12 @@ private func withBacking<R>(_ body: (borrowing ProbeVerifiedBackingStore<Backing
 
 @Test func backingForwardsInstructionMeterEvidenceExactly() {
   withBacking { backing, ports in
+    let one = backing.verifiedProbeInstructionMetersArmed(cpus: 1)
     let two = backing.verifiedProbeInstructionMetersArmed(cpus: 2)
     let three = backing.verifiedProbeInstructionMetersArmed(cpus: 3)
+    #expect(!one)
     #expect(two)
     #expect(!three)
-    #expect(ports.events == ["meters:2", "meters:3"])
+    #expect(ports.events == ["meters:1", "meters:2", "meters:3"])
   }
 }
