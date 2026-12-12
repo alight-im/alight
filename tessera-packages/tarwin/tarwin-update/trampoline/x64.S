@@ -13,7 +13,8 @@
  * the boot information block.  Control-flow enforcement and its MSR
  * control/pointer file, FRED event shadow-stack state, supervisor access
  * protections and write enforcement, segment-control instructions,
- * hardware-debug slots, the TSC-deadline countdown timer, timestamp
+ * hardware-debug slots and page-fault linear-address evidence, the
+ * TSC-deadline countdown timer, timestamp
  * adjustment and auxiliary identity, supervisor pointer masking,
  * process-context identifiers, global
  * translations, user performance-counter access, Key Locker and
@@ -120,7 +121,10 @@ tarwin_soft_reboot_x64_null_gdtr:       /* limit zero, base zero */
     .word 0
     .quad 0
 
-.balign 16
+/* Long-mode entry has no architectural alignment requirement and the padded
+ * entry jump above reaches it directly.  Four-byte alignment preserves bytes
+ * inside the exactly sized copied page for machine-state neutralization. */
+.balign 4
 tarwin_soft_reboot_trampoline_long:
     cli
     cld
@@ -155,8 +159,12 @@ tarwin_soft_reboot_trampoline_long:
      * replaced kernel's per-CPU memory after the jump.  Long mode makes
      * these MSRs architectural; zero is the inert state until the entered
      * kernel publishes its own composition.  ebp already owns the replacement
-     * root, so WRMSR's use of edx is safe. */
+     * root, so WRMSR's use of edx is safe.  The same zero removes CR2's
+     * page-fault linear-address evidence: that word can name memory and fault
+     * composition of the machine being replaced even though the next fault
+     * overwrites it. */
     xor %eax, %eax
+    mov %rax, %cr2
     cdq
     mov $0xc0000081, %ecx           /* IA32_STAR */
     wrmsr

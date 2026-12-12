@@ -720,7 +720,8 @@ for samples in [1_024, 16_384] {
 // matrix lane reductions and four hypervisor
 // translation/trap controls, five active PMU control words, one activity-monitor
 // user-access word and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
-// exact x64 user/supervisor XSAVE component control, x64 vector-lane,
+// one x64 page-fault linear-address evidence word, exact x64 user/supervisor
+// XSAVE component control, x64 vector-lane,
 // user-key, AMX tile, APX extended-integer, user-wait/monitor, ENQCMD-identity and MPX supervisor-bounds residue, dormant x64 supervisor-key policy, one rv64
 // supervisor counter-enable word, rv64's eager FS/VS boot fields, rv64's
 // ten-word dormant virtual-supervisor reset image and rv64's seven-word
@@ -730,7 +731,7 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 136, unit: "control word"
+    units: samples * 137, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -784,6 +785,7 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.x64SupervisorExtendedStateControlNeutral(xss: 0),
         SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(xfd: 0),
         SoftRebootTrampolineEntryControl.x64ExtendedStateFaultEvidenceNeutral(xfdError: 0),
+        SoftRebootTrampolineEntryControl.x64PageFaultAddressNeutral(cr2: 0),
         SoftRebootTrampolineEntryControl.x64VectorStateNeutral(
           x87Control: 0x37f, x87Status: 0, x87Tag: 0xffff, mxcsr: 0x1f80,
           x87ExceptionOr: 0, x87DataOr: 0, xmmOr: 0, ymmOr: 0, zmmOr: 0, opmaskOr: 0),

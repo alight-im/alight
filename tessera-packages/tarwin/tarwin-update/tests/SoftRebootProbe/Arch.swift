@@ -588,6 +588,11 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.x64DebugControlNeutral(
         dr0: probe_evidence(22), dr1: probe_evidence(23), dr2: probe_evidence(24),
         dr3: probe_evidence(25), dr7: probe_evidence(26))
+      // CR2 is architectural evidence of the most recent page fault. The
+      // probe writes one positive canonical address immediately before the
+      // jump; zero at entry proves that memory-naming residue did not cross.
+      && SoftRebootTrampolineEntryControl.x64PageFaultAddressNeutral(
+        cr2: probe_evidence(156))
       // The TSC-deadline word is the replaced kernel's countdown execution
       // control; a machine without the mode contributes zero padding.
       && SoftRebootTrampolineEntryControl.x64TscDeadlineNeutral(deadline: probe_evidence(43))

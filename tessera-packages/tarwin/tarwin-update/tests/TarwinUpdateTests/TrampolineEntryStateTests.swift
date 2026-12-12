@@ -1879,6 +1879,19 @@ import Testing
     #expect(!neutral(dr7: 1))
   }
 
+  /// x64 CR2 is exact: zero is neutral and any surviving linear address is
+  /// architectural evidence of the old machine's most recent page fault.
+  @Test func x64PageFaultAddressNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64PageFaultAddressNeutral(cr2: 0))
+    #expect(!SoftRebootTrampolineEntryControl.x64PageFaultAddressNeutral(cr2: 1))
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64PageFaultAddressNeutral(
+        cr2: 0x0000_5151_5151_5000))
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64PageFaultAddressNeutral(
+        cr2: 0xffff_ffff_ffff_ffff))
+  }
+
   /// The x64 TSC-deadline timer is exact: zero is the disarmed state and any
   /// surviving deadline is countdown execution control of the old kernel.
   @Test func x64TscDeadlineNeutralStateIsExact() {

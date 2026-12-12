@@ -293,6 +293,11 @@ _start:
     mov %rax, probe_evidence_words + 200(%rip)
     mov %dr7, %rax
     mov %rax, probe_evidence_words + 208(%rip)
+    /* CR2 is the architectural linear-address evidence of the most recent
+     * page fault.  The next fault overwrites it, but before that it can name
+     * memory and fault composition owned by the machine being replaced. */
+    mov %cr2, %rax
+    mov %rax, probe_evidence_words + 1248(%rip)
     /* IDTR at the same first instruction.  sidt's packed ten-byte form is
      * expanded into independent base and limit evidence words before any
      * descriptor-table composition of this kernel.  The evidence page itself
@@ -4072,6 +4077,12 @@ function probe_enter_trampoline
     mov %rax, %r13
     mov %rax, %r14
     mov %rax, %r15
+    /* CR2 is positive fault-address evidence.  Use a canonical page-aligned
+     * linear address rather than the noncanonical integer-residue pattern:
+     * the point is architectural evidence ownership, not a second integer
+     * sample, and no later instruction is allowed to depend on the address. */
+    movabs $0x515151515000, %rax
+    mov %rax, %cr2
     /* AC, DF, IF, IOPL and NT are positive execution-control residue in one
      * immutable POPFQ image.  It is the final write before the jump: no
      * interrupt controller source is left unmasked to consume the deliberately

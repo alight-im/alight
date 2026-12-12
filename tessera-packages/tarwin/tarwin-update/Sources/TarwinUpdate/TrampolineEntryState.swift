@@ -2172,6 +2172,21 @@ public enum SoftRebootTrampolineEntryControl {
     dr0 == 0 && dr1 == 0 && dr2 == 0 && dr3 == 0 && (dr7 & ~UInt64(1 << 10)) == 0
   }
 
+  /// x64: whether inherited page-fault linear-address evidence is neutral.
+  ///
+  /// CR2 is the architectural linear-address evidence left by the most recent
+  /// page fault. It is not execution control in the way IDTR or a debug
+  /// enable is: the next page fault overwrites it. It is nevertheless machine
+  /// evidence owned before replacement because it can name memory and the
+  /// faulting composition of the kernel or stopped thread being replaced.
+  /// Zero is the exact neutral boundary rather than a useful initial value;
+  /// the entered kernel owns every later fault and never consumes an address
+  /// left by the old machine. CR2 exists on every x64 processor admitted to
+  /// long mode, so there is no optional-feature dimension.
+  public static func x64PageFaultAddressNeutral(cr2: UInt64) -> Bool {
+    cr2 == 0
+  }
+
   /// x64: whether inherited global-descriptor-table control is neutral.
   ///
   /// The current code segment's hidden long-mode state is enough to reach
