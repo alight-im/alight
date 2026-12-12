@@ -2,6 +2,16 @@ import KCore
 import TarwinSched
 import TarwinTime
 
+/// The nonzero construction identity `KernelScheduler.compose` gives one
+/// processor's run queue and Monotonic sleep-timer queue. Zero names no
+/// processor, which lets timer keys and direct-wait receiver identity use
+/// the same positive ownership namespace.
+@_semantics("tarwin.context.any")
+public func kernelSchedulerSleepQueueIdentity(on cpu: Int) -> UInt64? {
+  guard cpu >= 0, cpu < SchedulerPlacementBoard.maximumCPUs else { return nil }
+  return UInt64(cpu) + 1
+}
+
 /// One whole processor, in parts per billion of reserved time.
 @usableFromInline let processorPpb: UInt64 = 1_000_000_000
 
@@ -203,18 +213,19 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     else { return nil }
     for cpu in 0..<count {
       unsafe (processors + cpu).initialize(to: KernelSchedulerProcessor())
+      guard let processorIdentity = kernelSchedulerSleepQueueIdentity(on: cpu) else { return nil }
       // Built in place: a run queue is too large for a kernel stack. Its
       // identity is the index plus one: zero names no processor, and a run
       // queue without an identity parks no receiver (section 16.4).
       unsafe (hearts + cpu).initialize(
         to: Heart(
-          now: now, identity: UInt64(cpu) + 1, machine: machine(cpu),
+          now: now, identity: processorIdentity, machine: machine(cpu),
           extending: UnsafeMutableBufferPointer(start: queueSlots + cpu * extra, count: extra)))
       unsafe (hearts + cpu).pointee.attachPlacementBoard(board, slot: cpu)
       guard
         let queue = unsafe OneShotTimers(
           storage: UnsafeMutableBufferPointer(start: slots + cpu * timerSlots, count: timerSlots),
-          identity: UInt64(cpu) + 1, domain: .monotonic, wakesSystem: false)
+          identity: processorIdentity, domain: .monotonic, wakesSystem: false)
       else { return nil }
       unsafe (queues + cpu).initialize(to: queue)
       unsafe (environments + cpu).initialize(
@@ -825,7 +836,13 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     let cpu = Platform.currentCPU()
     var now = time(at: Platform.counterTicks())
     var woken = 0
-    while woken < policy.timerBatch, let due = unsafe timers(cpu).pointee.takeExpiration(at: now) {
+    // Expiration draining is queue mutation too: without positive ownership
+    // evidence the bounded interrupt leaves every timer in place rather than
+    // draining one owner's deadlines through another registration.
+    let sleepQueueOwned = sleepTimerQueueMutationOwned(on: cpu)
+    while sleepQueueOwned, woken < policy.timerBatch,
+      let due = unsafe timers(cpu).pointee.takeExpiration(at: now)
+    {
       woken += 1
       // The timer is gone from the queue: the thread has none to take back.
       guard let record = unsafe Platform.record(of: due.cookie) else { continue }

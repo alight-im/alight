@@ -144,9 +144,15 @@ extension KernelScheduler {
         break
       }
       // Under the scheduler lock a successful preflight makes the export
-      // and the import exact; `exported` is the record just peeked.
-      let acceptable = unsafe timers(resident).pointee.canAcceptMigration(
+      // and the import exact; `exported` is the record just peeked. Both
+      // ends must first prove that the queues being changed are the exact
+      // owners their deadline-center registrations name: migration is queue
+      // mutation on both processors, never merely memory movement.
+      let destinationAccepts = unsafe timers(resident).pointee.canAcceptMigration(
         pending, from: timers(cpu).pointee)
+      let acceptable = sleepTimerQueueMutationOwned(on: cpu)
+        && sleepTimerQueueMutationOwned(on: resident)
+        && destinationAccepts
       guard acceptable,
         let exported = unsafe timers(cpu).pointee.takeEarliestForMigration(),
         exported == pending

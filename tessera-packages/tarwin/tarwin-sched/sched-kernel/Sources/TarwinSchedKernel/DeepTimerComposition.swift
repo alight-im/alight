@@ -38,8 +38,8 @@ public func registerKernelSchedulerDeadlineSource(
 /// itself.
 @_semantics("tarwin.context.any")
 public func kernelSchedulerDeepDeadlineToken(on cpu: Int) -> UInt64? {
-  guard cpu >= 0, cpu < SchedulerPlacementBoard.maximumCPUs else { return nil }
-  return (UInt64(1) << 63) | (UInt64(cpu) + 1)
+  guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu) else { return nil }
+  return (UInt64(1) << 63) | identity
 }
 
 /// Positive identity evidence for the scheduler registration of one deep
@@ -73,6 +73,28 @@ public struct KernelSchedulerDeepDeadlineBinding: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public func isValid(in lane: borrowing DeepTimerLane) -> Bool {
     lane.deadlineSourceDomain(key) == .monotonic && lane.deadlineSourceToken(key) == token
+  }
+
+  /// Whether `queue` is the exact Monotonic sleep-timer queue whose wake
+  /// evidence this processor's coalesced scheduler source carries. The
+  /// scheduler token deliberately is not the queue identity — the source
+  /// also carries slice and cluster-pass evidence — so positive ownership is
+  /// the defined high-bit composition of that queue's nonzero construction
+  /// identity, not the generic system-clock equality rule. Validation is
+  /// constant-time and happens before queue mutation or draining: a wrong
+  /// queue, wrong clock meaning, system-wake-capable queue, dead registration
+  /// or unrelated same-domain scheduler token is never allowed to move timers
+  /// and then be published as though it were the registered owner.
+  @_semantics("tarwin.context.any")
+  public func ownsSleepQueue(
+    _ queue: borrowing OneShotTimers, in lane: borrowing DeepTimerLane
+  ) -> Bool {
+    guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu) else { return false }
+    return queue.queueIdentity == identity
+      && queue.timerDomain == .monotonic
+      && !queue.acceptsWakeSources
+      && token == (UInt64(1) << 63) | identity
+      && isValid(in: lane)
   }
 }
 

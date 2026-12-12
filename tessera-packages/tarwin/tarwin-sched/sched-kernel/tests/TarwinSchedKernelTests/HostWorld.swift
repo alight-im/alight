@@ -148,6 +148,9 @@ final class HostWorld: @unchecked Sendable {
   private var wakeCeilings: [UInt64] = []
   private var switches: [(from: UInt64, to: UInt64, cpu: Int)] = []
   private var enabledVectorUnits = UInt8.max
+  /// The platform fixture's positive sleep-queue ownership answer. Tests
+  /// install false when proving pre-mutation or post-arm refusal behavior.
+  var sleepTimerQueueOwnershipValid = true
 
   /// The job-side realtime reservation ledger the kernel composition is
   /// required to keep in lockstep with scheduler admissions. It is separate
@@ -767,6 +770,14 @@ enum HostPlatform: KernelSchedulerPlatform {
     processor.deadlinesSet += 1
     processor.wake.unlock()
     return true
+  }
+
+  static func sleepTimerQueueMutationOwned(
+    on cpu: Int, queue: borrowing OneShotTimers
+  ) -> Bool {
+    HostContext.current.world.sleepTimerQueueOwnershipValid
+      && queue.queueIdentity == kernelSchedulerSleepQueueIdentity(on: cpu)
+      && queue.timerDomain == .monotonic && !queue.acceptsWakeSources
   }
 
   static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {

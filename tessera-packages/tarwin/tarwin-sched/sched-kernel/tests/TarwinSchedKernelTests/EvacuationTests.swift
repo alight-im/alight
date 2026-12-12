@@ -206,15 +206,135 @@ final class EvacuationTests: XCTestCase {
     for index in FlatPlatform.state.pending.indices { FlatPlatform.state.pending[index] = false }
 
     let mask = scheduler.enter()
-    scheduler.cancelArmedSleepTimer(key, on: cpu, from: caller)
+    XCTAssertEqual(
+      scheduler.cancelArmedSleepTimer(key, on: cpu, from: caller), .cancelled)
     scheduler.leave(mask)
     XCTAssertEqual(FlatPlatform.state.pending, (0..<cpus).map { $0 == cpu })
 
     for index in FlatPlatform.state.pending.indices { FlatPlatform.state.pending[index] = false }
     let second = scheduler.enter()
-    scheduler.cancelArmedSleepTimer(key, on: cpu, from: caller)
+    XCTAssertEqual(scheduler.cancelArmedSleepTimer(key, on: cpu, from: caller), .absent)
     scheduler.leave(second)
     XCTAssertEqual(FlatPlatform.state.pending, [Bool](repeating: false, count: cpus))
+  }
+
+  /// Withdrawing positive queue-owner evidence does not cancel by mistake:
+  /// the live timer remains exact and no remote owner is asked to repair a
+  /// mutation that never happened. Once valid evidence returns, the same
+  /// cancellation takes effect and the owner is kicked exactly once.
+  func testSleepTimerOwnershipMismatchRefusesCancellationBeforeMutation() {
+    let scheduler = filled(threads: 8)
+    let cpu = sendToSleep(scheduler, thread: 1, deadline: scheduler.monotonic() + 500_000_000)
+    let caller = (cpu + 1) % cpus
+    FlatPlatform.state.cpu = caller
+    guard let key = FlatPlatform.state.records![1].sleepTimer else {
+      return XCTFail("the sleeper has no timer")
+    }
+    for index in FlatPlatform.state.pending.indices { FlatPlatform.state.pending[index] = false }
+    let before = scheduler.timers(cpu).pointee.count
+    XCTAssertTrue(
+      FlatPlatform.sleepTimerQueueMutationOwned(on: cpu, queue: scheduler.timers(cpu).pointee))
+    XCTAssertFalse(
+      FlatPlatform.sleepTimerQueueMutationOwned(
+        on: (cpu + 1) % cpus, queue: scheduler.timers(cpu).pointee))
+
+    FlatPlatform.state.sleepTimerQueueOwnershipValid = false
+    let refusedMask = scheduler.enter()
+    XCTAssertEqual(
+      scheduler.cancelArmedSleepTimer(key, on: cpu, from: caller), .ownershipRefused)
+    scheduler.leave(refusedMask)
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, before)
+    XCTAssertEqual(FlatPlatform.state.records![1].sleepTimer, key)
+    XCTAssertEqual(FlatPlatform.state.pending, [Bool](repeating: false, count: cpus))
+
+    FlatPlatform.state.sleepTimerQueueOwnershipValid = true
+    let acceptedMask = scheduler.enter()
+    XCTAssertEqual(
+      scheduler.cancelArmedSleepTimer(key, on: cpu, from: caller), .cancelled)
+    scheduler.leave(acceptedMask)
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, before - 1)
+    XCTAssertEqual(FlatPlatform.state.pending, (0..<cpus).map { $0 == cpu })
+  }
+
+
+  /// Removal may be the object's last use of the record embedded in the
+  /// thread. If owner evidence is absent, removal refuses before the run
+  /// queue or ledger changes rather than leaving a live timer that would
+  /// dereference that record later; restoring evidence lets the same removal
+  /// take the timer back exactly.
+  func testRemovalRefusesWhileSleepTimerOwnershipEvidenceIsAbsent() {
+    let scheduler = filled(threads: 8)
+    let cpu = sendToSleep(scheduler, thread: 1, deadline: scheduler.monotonic() + 500_000_000)
+    guard let key = FlatPlatform.state.records![1].sleepTimer else {
+      return XCTFail("the sleeper has no timer")
+    }
+    let before = scheduler.timers(cpu).pointee.count
+    XCTAssertEqual(before, 1)
+
+    FlatPlatform.state.sleepTimerQueueOwnershipValid = false
+    XCTAssertEqual(scheduler.remove(1), .rejected(.removalRejected))
+    XCTAssertEqual(FlatPlatform.state.records![1].sleepTimer, key)
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, before)
+    XCTAssertEqual(scheduler.resident(of: 1), cpu)
+
+    FlatPlatform.state.sleepTimerQueueOwnershipValid = true
+    guard case .removed = scheduler.remove(1) else {
+      XCTFail("removal with exact ownership evidence refused")
+      return
+    }
+    XCTAssertNil(FlatPlatform.state.records![1].sleepTimer)
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, before - 1)
+  }
+
+  /// Expiration draining is queue mutation too. Without positive owner
+  /// evidence an interrupt leaves even an expired timer in place; once the
+  /// exact owner evidence is present again the same bounded interrupt drains
+  /// it and wakes its thread.
+  func testExpirationDrainRefusesWithoutExactOwnershipEvidence() {
+    let scheduler = filled(threads: 8)
+    let cpu = sendToSleep(scheduler, thread: 1, deadline: scheduler.monotonic() + 100)
+    let before = scheduler.timers(cpu).pointee.count
+    XCTAssertEqual(before, 1)
+    FlatPlatform.state.cpu = cpu
+    FlatPlatform.state.now += 1_000_000
+
+    FlatPlatform.state.sleepTimerQueueOwnershipValid = false
+    scheduler.interruptThreadWork()
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, before)
+
+    FlatPlatform.state.sleepTimerQueueOwnershipValid = true
+    scheduler.interruptThreadWork()
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, 0)
+  }
+
+  /// Migration mutates both the source and destination timer queues. If
+  /// positive owner evidence is absent, evacuation leaves the armed queue
+  /// exact instead of exporting memory behind the registration's back; when
+  /// evidence is restored, the same bounded hotplug passes transfer the
+  /// timer with its deadline and wake mark.
+  func testEvacuationRefusesTimerMigrationWithoutExactOwnershipEvidence() {
+    let scheduler = filled(threads: 8)
+    let cpu = sendToSleep(scheduler, thread: 1, deadline: scheduler.monotonic() + 3_600_000_000_000)
+    let timerCount = scheduler.timers(cpu).pointee.count
+    XCTAssertGreaterThan(timerCount, 0)
+    FlatPlatform.state.cpu = (cpu + 1) % cpus
+    let storage = scanStorage(8)
+    defer { storage.deallocate() }
+
+    FlatPlatform.state.sleepTimerQueueOwnershipValid = false
+    guard let refused = scheduler.evacuateOffline(cpu, threads: storage) else {
+      return XCTFail("evacuation refused a valid processor")
+    }
+    XCTAssertEqual(refused.migratedTimers, 0)
+    XCTAssertEqual(refused.remainingTimers, timerCount)
+    XCTAssertEqual(refused.firstTimerFailure, 1)
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, timerCount)
+
+    FlatPlatform.state.sleepTimerQueueOwnershipValid = true
+    let (evacuated, _) = evacuateFully(scheduler, cpu, storage: storage)
+    XCTAssertEqual(evacuated.migratedTimers, timerCount)
+    XCTAssertEqual(evacuated.remainingTimers, 0)
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, 0)
   }
 
   /// A second evacuation pass over the scan storage of one continues

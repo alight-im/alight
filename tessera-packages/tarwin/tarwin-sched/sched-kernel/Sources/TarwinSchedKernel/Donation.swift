@@ -238,7 +238,7 @@ extension KernelScheduler {
     _ body: (inout KernelDirectCPU<Platform>) -> R
   ) -> (R, KernelDirectEnd)? {
     let mask = enter()
-    let cpu = Platform.currentCPU()
+    var cpu = Platform.currentCPU()
     let thread = unsafe processor(cpu).pointee.onProcessor
     let record = unsafe Platform.record(of: thread)
     let nested = unsafe processor(cpu).pointee.inDirect
@@ -249,26 +249,48 @@ extension KernelScheduler {
     }
     var expired = false
     if let deadline, let record = unsafe record {
-      let now = time(at: Platform.counterTicks())
+      var now = time(at: Platform.counterTicks())
       if deadline <= now.monotonic {
         expired = true
       } else {
-        var slack = tolerance
-        if slack == nil,
-          let qos = unsafe heart(cpu).pointee.runningEffectiveClass(now: now.monotonic)
-        {
-          slack = timerTolerance(forSchedulingClass: qos)
+        // A key can survive here only when an earlier cancellation was
+        // refused for absent owner evidence. Remove it once evidence is
+        // valid again; never overwrite the exact evidence of a live entry.
+        // That cancellation can settle its processor and switch this thread
+        // away, so the direct operation starts from the processor and time
+        // current when it resumes.
+        if let old = unsafe record.pointee.sleepTimer {
+          let oldCPU = unsafe record.pointee.sleepCPU
+          let cancellation = cancelArmedSleepTimer(old, on: oldCPU, from: cpu)
+          guard cancellation != .ownershipRefused else {
+            leave(mask)
+            return nil
+          }
+          unsafe record.pointee.sleepTimer = nil
+          unsafe record.pointee.sleepDeadline = .max
+          cpu = Platform.currentCPU()
+          now = time(at: Platform.counterTicks())
         }
-        guard
-          let key = unsafe timers(cpu).pointee.arm(
-            deadline: deadline, at: now, tolerance: slack ?? .strict, cookie: thread)
-        else {
-          leave(mask)
-          return nil
+        if deadline <= now.monotonic {
+          expired = true
+        } else {
+          var slack = tolerance
+          if slack == nil,
+            let qos = unsafe heart(cpu).pointee.runningEffectiveClass(now: now.monotonic)
+          {
+            slack = timerTolerance(forSchedulingClass: qos)
+          }
+          guard sleepTimerQueueMutationOwned(on: cpu),
+            let key = unsafe timers(cpu).pointee.arm(
+              deadline: deadline, at: now, tolerance: slack ?? .strict, cookie: thread)
+          else {
+            leave(mask)
+            return nil
+          }
+          unsafe record.pointee.sleepTimer = key
+          unsafe record.pointee.sleepCPU = cpu
+          unsafe record.pointee.directWait = true
         }
-        unsafe record.pointee.sleepTimer = key
-        unsafe record.pointee.sleepCPU = cpu
-        unsafe record.pointee.directWait = true
       }
     }
     if let record = unsafe record { unsafe record.pointee.directEnd = .resumed }
@@ -306,9 +328,11 @@ extension KernelScheduler {
       unsafe record.pointee.directEnd = .resumed
       unsafe record.pointee.directWait = false
       if let armed = unsafe record.pointee.sleepTimer {
-        unsafe record.pointee.sleepTimer = nil
         let armedOn = unsafe record.pointee.sleepCPU
-        cancelArmedSleepTimer(armed, on: armedOn, from: Platform.currentCPU())
+        let cancellation = cancelArmedSleepTimer(armed, on: armedOn, from: Platform.currentCPU())
+        if cancellation != .ownershipRefused {
+          unsafe record.pointee.sleepTimer = nil
+        }
       }
     }
     leave(mask)

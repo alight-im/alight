@@ -12,7 +12,31 @@ import TarwinTime
 // thread's record is the one the platform keeps in the thread, in place
 // while the run queues hold the thread, and it is read and written under the
 // scheduler lock, which every operation here holds from `enter` to `leave`.
+
+/// The exact result of attempting to remove one armed sleep timer. Only
+/// `ownershipRefused` leaves the queue entry live; the other cases mean the
+/// key no longer names a timer the record must keep.
+enum SleepTimerCancellation: Equatable {
+  case cancelled
+  case absent
+  case ownershipRefused
+}
+
 extension KernelScheduler {
+  /// Positive platform ownership evidence for changing `cpu`'s sleep-timer
+  /// queue. The scheduler lock serializes the mutation with publication;
+  /// this hook additionally proves that the queue being changed is the exact
+  /// construction identity the deadline-center registration names. A false
+  /// answer is pre-mutation refusal: the queue is left untouched even when
+  /// the caller holds the correct processor index.
+  // Invariant: as this file's header states; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  func sleepTimerQueueMutationOwned(on cpu: Int) -> Bool {
+    guard cpu >= 0, cpu < cpuCount else { return false }
+    return unsafe Platform.sleepTimerQueueMutationOwned(
+      on: cpu, queue: timers(cpu).pointee)
+  }
+
   /// Whether a deadline mutation outcome means scheduler state committed.
   /// The platform commits the matching job reservation only for these cases.
   @_semantics("tarwin.context.any")
@@ -181,12 +205,29 @@ extension KernelScheduler {
   // are as this file's header states, used under the scheduler lock.
   @_semantics("tarwin.context.any")
   func sleepLocked(until deadline: UInt64, tolerance: TimerTolerance) -> KernelSleepEnd {
-    let cpu = Platform.currentCPU()
-    let now = time(at: Platform.counterTicks())
+    var cpu = Platform.currentCPU()
+    var now = time(at: Platform.counterTicks())
     let thread = unsafe heart(cpu).pointee.running
     guard thread != 0, let record = unsafe Platform.record(of: thread) else { return .refused }
     if deadline <= now.monotonic { return .deadline }
-    guard
+    // Correct sleep lifecycle leaves no old key here. One can remain after
+    // ownership evidence was withdrawn from an earlier cancellation; never
+    // overwrite that exact evidence with a new timer. If ownership is valid
+    // again, remove the old entry first so one thread still owns at most one
+    // armed sleep deadline. That cancellation can settle its processor and
+    // therefore switch this thread away; when it resumes, both the processor
+    // and the time used for the new arm belong after the switch.
+    if let old = unsafe record.pointee.sleepTimer {
+      let oldCPU = unsafe record.pointee.sleepCPU
+      let cancellation = cancelArmedSleepTimer(old, on: oldCPU, from: cpu)
+      guard cancellation != .ownershipRefused else { return .refused }
+      unsafe record.pointee.sleepTimer = nil
+      unsafe record.pointee.sleepDeadline = .max
+      cpu = Platform.currentCPU()
+      now = time(at: Platform.counterTicks())
+      if deadline <= now.monotonic { return .deadline }
+    }
+    guard sleepTimerQueueMutationOwned(on: cpu),
       let key = unsafe timers(cpu).pointee.arm(
         deadline: deadline, at: now, tolerance: tolerance, cookie: thread)
     else { return .refused }
@@ -201,10 +242,12 @@ extension KernelScheduler {
     // Running again, perhaps on another processor. The timer is still armed
     // exactly when something else woke the thread.
     guard let armed = unsafe record.pointee.sleepTimer else { return .deadline }
-    unsafe record.pointee.sleepTimer = nil
-    unsafe record.pointee.sleepDeadline = .max
     let armedOn = unsafe record.pointee.sleepCPU
-    cancelArmedSleepTimer(armed, on: armedOn, from: Platform.currentCPU())
+    let cancellation = cancelArmedSleepTimer(armed, on: armedOn, from: Platform.currentCPU())
+    if cancellation != .ownershipRefused {
+      unsafe record.pointee.sleepTimer = nil
+      unsafe record.pointee.sleepDeadline = .max
+    }
     return .woken
   }
 
@@ -214,18 +257,24 @@ extension KernelScheduler {
   /// that processor the scheduler interrupt. Without the interrupt the old
   /// deadline would remain in the comparator and wake an idle processor for
   /// a timer that no longer exists, breaking the tickless idle rule of
-  /// section 12.7 rule 2. False cancellation evidence means the timer was
-  /// already gone or delivered, so no reprogramming is owed.
+  /// section 12.7 rule 2. `absent` means the timer was already gone or
+  /// delivered, so no reprogramming is owed. `ownershipRefused` means no
+  /// queue mutation was attempted; callers must keep the record's key,
+  /// deadline and processor as the exact evidence of the live timer rather
+  /// than clearing them and letting a later expiration act on stale state.
   // Invariant: as this file's header states; the scheduler lock is held.
   @_semantics("tarwin.context.any")
-  func cancelArmedSleepTimer(_ key: TimerKey, on cpu: Int, from here: Int) {
-    guard cpu >= 0, cpu < cpuCount else { return }
-    guard unsafe timers(cpu).pointee.cancel(key) else { return }
+  func cancelArmedSleepTimer(_ key: TimerKey, on cpu: Int, from here: Int) -> SleepTimerCancellation {
+    guard cpu >= 0, cpu < cpuCount, sleepTimerQueueMutationOwned(on: cpu) else {
+      return .ownershipRefused
+    }
+    guard unsafe timers(cpu).pointee.cancel(key) else { return .absent }
     if cpu == here {
       settle(cpu)
     } else {
       notify(cpu, from: here)
     }
+    return .cancelled
   }
 
   /// Take a thread off the run queue where it stands, as if it slept, and
@@ -344,8 +393,11 @@ extension KernelScheduler {
 
   /// Take a thread out of the scheduler for good, releasing its reservation
   /// and its sleep timer, ending the wait it was in on another thread's
-  /// work, and wait until its processor has let go of it. A thread that
-  /// removes itself does not return. Waits other threads have on the
+  /// work, and wait until its processor has let go of it. Removal is
+  /// rejected before any of those mutations when positive ownership evidence
+  /// for an armed sleep timer is absent, because the record embedded in the
+  /// thread may not outlive removal. A thread that removes itself does not
+  /// return. Waits other threads have on the
   /// removed thread's work stay with their owners (the channel, the mutex),
   /// which name the next thread doing that work or end them.
   // Invariant: The storage, the processor indices and the thread's record
@@ -362,6 +414,19 @@ extension KernelScheduler {
     guard let reservation = realtimeReservationPpb(thread: thread, resident: resident) else {
       leave(mask)
       return .rejected(.unknownThread)
+    }
+    // Removal is the point after which the owning object may release the
+    // record. It therefore cannot proceed while a live sleep timer cannot
+    // positively be taken back: ownership can be withdrawn only outside this
+    // same serialized scheduler operation, so proving it here is what makes
+    // the cancellation below exact rather than a dangling record left for a
+    // later expiration.
+    if unsafe record.pointee.sleepTimer != nil {
+      let timerCPU = unsafe record.pointee.sleepCPU
+      guard sleepTimerQueueMutationOwned(on: timerCPU) else {
+        leave(mask)
+        return .rejected(.removalRejected)
+      }
     }
     let now = monotonic()
     let outcome: SchedulerDeadlineMutationOutcome
@@ -384,9 +449,15 @@ extension KernelScheduler {
     // it out now, under the same scheduler lock (section 12.4).
     Platform.workIntervalThreadExited(thread)
     if let armed = unsafe record.pointee.sleepTimer {
+      let cancellation = cancelArmedSleepTimer(
+        armed, on: unsafe record.pointee.sleepCPU, from: cpu)
+      // The pre-removal proof above is serialized with scheduler-owner
+      // withdrawal; losing it inside the same operation is a composition
+      // violation, and continuing removal would leave a live timer pointing
+      // at a record its object may free.
+      if cancellation == .ownershipRefused { Platform.fault(.machineCompositionInvalid) }
       unsafe record.pointee.sleepTimer = nil
       unsafe record.pointee.sleepDeadline = .max
-      cancelArmedSleepTimer(armed, on: unsafe record.pointee.sleepCPU, from: cpu)
     }
     // A wait the thread was still in lends nothing from now on (section
     // 12.2 rule 3: the class is lent while the wait lasts).

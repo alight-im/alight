@@ -16,7 +16,11 @@ public struct KernelSchedulerThread {
   /// the deadline it was armed for, and the processor whose timer queue holds
   /// it. The deadline is kept because the timer may fire late inside its
   /// slack: section 12.11 measures the wake from when it was owed, not from
-  /// the late interrupt that drained it.
+  /// the late interrupt that drained it. If cancellation is refused because
+  /// positive queue ownership evidence is absent, all three remain intact
+  /// after the sleep ends: they are the exact evidence of the queue entry
+  /// that was not mutated, not authorization to treat the timer as already
+  /// cancelled.
   var sleepTimer: TimerKey?
   var sleepDeadline: UInt64
   var sleepCPU: Int
@@ -151,6 +155,18 @@ public protocol KernelSchedulerPlatform {
   static func publishWake(
     on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
   ) -> KernelSchedulerWakeResult
+
+  /// Positive ownership evidence for mutating or draining the sleep-timer
+  /// queue of `cpu`. Deep deadline-center compositions validate the exact
+  /// queue construction identity against the live scheduler registration
+  /// before the queue changes; direct-comparator compositions have no
+  /// registration identity and use the default construction-identity check.
+  /// False is pre-mutation refusal evidence: no arm, cancellation,
+  /// expiration drain or ownership transfer may touch the queue.
+  @_semantics("tarwin.context.any")
+  static func sleepTimerQueueMutationOwned(
+    on cpu: Int, queue: borrowing OneShotTimers
+  ) -> Bool
 
   /// Withdraw an evacuated processor's scheduler registration on that
   /// processor and repair its comparator in the same serialized deep-lane
@@ -461,6 +477,20 @@ extension KernelSchedulerPlatform {
     on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
   ) -> KernelSchedulerWakeResult {
     programWake(on: cpu, schedulerWake: schedulerWake, at: now)
+  }
+
+  /// A direct-comparator composition owns the queue inside the scheduler's
+  /// own storage and has no deadline-center registration whose token could
+  /// be confused with another same-domain owner. It still proves the queue's
+  /// exact processor construction identity before mutation. Deep
+  /// compositions override this with exact key/queue ownership evidence.
+  @_semantics("tarwin.context.any")
+  public static func sleepTimerQueueMutationOwned(
+    on cpu: Int, queue: borrowing OneShotTimers
+  ) -> Bool {
+    guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu) else { return false }
+    return queue.queueIdentity == identity && queue.timerDomain == .monotonic
+      && !queue.acceptsWakeSources
   }
 
   /// A direct-comparator composition has no deadline-center registration

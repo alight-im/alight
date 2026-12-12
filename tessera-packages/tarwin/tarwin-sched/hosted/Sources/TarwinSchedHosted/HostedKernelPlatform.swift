@@ -1209,6 +1209,27 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
       lane: &lane.pointee, clock: clocks.pointee, hardware: &hardware)
   }
 
+  /// Prove that a sleep-queue mutation is being made to the exact queue the
+  /// processor's live scheduler registration represents. A hosted owner
+  /// without deep lanes is the direct-comparator composition and proves the
+  /// exact processor construction identity; with a lane, wrong identity or
+  /// a dead registration refuses before the queue changes.
+  public static func sleepTimerQueueMutationOwned(
+    on cpu: Int, queue: borrowing OneShotTimers
+  ) -> Bool {
+    guard let lane = Owner.deepTimerLane(on: cpu),
+      let source = Owner.deepTimerSchedulerSource(on: cpu)
+    else {
+      guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu) else { return false }
+      return queue.queueIdentity == identity && queue.timerDomain == .monotonic
+        && !queue.acceptsWakeSources
+    }
+    guard let binding = KernelSchedulerDeepDeadlineBinding(
+      cpu: cpu, key: source, lane: lane.pointee)
+    else { return false }
+    return binding.ownsSleepQueue(queue, in: lane.pointee)
+  }
+
   /// The hosted owner carries the pinned lanes and stable scheduler keys; the
   /// scheduler supplies the serialization and chooses owner-local versus
   /// foreign withdrawal before these hooks run.

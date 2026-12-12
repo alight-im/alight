@@ -31,6 +31,10 @@ struct FlatState {
   var frequencyRequests = 0
   var programWakes = 0
   var publishWakes = 0
+  /// Positive owner evidence supplied by direct-comparator test platforms.
+  /// Evacuation and cancellation tests can withdraw it to prove mutation is
+  /// refused before the queue changes.
+  var sleepTimerQueueOwnershipValid = true
   /// Per-processor section 12.11 meters, plus one aggregate at index `cpus`.
   var targetMeterWords: UnsafeMutablePointer<UInt64>?
   var targetMeterHandles: UnsafeMutablePointer<SchedulerTargetMeter>?
@@ -50,6 +54,12 @@ enum FlatPlatform: KernelSchedulerPlatform {
   static func enableInterrupts() {}
   static func currentCPU() -> Int { state.cpu }
   static func setDeadline(_ monotonic: UInt64?) -> Bool { true }
+
+  static func sleepTimerQueueMutationOwned(on cpu: Int, queue: borrowing OneShotTimers) -> Bool {
+    state.sleepTimerQueueOwnershipValid
+      && queue.queueIdentity == kernelSchedulerSleepQueueIdentity(on: cpu)
+      && queue.timerDomain == .monotonic && !queue.acceptsWakeSources
+  }
 
   private static func directWakeResult(
     _ schedulerWake: SchedulerWakeProgramming

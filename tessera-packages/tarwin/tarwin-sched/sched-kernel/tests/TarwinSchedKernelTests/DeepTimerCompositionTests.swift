@@ -276,6 +276,8 @@ final class DeepTimerCompositionTests: XCTestCase {
   func testIdentityBindingRequiresTheExactSchedulerTokenAndLiveRegistration() throws {
     try withLane { lane in
       XCTAssertNil(kernelSchedulerDeepDeadlineToken(on: -1))
+      XCTAssertNil(kernelSchedulerSleepQueueIdentity(on: -1))
+      XCTAssertEqual(kernelSchedulerSleepQueueIdentity(on: 0), 1)
       XCTAssertNil(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: -1))
 
       let wrongToken = try XCTUnwrap(lane.registerDeadlineSource(token: 7, domain: .monotonic))
@@ -306,6 +308,72 @@ final class DeepTimerCompositionTests: XCTestCase {
           clock: clock, hardware: &hardware),
         .refused)
       XCTAssertEqual(hardware.programmed, 120)
+    }
+  }
+
+  /// Sleep-queue ownership is positive key/queue evidence even though the
+  /// scheduler registration token is intentionally composite. Only the exact
+  /// nonzero Monotonic construction identity in the token's low bits, with
+  /// system-wake ownership absent as scheduler construction requires, may be
+  /// mutated or drained through that registration.
+  func testSleepQueueOwnershipRequiresExactCompositeIdentityEvidence() throws {
+    try withLane { lane in
+      let binding = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      var exactSlots = Array(repeating: TimerSlot(), count: 2)
+      exactSlots.withUnsafeMutableBufferPointer { storage in
+        guard let exact = unsafe OneShotTimers(
+          storage: storage, identity: 1, domain: .monotonic, wakesSystem: false)
+        else {
+          XCTFail("exact queue construction refused")
+          return
+        }
+        XCTAssertTrue(binding.ownsSleepQueue(exact, in: lane))
+      }
+
+      var wrongIdentitySlots = Array(repeating: TimerSlot(), count: 2)
+      wrongIdentitySlots.withUnsafeMutableBufferPointer { storage in
+        guard let wrongIdentity = unsafe OneShotTimers(
+          storage: storage, identity: 2, domain: .monotonic, wakesSystem: false)
+        else {
+          XCTFail("wrong-identity queue construction refused")
+          return
+        }
+        XCTAssertFalse(binding.ownsSleepQueue(wrongIdentity, in: lane))
+      }
+
+      var wrongClockSlots = Array(repeating: TimerSlot(), count: 2)
+      wrongClockSlots.withUnsafeMutableBufferPointer { storage in
+        guard let wrongClock = unsafe OneShotTimers(
+          storage: storage, identity: 1, domain: .boot, wakesSystem: false)
+        else {
+          XCTFail("wrong-clock queue construction refused")
+          return
+        }
+        XCTAssertFalse(binding.ownsSleepQueue(wrongClock, in: lane))
+      }
+
+      var wakeCapableSlots = Array(repeating: TimerSlot(), count: 2)
+      wakeCapableSlots.withUnsafeMutableBufferPointer { storage in
+        guard let wakeCapable = unsafe OneShotTimers(
+          storage: storage, identity: 1, domain: .monotonic, wakesSystem: true)
+        else {
+          XCTFail("wake-capable queue construction refused")
+          return
+        }
+        XCTAssertFalse(binding.ownsSleepQueue(wakeCapable, in: lane))
+      }
+
+      var exactSlotsAfterWithdrawal = Array(repeating: TimerSlot(), count: 2)
+      exactSlotsAfterWithdrawal.withUnsafeMutableBufferPointer { storage in
+        guard let exact = unsafe OneShotTimers(
+          storage: storage, identity: 1, domain: .monotonic, wakesSystem: false)
+        else {
+          XCTFail("post-withdrawal queue construction refused")
+          return
+        }
+        XCTAssertTrue(withdrawKernelSchedulerDeadlineSource(lane: &lane, binding: binding))
+        XCTAssertFalse(binding.ownsSleepQueue(exact, in: lane))
+      }
     }
   }
 
