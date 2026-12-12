@@ -470,6 +470,8 @@ public final class HostedBoundedWordQueue: @unchecked Sendable {
 /// Bucket identity is the pinned bucket storage address exactly as in the
 /// primitive; because that storage never moves for the owner's lifetime,
 /// `SleepTicket` table identity remains stable across every object operation.
+/// Sleeper slots can additionally be owned through host-thread-lifetime
+/// binding, with current-thread blocking forms using the exact bound slot.
 /// Destruction follows the upstream rule that every sleeper has finished and
 /// no wake, requeue or cancellation is still in flight.
 public final class HostedAddressQueue: @unchecked Sendable {
@@ -478,6 +480,7 @@ public final class HostedAddressQueue: @unchecked Sendable {
   private let buckets: UnsafeMutableBufferPointer<AddressBucket>
   private let sleepers: UnsafeMutableBufferPointer<AddressSleeper>
   private let queueStorage: UnsafeMutablePointer<AddressQueue>
+  let slotState: HostedAddressSlotState
 
   public init?(bucketCount: Int = 4, sleeperCount: Int = 4, pageBytes: UInt32 = 4096) {
     guard bucketCount > 0, sleeperCount > 0 else { return nil }
@@ -509,6 +512,7 @@ public final class HostedAddressQueue: @unchecked Sendable {
     self.buckets = buckets
     self.sleepers = sleepers
     self.queueStorage = storage
+    self.slotState = HostedAddressSlotState(sleeperCount: sleeperCount)
   }
 
   deinit {

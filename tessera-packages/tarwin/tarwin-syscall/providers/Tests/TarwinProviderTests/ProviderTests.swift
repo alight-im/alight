@@ -493,6 +493,11 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(calls.complete(ticket, reason: .cancelled).status, syscallStatus(26, 1))
   }
 
+  /// The waiters' masks are disjoint valid Event vocabulary: SIGNALED for
+  /// the first and one user bit for the second. Bit 1 (WRITABLE) is not
+  /// Event vocabulary at all, so a wait armed with it is refused at entry
+  /// rather than queued — the exact behavior
+  /// `testObjectWaitRejectsSignalsOutsideTheObjectKindVocabulary` pins.
   func testObjectWaitWakeUsesEachWaitersSignalMask() {
     let c = QueueContext()
     let calls = ObjectWaitCalls(context: c)
@@ -502,7 +507,8 @@ final class ProviderTests: XCTestCase {
     }
     guard case .blocked(let firstTicket) = first else { return XCTFail() }
     c.threadSlot = 1
-    let second = [UInt64(7), 2, 100].withUnsafeBufferPointer {
+    let userBit = UInt64(1) << 24
+    let second = [UInt64(7), userBit, 100].withUnsafeBufferPointer {
       calls.begin(number: TarwinCall.objectWait, words: $0)
     }
     guard case .blocked(let secondTicket) = second else { return XCTFail() }
@@ -512,7 +518,7 @@ final class ProviderTests: XCTestCase {
       c.objectWaits, object: UnsafePointer(c.object), change: { c.change($0, deadline: .max) }), 0)
     XCTAssertEqual(c.completed.count, 0)
 
-    _ = c.object.pointee.updateSignals(clear: .max, set: 2)
+    _ = c.object.pointee.updateSignals(clear: .max, set: UInt32(userBit))
     XCTAssertEqual(wakeObjectWaiters(
       c.objectWaits, object: UnsafePointer(c.object), change: { c.change($0, deadline: .max) }), 1)
     XCTAssertEqual(c.completed.map(\.0), [secondTicket])

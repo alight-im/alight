@@ -20,7 +20,10 @@ import PackageDescription
 // lifetime of one reference-held object, including host-thread-lifetime MCS
 // execution-context node binding with exact live-ticket recycling rules and
 // host-thread-lifetime singular ring-role binding for SPSC producer/consumer
-// and MPSC consumer position-writing authority.
+// and MPSC consumer position-writing authority, plus host-thread-lifetime
+// address-queue sleeper-slot binding and exact current-thread blocking waits,
+// and current-thread blocking forms of the hosted sleeping mutex and
+// reader-writer lock whose kernel-thread identity is the machine binding's.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],

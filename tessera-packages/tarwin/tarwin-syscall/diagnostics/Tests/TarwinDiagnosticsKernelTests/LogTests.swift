@@ -49,13 +49,17 @@ final class LogTests: XCTestCase {
 
   /// A full ring drops its oldest records, never the newest (EX-017): after
   /// far more than the ring holds, a reader finds an unbroken run of whole
-  /// records ending at the last one written.
+  /// records ending at the last one written. The messages are printable
+  /// ASCII varying with the record index because `Log.write` admits only
+  /// valid UTF-8: a repeated byte above 0x7F is malformed encoding the
+  /// provider rightly refuses, which is not what the overwrite evidence here
+  /// is about.
   func testAFullRingDropsItsOldestRecords() {
     let host = Host()
     let total = 500
     for index in 0..<total {
       let size = (index * 37) % 900
-      host.log(3, "sub", "cat", [UInt8](repeating: UInt8(truncatingIfNeeded: index), count: size))
+      host.log(3, "sub", "cat", [UInt8](repeating: UInt8(0x21 + index % 0x5E), count: size))
     }
 
     let entries = host.entries()
@@ -66,7 +70,7 @@ final class LogTests: XCTestCase {
     for entry in entries {
       let index = Int(entry.sequence)
       XCTAssertEqual(
-        entry.message, [UInt8](repeating: UInt8(truncatingIfNeeded: index), count: (index * 37) % 900))
+        entry.message, [UInt8](repeating: UInt8(0x21 + index % 0x5E), count: (index * 37) % 900))
       XCTAssertEqual(entry.subsystem, "sub")
     }
     XCTAssertTrue(host.canariesIntact)

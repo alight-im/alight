@@ -1,0 +1,269 @@
+import TarwinSync
+import TarwinSyncAdvanced
+
+/// Current-thread blocking forms of the hosted sleeping mutex and
+/// reader-writer lock.
+///
+/// Every operation resolves the kernel-thread identity from the machine's
+/// own host-thread-lifetime binding at entry, so the exact identity a park,
+/// a wake match or a cancellation will carry can never disagree with the
+/// binding the calling execution context actually owns. Nil means the
+/// calling host thread has no live machine binding; in that case the form
+/// answers before touching primitive state, exactly as the other hosted
+/// current-thread conveniences answer unbound use without mutation.
+///
+/// The identity is a snapshot taken once per operation: a concurrent unbind
+/// cannot redirect an admission already in flight, and the machine's own
+/// table-presence rule already refuses unbinding while the thread it names
+/// is present in a parking table. Direct primitive use with explicit thread
+/// identifiers remains possible beside these forms, exactly as direct
+/// primitive use remains beside every other hosted binding convenience.
+extension HostedMutex {
+  /// Sleeping acquisition through the calling thread's machine binding.
+  /// The complete blocking edge is the primitive composition's: admission,
+  /// donation, exact-ticket parking and timeout/cancellation resolution are
+  /// unchanged; only the thread identity is supplied by the binding.
+  public func lockCurrentThreadBlocking(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine
+  ) -> BlockingAcquireEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return mutex.lockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: deadline,
+      machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `lockCurrentThreadBlocking`. Masking and
+  /// restoration wrap exactly the mutex gate critical sections of admission
+  /// and post-park cancellation resolution; the scheduler park itself
+  /// remains outside the mask.
+  public func lockCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingAcquireEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return mutex.lockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: deadline,
+      machine: &boundary, mask: mask, restore: restore)
+  }
+
+  /// Release through the calling thread's machine binding, forwarding a
+  /// successful handoff wake to the machine. Ownership transfer happens
+  /// inside the primitive before the wake, so the awakened thread cannot be
+  /// overtaken by a later acquisition.
+  public func unlockCurrentThreadBlocking(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine
+  ) -> MutexUnlockResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return mutex.unlockBlocking(thread: thread, pause: pause, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `unlockCurrentThreadBlocking`. The scheduler
+  /// wake is delivered after the architecture mask is restored, exactly as
+  /// in the primitive composition.
+  public func unlockCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> MutexUnlockResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return mutex.unlockBlockingInterrupts(
+      thread: thread, pause: pause, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+}
+
+extension HostedRwLock {
+  /// Shared sleeping acquisition through the calling thread's machine
+  /// binding. Writer preference, donation publication and owner activation
+  /// remain the primitive's.
+  public func readLockCurrentThreadBlocking(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine
+  ) -> BlockingAcquireEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.readLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `readLockCurrentThreadBlocking`.
+  public func readLockCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingAcquireEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.readLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+
+  /// Exclusive sleeping acquisition through the calling thread's machine
+  /// binding, with the primitive's writer preference unchanged.
+  public func writeLockCurrentThreadBlocking(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine
+  ) -> BlockingAcquireEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.writeLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `writeLockCurrentThreadBlocking`.
+  public func writeLockCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingAcquireEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.writeLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+
+  /// Blocking read-to-write conversion through the calling thread's machine
+  /// binding. Timeout or cancellation retracts only the conversion and the
+  /// caller remains a reader, exactly as in the primitive composition.
+  public func upgradeReadCurrentThreadBlocking(
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine
+  ) -> BlockingUpgradeEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.upgradeReadBlocking(
+      thread: thread, pause: pause, deadline: deadline, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `upgradeReadCurrentThreadBlocking`.
+  public func upgradeReadCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingUpgradeEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.upgradeReadBlockingInterrupts(
+      thread: thread, pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+
+  /// Shared release through the calling thread's machine binding,
+  /// forwarding every batched writer/reader grant wake to the machine.
+  public func unlockReadCurrentThreadBlocking(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine
+  ) -> RwUnlockResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.unlockReadBlocking(thread: thread, pause: pause, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `unlockReadCurrentThreadBlocking`.
+  public func unlockReadCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> RwUnlockResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.unlockReadBlockingInterrupts(
+      thread: thread, pause: pause, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+
+  /// Exclusive release through the calling thread's machine binding,
+  /// forwarding the writer-preferred handoff or atomic reader batch wake.
+  public func unlockWriteCurrentThreadBlocking(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine
+  ) -> RwUnlockResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.unlockWriteBlocking(thread: thread, pause: pause, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `unlockWriteCurrentThreadBlocking`.
+  public func unlockWriteCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> RwUnlockResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.unlockWriteBlockingInterrupts(
+      thread: thread, pause: pause, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+
+  /// Atomic write-to-read conversion through the calling thread's machine
+  /// binding. The calling thread never loses ownership in a successful
+  /// downgrade; inheritance publications and same-edge reader batch wakes
+  /// are forwarded to the machine exactly as in the primitive composition.
+  public func downgradeWriteCurrentThreadBlocking(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine
+  ) -> RwDowngradeResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.downgradeWriteBlocking(thread: thread, pause: pause, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `downgradeWriteCurrentThreadBlocking`.
+  public func downgradeWriteCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> RwDowngradeResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return lock.downgradeWriteBlockingInterrupts(
+      thread: thread, pause: pause, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+}
