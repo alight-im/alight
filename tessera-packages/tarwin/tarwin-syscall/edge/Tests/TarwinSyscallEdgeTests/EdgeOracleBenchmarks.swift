@@ -402,4 +402,38 @@ extension EdgeOracleBenchmarks {
     }
     XCTAssertEqual(accepted, iterations * 25)
   }
+
+  /// Scale evidence for the backing-commitment oracle: the cover walk is one
+  /// comparison per stretch and never scans mappings, backing or processes.
+  func testMemoryCommitmentWireBenchmark() {
+    let iterations = 200_000
+    var evidence: [MemoryCommitCoverEvidence] = []
+    for _ in 0..<32 {
+      evidence.append(
+        .covered(writeRight: true, forbidsCommit: false, objectAlive: true, bytesToNextEdge: 4096))
+    }
+    let rangeLength = UInt64(32 * 4096)
+    var accepted = 0
+    reportOracleBest("memoryCommitmentWire", iterations: iterations) {
+      for _ in 0..<iterations {
+        if case .valid = assessMemoryCommitRangeWire(
+          base: 4096 * 8, length: rangeLength, machinePageSize: 4096)
+        {
+          accepted += 1
+        }
+        if assessMemoryCommitPrevalidation(
+          commit: true, rangeLength: rangeLength, evidence: evidence) == .admissible
+        {
+          accepted += 1
+        }
+        if assessMemoryBackingWalk(commit: false, revocationProved: true, backingFailure: false)
+          == .completed
+        {
+          accepted += 1
+        }
+        if assessMemoryLockResultWire(firstWord: 1) == .survived { accepted += 1 }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 20)
+  }
 }

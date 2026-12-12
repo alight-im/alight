@@ -967,7 +967,7 @@ private func deallocateAtomicSummaryBitsetWords(
 
 /// Benchmark: repeated mutation repairs a bounded path of summary counters.
 /// It must not scan the width of the bitmap.
-@Test func atomicSummaryBitsetMutationDoesNotGrowWithCapacity() {
+@Test(.serialized) func atomicSummaryBitsetMutationDoesNotGrowWithCapacity() {
   let clock = ContinuousClock()
   let probes = 20_000
   func measure(bitCount: Int) -> Duration {
@@ -980,23 +980,29 @@ private func deallocateAtomicSummaryBitsetWords(
     }
     defer { deallocateAtomicSummaryBitsetWords(allocation) }
     let selected = bitCount - 1
-    var best: Duration?
-    for _ in 0..<5 {
-      var exact = true
-      let elapsed = clock.measure {
-        for _ in 0..<probes {
-          exact = bits.testAndSetSeqCst(selected) != nil && exact
-          exact = bits.testAndClearSeqCst(selected) != nil && exact
-        }
+    var exact = true
+    let elapsed = clock.measure {
+      for _ in 0..<probes {
+        exact = bits.testAndSetSeqCst(selected) != nil && exact
+        exact = bits.testAndClearSeqCst(selected) != nil && exact
       }
-      #expect(exact)
-      best = best.map { min($0, elapsed) } ?? elapsed
     }
-    return best ?? .zero
+    #expect(exact)
+    return elapsed
   }
 
-  let small = measure(bitCount: 64)
-  let large = measure(bitCount: 1 << 22)
+  // Interleave the two extents so concurrently scheduled tests cannot make
+  // only the long large-extent measurement absorb their processor pressure.
+  var bestSmall: Duration?
+  var bestLarge: Duration?
+  for _ in 0..<5 {
+    let smallElapsed = measure(bitCount: 64)
+    let largeElapsed = measure(bitCount: 1 << 22)
+    bestSmall = bestSmall.map { min($0, smallElapsed) } ?? smallElapsed
+    bestLarge = bestLarge.map { min($0, largeElapsed) } ?? largeElapsed
+  }
+  let small = bestSmall ?? .zero
+  let large = bestLarge ?? .zero
   print(
     "atomic summary bitset: \(probes) set/clear pairs in \(small) at 64 bits, \(large) at 4194304 bits")
   #expect(large < small * 30 + .milliseconds(15))

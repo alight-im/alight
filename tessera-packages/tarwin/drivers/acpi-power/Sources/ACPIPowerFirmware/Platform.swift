@@ -8,9 +8,9 @@ import PlatformDevices
 import TarwinDeviceKit
 
 extension ACPIObject {
-  /// An interpreter value as a driver sees it. A reference or an
-  /// uninitialized element is nothing a control method is defined to
-  /// return.
+  /// An interpreter value as a driver sees it. A reference, an opaque
+  /// definition-block handle or an uninitialized element is nothing a
+  /// control method is defined to return to a power device.
   public init(_ value: AMLValue) {
     switch value {
     case .integer(let number): self = .integer(number)
@@ -18,7 +18,7 @@ extension ACPIObject {
     case .buffer(let bytes): self = .buffer(bytes)
     case .package(let elements): self = .package(elements.map(ACPIObject.init))
     case .reference(.name(let path)): self = .reference(path)
-    case .uninitialized, .reference: self = .none
+    case .uninitialized, .reference, .definitionBlock: self = .none
     }
   }
 }
