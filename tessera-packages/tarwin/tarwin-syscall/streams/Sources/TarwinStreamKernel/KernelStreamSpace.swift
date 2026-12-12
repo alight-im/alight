@@ -191,21 +191,59 @@ public struct StreamRecord: ~Copyable {
   fileprivate var size: UInt64 { @_semantics("tarwin.context.any") get { descriptor[2] >> 32 } }
 }
 
+/// The shape refusal or validated shape of a descriptor copied from a
+/// caller. Impossible ring shape is `invalidArgument`; a size beyond the
+/// fixed stream ceiling is `outOfRange`.
+enum StreamShapeAssessment {
+  case valid(StreamShape)
+  case refused(StreamOutcome)
+}
+
 /// The validated fixed part of a `StreamDescriptor` (LibTessera §16.2), held
 /// as its twelve little-endian words.
 public struct StreamShape {
   public let words: InlineArray<12, UInt64>
 
+  /// The largest buffer size a stream descriptor may carry. This fixed
+  /// 64 MiB stream ceiling is independent of a device or memory object's
+  /// smaller or larger usable size.
+  public static let maximumBufferSize: UInt64 = 64 * 1024 * 1024
+
   /// Nil unless the class is one of the five, the buffer count is 2 to 32,
-  /// the buffer size is not zero (the producer has computed it), only the
-  /// three defined flags are set and the reserved word is zero.
+  /// the buffer size is no larger than the stream ceiling, only the three
+  /// defined flags are set and the reserved word is zero. A real ring's
+  /// size must be nonzero (the producer has computed it); a client
+  /// reconfiguration request may leave it zero.
   @_semantics("tarwin.context.any")
-  public init?(_ words: InlineArray<12, UInt64>) {
+  public init?(_ words: InlineArray<12, UInt64>, requireNonzeroBufferSize: Bool = true) {
     let count = words[2] & 0xffff_ffff
-    guard words[0] & 0xffff_ffff <= 4, (2...32).contains(count), words[2] >> 32 != 0,
+    let size = words[2] >> 32
+    guard words[0] & 0xffff_ffff <= 4, (2...32).contains(count),
+      size != 0 || !requireNonzeroBufferSize, size <= Self.maximumBufferSize,
       words[3] & 0xffff_ffff & ~7 == 0, words[3] >> 32 == 0
     else { return nil }
     self.words = words
+  }
+
+  /// Classify the descriptor fields exactly as a LibTessera caller does:
+  /// impossible class, count, flags or reserved bits are malformed before
+  /// the fixed size ceiling is considered. Zero size is malformed only when
+  /// the descriptor must already describe a real ring.
+  @_semantics("tarwin.context.any")
+  static func assess(
+    _ words: InlineArray<12, UInt64>, requireNonzeroBufferSize: Bool = true
+  ) -> StreamShapeAssessment {
+    let count = words[2] & 0xffff_ffff
+    let size = words[2] >> 32
+    guard words[0] & 0xffff_ffff <= 4, (2...32).contains(count),
+      words[3] & 0xffff_ffff & ~7 == 0, words[3] >> 32 == 0
+    else { return .refused(.invalidArgument) }
+    if requireNonzeroBufferSize && size == 0 { return .refused(.invalidArgument) }
+    if size > Self.maximumBufferSize { return .refused(.outOfRange) }
+    guard let shape = Self(words, requireNonzeroBufferSize: requireNonzeroBufferSize) else {
+      return .refused(.invalidArgument)
+    }
+    return .valid(shape)
   }
 
   public var deviceClass: UInt32 {

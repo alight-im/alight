@@ -351,3 +351,55 @@ extension EdgeOracleBenchmarks {
     XCTAssertEqual(accepted, iterations * 20)
   }
 }
+
+
+extension EdgeOracleBenchmarks {
+  func testDeviceStreamWireBenchmark() {
+    let iterations = 400_000
+    var accepted = 0
+    let range: Range<UInt64> = 0x1000..<0x10000
+    let descriptor: [UInt64] = [1, 7, 4 | (UInt64(4096) << 32), 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let packet: [UInt64] = [99, 128 | (UInt64(3) << 32), 77, 0]
+    let names: [UInt64] = [11, 12, 13, 14]
+    reportOracleBest("deviceStreamWireValidation", iterations: iterations) {
+      for _ in 0..<iterations {
+        descriptor.withUnsafeBytes { descriptorBytes in
+          names.withUnsafeBufferPointer { buffer in
+            if case .valid = assessDeviceStreamDescriptorWire(
+              address: 0x2000, copied: descriptorBytes, userRange: range)
+            {
+              accepted += 1
+            }
+            if case .valid = assessDeviceStreamCreateWire(
+              descriptorAddress: 0x2000, descriptorCopied: descriptorBytes,
+              buffersAddress: 0x3000, bufferNamesCopied: buffer, userRange: range)
+            {
+              accepted += 1
+            }
+            if case .validAcceptance = assessDeviceStreamConfigureWire(
+              statusWord: 0, descriptorAddress: 0x2000,
+              descriptorCopied: descriptorBytes, buffersAddress: 0x3000,
+              bufferNamesCopied: buffer, userRange: range)
+            {
+              accepted += 1
+            }
+          }
+        }
+        if case .validOutput = assessDeviceStreamNextWire(
+          outputAddress: 0x5000, eventWillBeWritten: true, userRange: range)
+        {
+          accepted += 1
+        }
+        packet.withUnsafeBytes { packetBytes in
+          if case .valid = assessDeviceStreamCompleteWire(
+            packetAddress: 0x4000, packetCopied: packetBytes, status: 0,
+            userRange: range)
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 25)
+  }
+}

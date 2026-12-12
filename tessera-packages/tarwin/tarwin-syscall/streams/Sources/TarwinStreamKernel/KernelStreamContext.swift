@@ -147,24 +147,28 @@ public struct KernelStreamContext<M: StreamCallMachine> {
       primitive: calls.machine.copy)
   }
 
-  /// Read a `StreamDescriptor` from the caller and validate it.
-  func shape(at address: UInt64) -> StreamShape? {
+  /// Read a `StreamDescriptor` from the caller and validate it. A real ring
+  /// requires the negotiated nonzero size; a client's reconfiguration
+  /// request may leave that size zero for the device to compute.
+  func shape(at address: UInt64, requireNonzeroBufferSize: Bool = true) -> StreamShapeAssessment {
     var words = InlineArray<12, UInt64>(repeating: 0)
     var span = words.mutableSpan
     // Invariant: The span is the caller's kernel scratch, exactly what `read` is documented to write.
     guard span.withUnsafeMutableBufferPointer({ unsafe read(address, into: $0) }) else {
-      return nil
+      return .refused(.invalidArgument)
     }
-    return StreamShape(words)
+    return StreamShape.assess(words, requireNonzeroBufferSize: requireNonzeroBufferSize)
   }
 
-  /// Read a `StreamPacket` from the caller: its first three words. The
-  /// reserved word must be zero.
+  /// Read a `StreamPacket` from the caller: its fixed four words. Only the
+  /// four defined metadata flag bits may be set, and the final reserved word
+  /// must be zero. Timestamp, length and sequence bits are opaque stream data.
   func packet(at address: UInt64) -> InlineArray<4, UInt64>? {
     var words = InlineArray<4, UInt64>(repeating: 0)
     var span = words.mutableSpan
     // Invariant: The span is the caller's kernel scratch, exactly what `read` is documented to write.
     guard span.withUnsafeMutableBufferPointer({ unsafe read(address, into: $0) }),
+      (words[1] >> 32) & ~0xf == 0,
       words[3] == 0
     else { return nil }
     return words
@@ -254,7 +258,11 @@ public struct KernelStreamContext<M: StreamCallMachine> {
   // initializers were promised; a fresh stream is the caller's alone until
   // its handles are installed.
   public mutating func create(descriptor: UInt64, buffers address: UInt64) -> CallResult {
-    guard let shape = shape(at: descriptor) else { return failure(.invalidArgument) }
+    let shape: StreamShape
+    switch self.shape(at: descriptor) {
+    case .valid(let valid): shape = valid
+    case .refused(let refusal): return failure(refusal)
+    }
     let (buffers, refusal) = buffers(
       at: address, count: shape.bufferCount, bytes: shape.bufferSize,
       need: Self.bufferNeed(shape))
@@ -381,17 +389,22 @@ public struct KernelStreamContext<M: StreamCallMachine> {
       // Invariant: `streams` is the pinned space storage the context was promised at construction.
       outcome = unsafe streams.pointee.configure(
         held.stream, shape: nil, buffers: &none, status: UInt32(status))
-    } else if let shape = shape(at: descriptor) {
-      var (buffers, refusal) = buffers(
-        at: address, count: shape.bufferCount, bytes: shape.bufferSize,
-        need: Self.bufferNeed(shape))
-      outcome = refusal
-      if refusal == .submitted {
-        // Invariant: `streams` is the pinned space storage the context was promised at construction.
-        outcome = unsafe streams.pointee.configure(
-          held.stream, shape: shape, buffers: &buffers, status: 0)
-        // The new ring's references on a refusal, the old ring's otherwise.
-        discard(buffers)
+    } else {
+      switch self.shape(at: descriptor) {
+      case .valid(let shape):
+        var (buffers, refusal) = buffers(
+          at: address, count: shape.bufferCount, bytes: shape.bufferSize,
+          need: Self.bufferNeed(shape))
+        outcome = refusal
+        if refusal == .submitted {
+          // Invariant: `streams` is the pinned space storage the context was promised at construction.
+          outcome = unsafe streams.pointee.configure(
+            held.stream, shape: shape, buffers: &buffers, status: 0)
+          // The new ring's references on a refusal, the old ring's otherwise.
+          discard(buffers)
+        }
+      case .refused(let refusal):
+        outcome = refusal
       }
     }
     // Invariant: `streams` is the pinned space storage the context was promised at construction.
@@ -483,9 +496,14 @@ extension KernelStreamContext: StreamContext {
     case TarwinCall.streamFlush:
       if port != 0 { outcome = unsafe streams.pointee.flush(held.stream, reserve: reserve) }
     default:
-      if port != 0, let shape = unsafe shape(at: words[1]) {
-        outcome = unsafe streams.pointee.reconfigure(
-          held.stream, wanted: shape.words, reserve: reserve)
+      if port != 0 {
+        switch unsafe self.shape(at: words[1], requireNonzeroBufferSize: false) {
+        case .valid(let shape):
+          outcome = unsafe streams.pointee.reconfigure(
+            held.stream, wanted: shape.words, reserve: reserve)
+        case .refused(let refusal):
+          outcome = refusal
+        }
       }
     }
     // A stop's cancelled slots complete before the stop itself.

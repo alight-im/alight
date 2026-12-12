@@ -233,8 +233,12 @@ final class StreamTests: XCTestCase {
     let event = caller.next(stream.device)
     XCTAssertEqual(event?.words[2], 4242)
     XCTAssertEqual(event?.words[3], 960)
-    // A packet with its reserved word set is refused.
-    let bad = caller.put([0, 0, 0, 1], at: 512)
+    // A packet with a reserved metadata flag or its reserved word set is refused.
+    let badFlags = caller.put([0, UInt64(1) << 36, 0, 0], at: 512)
+    XCTAssertEqual(
+      caller.code(TarwinCall.streamEnqueue, [stream.client, 2, badFlags, caller.port, 1]),
+      Code.invalidArgument)
+    let bad = caller.put([0, 0, 0, 1], at: 576)
     XCTAssertEqual(
       caller.code(TarwinCall.streamEnqueue, [stream.client, 2, bad, caller.port, 1]),
       Code.invalidArgument)
@@ -322,6 +326,7 @@ final class StreamTests: XCTestCase {
     caller.enqueue(stream.client, 0)
     _ = caller.next(stream.device)
     XCTAssertEqual(caller.complete(stream.device, 0, status: 4), Code.invalidArgument)
+    XCTAssertEqual(caller.complete(stream.device, 0, flags: 0x10), Code.invalidArgument)
     XCTAssertEqual(caller.complete(stream.device, 0), 0)
   }
 
@@ -477,6 +482,14 @@ final class StreamTests: XCTestCase {
     XCTAssertEqual(
       create(caller.descriptor(class: 1, count: 4, size: 4096, flags: 1 << 9)), Code.invalidArgument)
     XCTAssertEqual(create(caller.descriptor(class: 1, count: 4, size: 0)), Code.invalidArgument)
+    // The fixed stream ceiling is exact: one byte past it is out of range,
+    // while a ring at the ceiling itself can be created.
+    let ceiling: UInt64 = 64 * 1024 * 1024
+    XCTAssertEqual(
+      create(caller.descriptor(class: 1, count: 4, size: ceiling + 1)), Code.outOfRange)
+    let ceilingRing = caller.ring(count: 2, bytes: ceiling, at: 3_136)
+    XCTAssertEqual(
+      create(caller.descriptor(class: 1, count: 2, size: ceiling), ceilingRing.address), 0)
     // Buffers shorter than the slot size.
     XCTAssertEqual(create(caller.descriptor(class: 1, count: 4, size: 8192)), Code.invalidArgument)
     // A name that is no Memory.
@@ -524,6 +537,13 @@ final class StreamTests: XCTestCase {
     XCTAssertEqual(event.map { Array($0.words[2..<6]) }, caller.words(at: 128, 4))
 
     let ring = caller.ring(count: 3, bytes: 8192, at: 3200)
+    // An accepted ring beyond the fixed stream ceiling is out of range and
+    // does not consume the pending reconfiguration.
+    let beyond = caller.descriptor(class: Device.audioInput, count: 3, size: 64 * 1024 * 1024 + 1)
+    XCTAssertEqual(
+      caller.code(TarwinCall.streamConfigure, [stream.device, beyond, ring.address, 0]),
+      Code.outOfRange)
+    XCTAssertNil(caller.take())
     let before = host.destroyedMemories
     for name in stream.ring { XCTAssertTrue(caller.close(name)) }
     XCTAssertEqual(
@@ -543,6 +563,29 @@ final class StreamTests: XCTestCase {
     XCTAssertEqual(
       caller.code(TarwinCall.streamConfigure, [stream.device, wanted, ring.address, 0]),
       Code.badState)
+  }
+
+  /// A zero size in a client's reconfiguration request asks the device to
+  /// compute it; only the ring the device accepts must carry the nonzero
+  /// negotiated size.
+  func testAZeroReconfigureSizeAsksTheDeviceToComputeIt() {
+    let host = Host()
+    var caller = Caller(host)
+    let stream = caller.stream(count: 2)
+    let wanted = caller.descriptor(class: Device.audioInput, count: 3, size: 0, at: 128)
+    let key = caller.submit(TarwinCall.streamReconfigure, [stream.client, wanted])
+    let event = caller.next(stream.device)
+    XCTAssertEqual(event?.kind, reconfigureEvent)
+    XCTAssertEqual(event.map { Array($0.words[2..<6]) }, caller.words(at: 128, 4))
+    let answer = caller.descriptor(class: Device.audioInput, count: 3, size: 8192, at: 256)
+    let ring = caller.ring(count: 3, bytes: 8192, at: 3200)
+    XCTAssertEqual(
+      caller.code(TarwinCall.streamConfigure, [stream.device, answer, ring.address, 0]), 0)
+    let done = caller.take()
+    XCTAssertEqual(done?.key, key)
+    XCTAssertEqual(done?.error, 0)
+    XCTAssertEqual(done?.result1, 8192)
+    XCTAssertEqual(done?.aux, 3)
   }
 
   /// A device that cannot take the new format refuses, and the stream

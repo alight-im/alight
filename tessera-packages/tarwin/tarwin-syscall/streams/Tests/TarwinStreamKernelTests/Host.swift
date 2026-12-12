@@ -427,9 +427,9 @@ struct Caller {
   /// `Stream.complete` of `slot` by the device end.
   mutating func complete(
     _ stream: UInt64, _ slot: UInt64, timestamp: UInt64 = 0, length: UInt64 = 0,
-    status: UInt64 = 0
+    flags: UInt64 = 0, status: UInt64 = 0
   ) -> UInt32 {
-    let packet = put([timestamp, length, 0, 0], at: 640)
+    let packet = put([timestamp, length | (flags << 32), 0, 0], at: 640)
     return code(TarwinCall.streamComplete, [stream, slot, packet, status])
   }
 
