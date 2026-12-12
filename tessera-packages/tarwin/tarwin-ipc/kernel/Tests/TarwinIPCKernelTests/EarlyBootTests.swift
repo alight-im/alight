@@ -99,6 +99,7 @@ private struct RecordingEarlyBootMachine<M: CallMachine>: EarlyBootMachine {
 
   var inner: KernelEarlyBootMachine<M>
   private(set) var released: [UInt64] = []
+  private(set) var closedEndpoints: [UInt64] = []
 
   mutating func makePair(for process: UInt64) -> (child: End, peer: End)? {
     inner.makePair(for: process)
@@ -113,6 +114,11 @@ private struct RecordingEarlyBootMachine<M: CallMachine>: EarlyBootMachine {
   mutating func writer(for peer: End) -> Write { inner.writer(for: peer) }
 
   mutating func closeKernelEnd(_ end: End) { inner.closeKernelEnd(end) }
+
+  mutating func closeKernelEndpoint(_ endpoint: UInt64) {
+    closedEndpoints.append(endpoint)
+    inner.closeKernelEndpoint(endpoint)
+  }
 
   mutating func releaseConsumedEndpoint(_ endpoint: UInt64) {
     released.append(endpoint)
@@ -646,19 +652,22 @@ final class KernelEarlyBootTests: XCTestCase {
     XCTAssertEqual(providerRegistration?.process, provider.pointee.koid)
     XCTAssertEqual(providerRegistration?.endpoint, 0)
     XCTAssertEqual(consumerRegistration?.process, consumer.pointee.koid)
-    guard let consumerPeer = consumerRegistration?.endpoint, consumerPeer != 0 else {
-      return XCTFail("consumer endpoint was not registered")
+    XCTAssertEqual(consumerRegistration?.endpoint, 0)
+    XCTAssertEqual(fixture.registry.pointee.closedEndpointCount, 1)
+    XCTAssertEqual(recording.closedEndpoints.count, 1)
+    guard let consumerPeer = recording.closedEndpoints.first else {
+      return XCTFail("consumer endpoint was not terminally closed")
     }
     XCTAssertNotEqual(consumerPeer, providerPeer)
     XCTAssertNotEqual(consumerBootstrap.endpoint, consumerPeer)
     XCTAssertEqual(host.channels.pointee.end(koid: consumerPeer)! & 1, 0)
 
     func receiveStartup(
-      process: UnsafeMutablePointer<ProcessCallState>, peerEndpoint: UInt64
+      process: UnsafeMutablePointer<ProcessCallState>, endpoint: UInt64
     ) -> (status: ChannelStatus, size: ChannelSize, bytes: [UInt8], names: [UInt64]) {
-      guard let peerEntry = host.channels.pointee.end(koid: peerEndpoint), peerEntry & 1 == 0
+      guard let endEntry = host.channels.pointee.end(koid: endpoint)
       else { return (.invalidHandle, ChannelSize(), [], []) }
-      let child = host.channels.pointee.ends(of: peerEntry >> 1).b
+      let child = host.channels.pointee.ends(of: endEntry >> 1).b
       var byteStorage = [UInt8](repeating: 0, count: 256)
       var nameStorage = [UInt64](repeating: 0, count: 4)
       var size = ChannelSize()
@@ -679,7 +688,17 @@ final class KernelEarlyBootTests: XCTestCase {
       )
     }
 
-    let consumerMessage = receiveStartup(process: consumer, peerEndpoint: consumerPeer)
+    // Settle the deliberate peer-end destruction before reading. The startup
+    // message is already queued for the child end and must drain exactly like
+    // any other message whose sender closed after writing it.
+    var terminalTransfers = ChannelWriteNoPageTransfers()
+    let terminalSettled = host.channels.pointee.settle(
+      limit: 1, cpu: 0, transfers: &terminalTransfers,
+      retire: { _ in XCTFail("closing an empty incoming boot direction retired an object") },
+      notify: { _ in })
+    XCTAssertEqual(terminalSettled, 1)
+
+    let consumerMessage = receiveStartup(process: consumer, endpoint: consumerBootstrap.endpoint)
     XCTAssertEqual(consumerMessage.status, .ok)
     XCTAssertEqual(consumerMessage.size.bytes, 64)
     XCTAssertEqual(consumerMessage.size.handles, 2)
@@ -736,7 +755,7 @@ final class KernelEarlyBootTests: XCTestCase {
         space: UnsafePointer(host.space), machine: machineForValidation),
       "the all-process first-frame proof must fail when any service has consumed startup handles")
 
-    let providerMessage = receiveStartup(process: provider, peerEndpoint: providerPeer)
+    let providerMessage = receiveStartup(process: provider, endpoint: providerPeer)
     XCTAssertEqual(providerMessage.status, .ok)
     XCTAssertEqual(providerMessage.size.bytes, 48)
     XCTAssertEqual(providerMessage.size.handles, 0)
@@ -751,8 +770,8 @@ final class KernelEarlyBootTests: XCTestCase {
     XCTAssertEqual(providerIdentity?.process, provider.pointee.koid)
     XCTAssertEqual(providerIdentity?.job, provider.pointee.job)
     XCTAssertEqual(handleCount(of: provider), 1)
-    XCTAssertEqual(fixture.objectDirectory.pointee.count, 2)
-    XCTAssertNotNil(fixture.objectDirectory.pointee.lookup(consumerPeer))
+    XCTAssertEqual(fixture.objectDirectory.pointee.count, 1)
+    XCTAssertNil(fixture.objectDirectory.pointee.lookup(consumerPeer))
     XCTAssertNotNil(fixture.objectDirectory.pointee.lookup(bootMemoryKoid))
     XCTAssertNil(fixture.objectDirectory.pointee.lookup(providerPeer))
   }

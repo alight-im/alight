@@ -112,15 +112,27 @@ final class BootChainTests: XCTestCase {
     // Consumed exactly once: the endpoint reverse lookups are retired. The
     // census is maintained as those consumption edges happen: the driver and
     // manager peers moved into init's message, while init's own bootstrap peer
-    // remains the one unconsumed registered end.
+    // is the one end left for terminal cleanup.
     XCTAssertNil(fixture.table.lookupEndpoint(initMessage.handles[1]))
     XCTAssertNil(fixture.table.lookupEndpoint(initMessage.handles[2]))
     XCTAssertEqual(fixture.table.consumedEndpointCount, 2)
 
+    // Init's own peer is the one end no wiring consumed. Completing the
+    // chain closes that kernel-held residue exactly once, after every startup
+    // write and registration, without closing either endpoint init consumed.
+    XCTAssertEqual(fixture.table.closedEndpointCount, 1)
+    XCTAssertEqual(harness.closed, [initPair.peer])
+    XCTAssertNil(fixture.table.lookupEndpoint(harness.koid(of: initPair.peer)))
+    XCTAssertFalse(harness.closed.contains(harness.pairs[0].peer))
+    XCTAssertFalse(harness.closed.contains(harness.pairs[1].peer))
+
     let handoff = fixture.table.endBootWindow()
     XCTAssertEqual(
-      handoff, BootServiceHandoff(newlyEnded: true, registrations: 3, consumedEndpoints: 2))
+      handoff,
+      BootServiceHandoff(
+        newlyEnded: true, registrations: 3, consumedEndpoints: 2, closedEndpoints: 1))
     XCTAssertEqual(handoff.unconsumedEndpoints, 1)
+    XCTAssertEqual(handoff.openEndpoints, 0)
     for index in 0..<3 {
       XCTAssertNil(fixture.table.lookup(name: fixture.names[index]), "service \(index)")
     }

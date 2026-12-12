@@ -242,11 +242,16 @@ final class BootChainBenchmarkTests: XCTestCase {
     XCTAssertEqual(outcome, .ready(count))
     print("full boot of the 64-service chain: \(elapsed) ns")
     XCTAssertEqual(table.count, count)
-    // Every peer end consumed exactly once: no endpoint reverse lookup of
-    // the chain survives.
+    // Every peer end consumed by the chain has no endpoint reverse lookup;
+    // the one end nobody consumed — the chain head started last — is closed
+    // exactly once by terminal cleanup instead of remaining kernel-held.
     for pair in harness.pairs.dropLast() {
       XCTAssertNil(table.lookupEndpoint(harness.koid(of: pair.peer)))
     }
+    XCTAssertEqual(table.consumedEndpointCount, count - 1)
+    XCTAssertEqual(table.closedEndpointCount, 1)
+    XCTAssertEqual(harness.closed, [harness.pairs.last!.peer])
+    XCTAssertNil(table.lookupEndpoint(harness.koid(of: harness.pairs.last!.peer)))
     XCTAssertLessThan(elapsed, 50_000_000, "the boot chain diverged")
   }
 }

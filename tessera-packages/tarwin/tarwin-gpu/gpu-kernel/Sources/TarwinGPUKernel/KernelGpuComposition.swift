@@ -9,11 +9,14 @@ import TarwinSyscall
 /// composition only so a kernel machine can conform once. Device-memory
 /// charging is named through ``GpuDeviceMemoryServiceMachine`` rather than
 /// the bare hook protocol so a production machine carries the one footprint
-/// ledger and lifecycle publication edge those hooks must use; fence,
-/// doorbell-mapping, address-draw and memory-mapping services remain
-/// machine-specific. No implementation is hidden by this type.
+/// ledger and lifecycle publication edge those hooks must use. Doorbell
+/// backing is named through ``GpuDoorbellBackingServiceMachine`` so the
+/// machine carries the fixed registered-enumeration table that hook uses;
+/// fence, platform doorbell-mapping, address-draw and memory-mapping
+/// services remain machine-specific. No implementation is hidden by this
+/// type.
 public typealias KernelGpuMachine = FenceCallMachine & GpuDeviceMemoryServiceMachine
-  & DoorbellCallMachine & AddressReservationCallMachine
+  & GpuDoorbellBackingServiceMachine & AddressReservationCallMachine
 
 /// The complete GPU call surface of one calling thread, composed without
 /// heap allocation or type erasure (Tarwin.md sections 22.1 through 22.4).
@@ -64,11 +67,11 @@ public struct KernelGpuCallProvider<M: KernelGpuMachine>: CallProvider {
     doorbellSpace: UnsafePointer<KernelDoorbellSpace>,
     addressSpace: UnsafePointer<KernelAddressReservationSpace>
   ) {
-    let clientFences = KernelGpuFenceContext(calls: calls, space: fenceSpace)
-    let driverFences = KernelGpuFenceContext(calls: calls, space: fenceSpace)
-    let memory = KernelGpuMemoryContext(calls: calls, space: memorySpace)
-    let doorbells = KernelGpuDoorbellContext(calls: calls, space: doorbellSpace)
-    let addresses = KernelGpuAddressContext(calls: calls, space: addressSpace)
+    let clientFences = unsafe KernelGpuFenceContext(calls: calls, space: fenceSpace)
+    let driverFences = unsafe KernelGpuFenceContext(calls: calls, space: fenceSpace)
+    let memory = unsafe KernelGpuMemoryContext(calls: calls, space: memorySpace)
+    let doorbells = unsafe KernelGpuDoorbellContext(calls: calls, space: doorbellSpace)
+    let addresses = unsafe KernelGpuAddressContext(calls: calls, space: addressSpace)
     chain = CallProviderRouter(
       first: CallProviderRouter(
         first: CallProviderRouter(
@@ -273,3 +276,10 @@ public struct KernelGpuGroupTeardown<Base: GroupTeardown & ~Copyable, M: KernelG
   @_semantics("tarwin.context.any")
   public mutating func reset(group: UInt64) -> Bool { base.reset(group: group) }
 }
+
+/// `DeviceCallMachine` names a copyable teardown value. A platform teardown
+/// made only of copyable handles therefore remains copyable when the GPU
+/// ordering adapter wraps it: the adapter adds only copyable lifecycle and
+/// machine veneers. One whose base is noncopyable keeps the adapter
+/// noncopyable with it.
+extension KernelGpuGroupTeardown: Copyable where Base: Copyable {}

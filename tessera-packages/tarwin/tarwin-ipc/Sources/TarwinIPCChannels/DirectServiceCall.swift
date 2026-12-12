@@ -412,7 +412,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   }
 }
 
-extension DirectServiceCall where CPU: DirectSwitchEndingCPU {
+extension DirectServiceCall where CPU: DirectSwitchEndingCPU, CPU: ~Copyable {
   /// Expire the call and return the donated scheduling context with the
   /// explicit direct-operation end. As in the ordinary form, the local call
   /// state changes only after both the exactly-once expiry transition and

@@ -790,6 +790,168 @@ func posixError() -> ClientError {
   ClientError(String(cString: strerror(errno)))
 }
 
+// MARK: - bounded waits
+//
+// A file system front end (FUSE, FSKit) answers the kernel: whatever a
+// network operation does, the caller in the kernel must hear an answer
+// within a bounded time. An unbounded wait puts the calling process in an
+// uninterruptible sleep — a `rm -rf` of a build tree was observed wedged
+// that way for half an hour, unkillable, because folder fills retried a
+// dead server for minutes each — and enough of them wedge everything the
+// mount serves. The operations below therefore never wait on the network
+// without a bound: past it, the kernel hears ETIMEDOUT and the work, still
+// finishing in the background, is dropped.
+
+/// How long the network operations a file system front end serves may
+/// wait. Everything here is a bound, never a target: the operation
+/// answering in milliseconds is the ordinary case, the bound only decides
+/// when a silence becomes an error the kernel can hear.
+public struct MountNetworkTimeouts: Sendable {
+  /// The longest one folder's listing may keep a caller waiting. A
+  /// listing is a few kilobytes of metadata; one that has not arrived in
+  /// a minute means the server is not answering at all.
+  public var listing: Duration
+  /// The least a blob's download may wait, however small the blob.
+  public var blobFloor: Duration
+  /// The rate a blob download is allowed at worst: the wait scales with
+  /// the blob's size at this rate, so a large file on a slow link
+  /// completes while a dead server still fails its reads.
+  public var blobBytesPerSecond: UInt64
+  /// After a timeout, how long every operation fails fast before one
+  /// probe tests the server again.
+  public var serverDownCooldown: Duration
+
+  public init(
+    listing: Duration = .seconds(60),
+    blobFloor: Duration = .seconds(90),
+    blobBytesPerSecond: UInt64 = 256 * 1024,
+    serverDownCooldown: Duration = .seconds(10)
+  ) {
+    self.listing = listing
+    self.blobFloor = blobFloor
+    self.blobBytesPerSecond = blobBytesPerSecond
+    self.serverDownCooldown = serverDownCooldown
+  }
+
+  /// The longest the download of a blob of `size` bytes may wait: the
+  /// floor for small files, the scaled wait once it is longer.
+  func blob(size: UInt64) -> Duration {
+    guard blobBytesPerSecond > 0 else { return blobFloor }
+    let scaled = Duration.seconds(size / blobBytesPerSecond)
+    return scaled > blobFloor ? scaled : blobFloor
+  }
+}
+
+/// One answer of a race: the first `finish` wins, later ones are dropped.
+/// The waiter is resumed exactly once even when the race is already lost
+/// by the time it starts waiting.
+private final class ResumeOnce<Value: Sendable>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var outcome: Result<Value, any Error>?
+  private var waiters: [CheckedContinuation<Result<Value, any Error>, Never>] = []
+
+  func finish(_ result: Result<Value, any Error>) {
+    lock.lock()
+    guard outcome == nil else {
+      lock.unlock()
+      return
+    }
+    outcome = result
+    let resumed = waiters
+    waiters = []
+    lock.unlock()
+    for waiter in resumed {
+      waiter.resume(returning: result)
+    }
+  }
+
+  func value() async -> Result<Value, any Error> {
+    await withCheckedContinuation { continuation in
+      lock.lock()
+      if let outcome {
+        lock.unlock()
+        continuation.resume(returning: outcome)
+      } else {
+        waiters.append(continuation)
+        lock.unlock()
+      }
+    }
+  }
+}
+
+/// `body` with a hard upper bound on the wait: past `limit` the caller
+/// gets `timeout` even if the work never answers. The worker is cancelled
+/// then — every wait inside it is cancellable (a request, a sleep) — but
+/// the caller does not depend on that: whatever a stuck worker still does
+/// finishes in the background and is dropped, so even a wait that cannot
+/// be cancelled never again wedges the kernel caller.
+func withinBoundedWait<T: Sendable>(
+  _ limit: Duration, timeout failure: FileSystemFailure,
+  _ body: @escaping @Sendable () async throws -> T
+) async throws -> T {
+  let once = ResumeOnce<T>()
+  let worker = Task {
+    do {
+      once.finish(.success(try await body()))
+    } catch {
+      once.finish(.failure(error))
+    }
+  }
+  let watchdog = Task {
+    do { try await Task.sleep(for: limit) } catch { return }
+    worker.cancel()
+    once.finish(.failure(failure))
+  }
+  let result = await once.value()
+  watchdog.cancel()
+  return try result.get()
+}
+
+/// A mount's memory of whether the server answers, shared by every
+/// operation the file system front end serves. When the server stops
+/// answering, the first operation pays the bounded wait; everything behind
+/// it fails fast instead of each paying it again — a `rm -rf` over a tree
+/// of unfilled folders errors through in seconds rather than costing one
+/// full timeout per folder — and one probe at a time tests recovery, so a
+/// server that is back is used again without a restart.
+private actor MountServerState {
+  /// The earliest a probe may try again; set when an operation times out.
+  private var unreachableUntil: ContinuousClock.Instant?
+  /// One probe at a time while the server is believed down.
+  private var probeInFlight = false
+
+  /// How long after a timeout the server is tried only by probes.
+  private let cooldown: Duration
+
+  init(cooldown: Duration) {
+    self.cooldown = cooldown
+  }
+
+  /// Whether the caller may start its network operation. While the server
+  /// is believed down, everything fails fast until the cooldown passes;
+  /// then one probe at a time may try, so recovery is noticed without a
+  /// restart and a still-dead server costs one bounded wait per cooldown.
+  func mayProceed() -> Bool {
+    guard let until = unreachableUntil else { return true }
+    guard !probeInFlight, ContinuousClock.now >= until else { return false }
+    probeInFlight = true
+    return true
+  }
+
+  /// The server answered — a success, or a prompt error it produced. The
+  /// outage, if any, is over.
+  func noteAnswered() {
+    unreachableUntil = nil
+    probeInFlight = false
+  }
+
+  /// An operation reached its bound without an answer.
+  func noteTimedOut() {
+    probeInFlight = false
+    unreachableUntil = ContinuousClock.now + cooldown
+  }
+}
+
 // MARK: - inode numbers
 
 /// How many locks guard downloads and fills (by path) — `backing.rs`'s
@@ -1360,14 +1522,23 @@ public struct Backing: Sendable {
   private let openFiles = OpenFileTable()
   /// Spots bulk reads under a folder and downloads the rest of it.
   private let prefetcher = ReadPatternPrefetcher()
+  /// Whether the server answers, shared by the operations the mount serves.
+  private let serverState: MountServerState
+  /// The bounds every network operation the mount serves waits within.
+  public let networkTimeouts: MountNetworkTimeouts
 
   /// `persistentInodes` journals inode numbers beside `files`, so a FUSE
   /// mount keeps them across daemon restarts. An FSKit volume's item
   /// identifiers live only as long as its mount, so it keeps them in memory:
   /// no file write on the path of every new name.
-  public init(workspace: Workspace, files: URL, persistentInodes: Bool = true) {
+  public init(
+    workspace: Workspace, files: URL, persistentInodes: Bool = true,
+    networkTimeouts: MountNetworkTimeouts = MountNetworkTimeouts()
+  ) {
     self.workspace = workspace
     self.files = files
+    self.networkTimeouts = networkTimeouts
+    serverState = MountServerState(cooldown: networkTimeouts.serverDownCooldown)
     inodes = InodeJournal(
       journal: persistentInodes ? siblingURL(files, extension: "inodes") : nil)
   }
@@ -1446,7 +1617,13 @@ public struct Backing: Sendable {
     guard hasXattr(full, BackingAttributes.unfilled) else { return }
     try await underLock(dir) {
       guard hasXattr(full, BackingAttributes.unfilled) else { return }
-      let entries = try await workspace.listing(dir)
+      let entries = try await mountNetwork(
+        networkTimeouts.listing,
+        timeout: FileSystemFailure(
+          ETIMEDOUT, "list \(dir): the server did not answer in time")
+      ) {
+        try await self.workspace.listing(dir)
+      }
       try fillBackingDirectory(full, entries: entries)
       await workspace.markPopulated(dir)
     }
@@ -1471,7 +1648,7 @@ public struct Backing: Sendable {
       else {
         return
       }
-      let openBlob = try await workspace.openBlob(id)
+      let openBlob = try await openBlobBounded(id, placeholder: full)
       defer { openBlob.close() }
       guard let metadata = try FileStat.lookupFollowing(full) else {
         return
@@ -1592,9 +1769,52 @@ public struct Backing: Sendable {
   public func open(_ inode: UInt64) async throws {
     let location = try await location(ofInode: inode)
     if let blob = placeholderBlob(location.full) {
-      try await openBlobs.retain(inode) { try await workspace.openBlob(blob) }
+      try await openBlobs.retain(inode) {
+        try await self.openBlobBounded(blob, placeholder: location.full)
+      }
     }
     await openFiles.retain(inode)
+  }
+
+  /// A network operation the mount serves: bounded by `withinBoundedWait`,
+  /// and failing fast while the server is believed down, so one dead
+  /// server never wedges the volume's callers one timeout at a time. A
+  /// prompt error is the server answering — only a silence past the bound
+  /// marks it down.
+  private func mountNetwork<T: Sendable>(
+    _ limit: Duration, timeout failure: FileSystemFailure,
+    _ body: @escaping @Sendable () async throws -> T
+  ) async throws -> T {
+    guard await serverState.mayProceed() else {
+      throw failure
+    }
+    do {
+      let value = try await withinBoundedWait(limit, timeout: failure, body)
+      await serverState.noteAnswered()
+      return value
+    } catch let timedOut as FileSystemFailure where timedOut.code == ETIMEDOUT {
+      await serverState.noteTimedOut()
+      throw timedOut
+    } catch {
+      await serverState.noteAnswered()
+      throw error
+    }
+  }
+
+  /// `workspace.openBlob` under the bounded wait every file system caller
+  /// gets. The sparse placeholder's size is the blob's size, so the bound
+  /// follows the download's real cost: a large file on a slow link
+  /// completes, while a server that is not answering fails the operation
+  /// with ETIMEDOUT instead of hanging its process without a bound.
+  private func openBlobBounded(_ id: String, placeholder full: URL) async throws -> OpenBlob {
+    let size = (try? FileStat.lookupFollowing(full))?.size ?? 0
+    return try await mountNetwork(
+      networkTimeouts.blob(size: size),
+      timeout: FileSystemFailure(
+        ETIMEDOUT, "download \(full.path(percentEncoded: false)): the server did not answer in time")
+    ) {
+      try await self.workspace.openBlob(id)
+    }
   }
 
   /// A file not downloaded yet is being read. When reads gather under one
@@ -1662,7 +1882,7 @@ public struct Backing: Sendable {
       if let held = await openBlobs.held(inode), held.id == blob {
         return try held.read(at: offset, length: Int(size))
       }
-      let reader = try await workspace.openBlob(blob)
+      let reader = try await openBlobBounded(blob, placeholder: location.full)
       defer { reader.close() }
       return try reader.read(at: offset, length: Int(size))
     }
@@ -1689,7 +1909,7 @@ public struct Backing: Sendable {
     let full = location.full
     if let blob = placeholderBlob(full) {
       if let path = location.path { notePlaceholderRead(path) }
-      return .blob(try await workspace.openBlob(blob))
+      return .blob(try await openBlobBounded(blob, placeholder: full))
     }
     let descriptor = posixOpen(full.path(percentEncoded: false), O_RDONLY)
     guard descriptor >= 0 else {

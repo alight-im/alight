@@ -114,6 +114,14 @@ extension BootHarness: EarlyBootMachine {
     events.append(.close(end: end))
     closed.append(end)
   }
+
+  func closeKernelEndpoint(_ endpoint: UInt64) {
+    for pair in pairs where koid(of: pair.peer) == endpoint {
+      closeKernelEnd(pair.peer)
+      return
+    }
+    preconditionFailure("terminal cleanup named an endpoint this harness never created")
+  }
 }
 
 /// Storage helper: a pinned slab of slots plus the three bucket arrays, in

@@ -860,7 +860,15 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(lanes.schedulerBinding(on: 1), restored1.execution)
     XCTAssertEqual(lanes.sleepTimerBinding(on: 0), restored0.sleepTimer)
     XCTAssertEqual(lanes.sleepTimerBinding(on: 1), restored1.sleepTimer)
+    let lane0 = try XCTUnwrap(lanes.lane(on: 0))
+    XCTAssertEqual(
+      programKernelSchedulerWake(
+        lane: &lane0.pointee, binding: restored0.execution,
+        schedulerWake: .atMonotonic(300), clock: clock, hardware: &hardware0),
+      .programmed(300))
+    XCTAssertEqual(lane0.pointee.programmedComparator, 300)
     XCTAssertEqual(lanes.restoreScheduler(on: 0), restored0)
+    XCTAssertNil(lane0.pointee.programmedComparator)
     XCTAssertNil(lanes.restoreScheduler(on: 2))
   }
 

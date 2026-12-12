@@ -2,9 +2,10 @@ import TarwinABI
 
 /// The outcome of running a whole boot wiring. `ready` counts the services
 /// started and registered; every one of them holds its bootstrap channel
-/// with its startup message as the one message the channel carries, and
-/// the composition may now start their main threads — no service observes
-/// another's start, only the channels it was given.
+/// with its startup message as the one message the channel carries, every
+/// wired peer capability has exactly its message or terminal-close owner,
+/// and the composition may now start their main threads — no service
+/// observes another's start, only the channels it was given.
 public enum BootChainOutcome: Equatable {
   case ready(Int)
   case failed(BootChainFailure)
@@ -40,6 +41,11 @@ public enum BootChainFailure: Equatable {
 /// init, the DeviceKit manager, the boot-device drivers). It validates the
 /// wiring once, orders it so a referenced service always starts before its
 /// consumers, and runs `EarlyServiceBoot.start` for each in that order.
+/// Successful completion is also the terminal ownership edge of every
+/// bootstrap peer endpoint: an end consumed into a startup message is left
+/// untouched, while an end no service consumed is first retired from
+/// boot-service endpoint attribution and then closed exactly once through the
+/// machine, so no kernel-held client reference survives boot.
 ///
 /// The driver owns no storage of its own: the composition supplies the
 /// order buffer (`order`, exactly the service count), the encode scratch
@@ -91,6 +97,27 @@ public enum BootChain {
         return .failed(.service(service, outcome))
       }
       started += 1
+    }
+
+    // A bootstrap peer end has exactly two terminal ownership outcomes at a
+    // completed chain: either a startup message consumed it, or no wiring did
+    // and the kernel must close the one boot-chain reference it still holds.
+    // The second transition is deliberate, not service death. Retire endpoint
+    // discovery in the registry before dropping the reference so object
+    // destruction routed through the normal lifecycle cannot be misattributed
+    // as an early-service endpoint close. Consumed endpoints have registration
+    // endpoint zero and are never touched here: their capabilities now belong
+    // to the startup messages that carry them.
+    for service in 0..<services.count {
+      guard let registration = unsafe table.lookup(name: unsafe services[service].name) else {
+        preconditionFailure("registered boot service missing at terminal endpoint cleanup")
+      }
+      guard registration.endpoint != 0 else { continue }
+      precondition(
+        table.closeUnconsumedEndpoint(
+          token: registration.token, endpoint: registration.endpoint),
+        "bootstrap endpoint consumption state changed during terminal cleanup")
+      machine.closeKernelEndpoint(registration.endpoint)
     }
     return .ready(started)
   }

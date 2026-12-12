@@ -50,10 +50,12 @@ public enum BootServiceDeath {
   /// Attribute the close of endpoint `endpoint` while it is still
   /// registered. A bootstrap peer end already consumed into a startup
   /// message never reaches this lookup — consumption retired the endpoint
-  /// reverse lookup with the write — so a hit here is exact: the
-  /// kernel-held end of a live service registration is gone before the
-  /// wiring gave it to anyone, and the registration is withdrawn with the
-  /// same reporting as a death.
+  /// reverse lookup with the write — and an unconsumed end terminally closed
+  /// by completed-chain cleanup is retired before that deliberate close. A
+  /// hit here is therefore exact: the kernel-held end of a live service
+  /// registration is gone before the wiring gave it to anyone or the chain
+  /// completed, and the registration is withdrawn with the same reporting as
+  /// a death.
   @_semantics("tarwin.context.any")
   public static func endpointClosed(
     _ endpoint: UInt64,

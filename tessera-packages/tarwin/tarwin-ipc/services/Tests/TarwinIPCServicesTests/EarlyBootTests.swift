@@ -189,6 +189,37 @@ final class EarlyBootTests: XCTestCase {
     XCTAssertEqual(machine.closed.count, 1)
   }
 
+  /// The service currently booting is not registered while its entries are
+  /// resolved, so registry admission alone cannot protect its own peer end.
+  /// A kernel-object ordinal naming that same end is still a conflicting
+  /// representation and fails before consumption or publication.
+  func testKernelObjectCannotNameTheCurrentBootstrapPeer() {
+    var fixture = Fixture()
+    defer { fixture.storage.destroy() }
+    let services = fixture.wiring()
+    defer { services.deallocate() }
+    let (scratch, tags, handles) = fixture.scratchBuffers()
+    defer {
+      scratch.deallocate()
+      tags.deallocate()
+      handles.deallocate()
+    }
+    var machine = fixture.harness
+    // The harness's first pair is child 1, peer 2; its koid spelling is the
+    // exact one `EarlyServiceBoot` passes as the local endpoint.
+    let firstPeerKoid = UInt64(2) &* 1_000_003 &+ 17
+    let outcome = EarlyServiceBoot.start(
+      service: 0, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
+      machine: &machine, process: 100, identity: machine.makeIdentity(),
+      objects: { ordinal in ordinal == 1 ? firstPeerKoid : nil },
+      scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(outcome, .resolutionFailed(.conflictingObject, 0))
+    XCTAssertNil(fixture.table.lookup(name: fixture.names[0]))
+    XCTAssertTrue(machine.published.isEmpty)
+    XCTAssertTrue(machine.releasedConsumed.isEmpty)
+    XCTAssertEqual(machine.closed.count, 1)
+  }
+
   func testWriteFailureRestoresConsumedPeerEndpoints() {
     var fixture = Fixture()
     defer { fixture.storage.destroy() }

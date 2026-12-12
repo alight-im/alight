@@ -447,9 +447,10 @@ public struct KernelBootStartupWriteOwner<M: CallMachine>: StartupChannelWriteOw
 /// creator reference of the peer end is the kernel's boot-chain reference: it
 /// keeps the endpoint alive
 /// while its koid is registered in the boot service table and startup object
-/// directory, and `releaseConsumedEndpoint` drops it exactly once after the
+/// directory. `releaseConsumedEndpoint` drops it exactly once after the
 /// privileged startup write has moved that endpoint into the consumer's
-/// message. No hidden directory reference exists.
+/// message; `closeKernelEndpoint` drops it exactly once at completed-chain
+/// cleanup when no wiring consumed it. No hidden directory reference exists.
 ///
 /// Failure before publication is exact. `closeKernelEnd` withdraws a peer end
 /// from the object directory and drops the one creator reference of either
@@ -457,7 +458,11 @@ public struct KernelBootStartupWriteOwner<M: CallMachine>: StartupChannelWriteOw
 /// whose production implementation routes IPC objects back to their spaces for
 /// deferred settlement. A failure after the child handle was installed is a
 /// boot failure for the process as a whole, so the machine does not partially
-/// dismantle the child behind the task lifecycle's back.
+/// dismantle the child behind the task lifecycle's back. Successful chain
+/// completion uses the same withdrawal once for every peer endpoint no wiring
+/// consumed: the registry has already retired that endpoint's death-attribution
+/// edge, and dropping the boot-chain reference closes it while the startup
+/// message queued for the child drains.
 ///
 /// The object directory, staging table, process directory, channel space and
 /// object space are all pinned kernel storage. The boot chain serializes every
@@ -698,6 +703,28 @@ public struct KernelEarlyBootMachine<M: CallMachine>: EarlyBootMachine {
       break
     }
     unsafe releaseEndReference(header)
+  }
+
+  /// Close the still kernel-held bootstrap peer endpoint the completed wiring
+  /// never consumed. The endpoint must still be the registered `.a` object of
+  /// one of this machine's bootstrap pairs; terminal cleanup has already
+  /// retired it in the boot-service registry, so the destruction hook's
+  /// ordinary channel close routing cannot withdraw that service as a death.
+  /// Unlike `releaseConsumedEndpoint` there is no moved message capability:
+  /// dropping this reference really closes the endpoint while leaving the
+  /// already published startup message to drain through the child end.
+  // Invariant: exactly the boot-chain reference documented on the endpoint
+  // remains here. The directory borrow is withdrawn before that reference is
+  // released, and terminal cleanup runs at most once for the endpoint.
+  @_semantics("tarwin.context.any")
+  public mutating func closeKernelEndpoint(_ endpoint: UInt64) {
+    guard let object = unsafe startupObjects.pointee.lookup(endpoint),
+      unsafe channels.pointee.owns(object.header)
+    else {
+      preconditionFailure("unconsumed bootstrap endpoint was not a registered kernel channel end")
+    }
+    precondition(unsafe startupObjects.pointee.unregister(endpoint))
+    unsafe releaseEndReference(object.header)
   }
 
   /// Release the kernel's exactly-once-consumed peer endpoint after its

@@ -135,7 +135,7 @@ extension DirectSwitchCPU where Self: ~Copyable {
 /// they consume a still-live receiver or donation and answer false for a
 /// stale token. They never create a second completion path; the value of
 /// `end` only travels to the thread whose direct operation resumes.
-public protocol DirectSwitchEndingCPU: DirectSwitchCPU {
+public protocol DirectSwitchEndingCPU: DirectSwitchCPU, ~Copyable {
   associatedtype End
 
   /// Withdraw a still-parked receiver and make its direct operation resume
@@ -209,7 +209,8 @@ public struct DirectSwitchCPUHandle<CPU: DirectSwitchCPU & ~Copyable>: DirectSwi
   }
 }
 
-extension DirectSwitchCPUHandle: DirectSwitchEndingCPU where CPU: DirectSwitchEndingCPU {
+extension DirectSwitchCPUHandle: DirectSwitchEndingCPU
+where CPU: DirectSwitchEndingCPU, CPU: ~Copyable {
   public typealias End = CPU.End
 
   /// Forward the explicit terminal cause exactly as the base withdrawal is

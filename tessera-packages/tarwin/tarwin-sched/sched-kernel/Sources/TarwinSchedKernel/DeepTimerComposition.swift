@@ -804,22 +804,55 @@ public func withdrawEvacuatedKernelSchedulerDeadlineSourceAndRemoteNeed(
     lane: &lane, binding: binding, clock: clock, counter: counter)
 }
 
-/// Restore both scheduler registrations after CPU-offline comparator loss.
-/// The execution and exact sleep-queue sources are independent keys but one
-/// restoration transaction: failure to create the sleep registration removes
-/// the just-created execution registration rather than leaving hotplug with
-/// half of the scheduler composition. Comparator belief is discarded before
-/// either registration because hardware power loss may have dropped the
-/// compare while no owner could repair the lane.
-// Invariant: as `restoreKernelSchedulerDeadlineSourceAfterHardwareLoss`.
+/// Restore both scheduler registrations after CPU-offline comparator loss,
+/// reusing the exact stored pair when it survived center withdrawal as live
+/// scheduler identity. Calling this operation is itself positive evidence
+/// that the architectural comparator may have been lost, so comparator belief
+/// is discarded even when the center registrations are reused. A repeated or
+/// disorderly restoration therefore cannot keep trusting a compare word from
+/// before the power transition.
+///
+/// The key-carrying transaction is exact about conflicting center evidence:
+/// both keys live with their scheduler tokens are the reused pair; both keys
+/// dead are replaced as one transaction; exactly one live key, only one
+/// stored key, or a live key carrying another token or domain is a conflict
+/// and gains no duplicate projection beside it. Failure to create the sleep
+/// registration removes the just-created execution registration rather than
+/// leaving hotplug with half of the scheduler composition. Nil keys mean the
+/// caller has no previous generation to validate and the operation is the
+/// initial/replacement registration transaction.
+// Invariant: as `registerKernelSchedulerDeadlineSource`; the keys are the
+// caller's stable stored generation for this same lane and CPU, and the lane
+// is serialized with every publication, withdrawal and restoration.
 @_semantics("tarwin.context.any")
 public func restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
-  lane: inout DeepTimerLane, cpu: Int
+  lane: inout DeepTimerLane, cpu: Int,
+  executionKey: DeepDeadlineKey?, sleepTimerKey: DeepDeadlineKey?
 ) -> KernelSchedulerDeepDeadlineSources? {
-  guard kernelSchedulerDeepDeadlineToken(on: cpu) != nil,
-    kernelSchedulerSleepQueueIdentity(on: cpu) != nil
+  guard let schedulerToken = kernelSchedulerDeepDeadlineToken(on: cpu),
+    let sleepIdentity = kernelSchedulerSleepQueueIdentity(on: cpu)
   else { return nil }
   lane.noteComparatorHardwareLost()
+
+  if executionKey != nil || sleepTimerKey != nil {
+    guard let executionKey, let sleepTimerKey else { return nil }
+    let executionDomain = lane.deadlineSourceDomain(executionKey)
+    let sleepDomain = lane.deadlineSourceDomain(sleepTimerKey)
+    let executionValid = executionDomain == .monotonic
+      && lane.deadlineSourceToken(executionKey) == schedulerToken
+    let sleepValid = sleepDomain == .monotonic
+      && lane.deadlineSourceToken(sleepTimerKey) == sleepIdentity
+    if executionValid && sleepValid {
+      return KernelSchedulerDeepDeadlineSources(
+        cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepTimerKey, lane: lane)
+    }
+    // A live registration is conflict evidence even when its token is wrong:
+    // registering another execution or sleep projection beside it would make
+    // later ownership proof ambiguous. Only a pair whose registrations are
+    // both dead may be replaced.
+    if executionDomain != nil || sleepDomain != nil { return nil }
+  }
+
   guard let execution = registerKernelSchedulerDeadlineSource(lane: &lane, cpu: cpu)
   else { return nil }
   guard let sleepTimer = registerKernelSchedulerSleepTimerDeadlineSource(lane: &lane, cpu: cpu)
@@ -828,6 +861,19 @@ public func restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
     return nil
   }
   return KernelSchedulerDeepDeadlineSources(execution: execution, sleepTimer: sleepTimer)
+}
+
+/// Restore both scheduler registrations after CPU-offline comparator loss.
+/// This is the no-stored-generation form of the exact restoration transaction
+/// above: the platform has no live pair to reuse, so both registrations are
+/// created after comparator belief is discarded.
+// Invariant: as the key-carrying form.
+@_semantics("tarwin.context.any")
+public func restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
+  lane: inout DeepTimerLane, cpu: Int
+) -> KernelSchedulerDeepDeadlineSources? {
+  restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
+    lane: &lane, cpu: cpu, executionKey: nil, sleepTimerKey: nil)
 }
 
 /// Withdraw both scheduler sources on their owning CPU and repair that CPU's

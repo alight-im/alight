@@ -252,30 +252,27 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
   /// identity-valid the pair is reused; otherwise new center generations are
   /// registered under the same processor identities and replace the dead stored
   /// keys. Nil means the CPU is absent, the fixed center cannot accept the
-  /// replacement pair, or exactly half of the old pair survives — conflicting
-  /// evidence that must not gain a duplicate projection beside it. The new
+  /// replacement pair, or conflicting live evidence survives — exactly half of
+  /// the old pair, one missing stored key or a live registration with another
+  /// token must not gain a duplicate projection beside it. The new
   /// registrations carry no wake until the CPU's first scheduler settle
-  /// publishes them. A replacement pair also discards the lane's comparator
-  /// belief: evacuation withdrawal is part of a CPU-offline transition, after
-  /// which hardware may have lost the compare even when the remote withdrawal
-  /// path could not touch it. The next program therefore writes from proven
-  /// center state instead of trusting a stale word.
+  /// publishes them. Reused or replacement identity both discard the lane's
+  /// comparator belief: calling restoration is positive evidence of the
+  /// CPU-offline transition in which hardware may have lost the compare, even
+  /// when the center generation survived. The next program therefore writes
+  /// from proven center state instead of trusting a stale word.
   @discardableResult
   public func restoreScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineSources? {
-    guard cpu >= 0, cpu < schedulerSourceStorage.count, let lane = lane(on: cpu)
+    guard cpu >= 0, cpu < schedulerSourceStorage.count,
+      cpu < sleepTimerSourceStorage.count, let lane = lane(on: cpu)
     else { return nil }
-    if let live = schedulerSources(on: cpu) { return live }
-    // Restoration is a pair transaction. A half-live composition is
-    // conflicting center evidence, never authorization to register a second
-    // execution or sleep projection beside the surviving one.
-    guard schedulerBinding(on: cpu) == nil, sleepTimerBinding(on: cpu) == nil
+    guard let restored = restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
+      lane: &lane.pointee, cpu: cpu,
+      executionKey: schedulerSourceStorage[cpu], sleepTimerKey: sleepTimerSourceStorage[cpu])
     else { return nil }
-    guard let replacement = restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
-      lane: &lane.pointee, cpu: cpu)
-    else { return nil }
-    schedulerSourceStorage[cpu] = replacement.execution.key
-    sleepTimerSourceStorage[cpu] = replacement.sleepTimer.key
-    return replacement
+    schedulerSourceStorage[cpu] = restored.execution.key
+    sleepTimerSourceStorage[cpu] = restored.sleepTimer.key
+    return restored
   }
 }
 

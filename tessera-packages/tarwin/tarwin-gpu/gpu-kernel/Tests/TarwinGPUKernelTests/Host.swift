@@ -55,6 +55,10 @@ final class Host: @unchecked Sendable {
   let board = Board()
   let fences: UnsafeMutablePointer<KernelFenceSpace>
   let doorbells: UnsafeMutablePointer<KernelDoorbellSpace>
+  /// The host composition's fixed backing-evidence table. Doorbell tests can
+  /// either register real table evidence or use the board's deliberately
+  /// variable enumeration dictionary for negative and adaptive cases.
+  var doorbellBackingTable: GpuDoorbellBackingTable!
   let deviceMemory: UnsafeMutablePointer<KernelDeviceMemorySpace>
   let addresses: UnsafeMutablePointer<KernelAddressReservationSpace>
   /// The footprint of every process: the kernel's ledger over the job tree.
@@ -238,6 +242,9 @@ final class Host: @unchecked Sendable {
         records: slab(GpuAddressReservationRecord.self, addressTables * addressesPerProcess),
         grants: slab(AddressReservationGrant.self, addressGrants),
         index: slab(Int.self, addressBuckets * 4))!)
+    doorbellBackingTable = GpuDoorbellBackingTable(
+      entries: slab(
+        GpuDoorbellBackingEntry.self, slotPool * KernelDeviceSpace.rangesPerSlot))
   }
 
   /// A Memory object of `words` words; the caller installs its handle.
@@ -493,7 +500,7 @@ final class Host: @unchecked Sendable {
   }
 
   struct Machine: DoorbellCallMachine, FenceCallMachine, GpuDeviceMemoryServiceMachine,
-    AddressReservationCallMachine, GpuFootprintPublisher
+    GpuDoorbellBackingServiceMachine, AddressReservationCallMachine, GpuFootprintPublisher
   {
     let host: Host
     let threadSlot: Int
@@ -608,9 +615,13 @@ final class Host: @unchecked Sendable {
     }
     // The doorbell half: the board is the address spaces and the enumeration.
     var doorbellTranslation: DoorbellTranslationFacts { host.board.note { $0.doorbellTranslation } }
+    var gpuDoorbellBackings: GpuDoorbellBackingTable { host.doorbellBackingTable }
     func doorbellBacking(lease: GroupLease, node: RegistryNode, apertureIndex: Int, offset: UInt64)
       -> DoorbellBacking?
     {
+      if let registered = gpuDoorbellBackings.backing(
+        lease: lease, node: node, apertureIndex: apertureIndex, offset: offset)
+      { return registered }
       let key = DoorbellPageKey(
         identity: node.device.identity, aperture: apertureIndex, offset: offset)
       return host.board.note { $0.doorbellPages[key] }

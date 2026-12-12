@@ -218,7 +218,7 @@ final class BootWiringTests: XCTestCase {
           calls += 1
           return ordinal == 3 && calls == 1 ? 777 : nil
         },
-        tags: tags, handles: handles)
+        tags: tags, handles: handles, localEndpoint: 0)
       guard case .resolved(let count) = result else {
         return XCTFail("resolution failed: \(result)")
       }
@@ -256,7 +256,7 @@ final class BootWiringTests: XCTestCase {
       let result = BootWiringResolution.resolve(
         service: 0, wiring: services, registry: &table,
         object: { ordinal in ordinal == 3 ? 555 : nil },
-        tags: tags, handles: handles)
+        tags: tags, handles: handles, localEndpoint: 0)
       guard case .resolved(let count) = result else {
         return XCTFail("resolution failed: \(result)")
       }
@@ -273,11 +273,60 @@ final class BootWiringTests: XCTestCase {
       XCTAssertNil(table.lookupEndpoint(999))
       let again = BootWiringResolution.resolve(
         service: 0, wiring: services, registry: &table,
-        object: { _ in 555 }, tags: tags, handles: handles)
+        object: { _ in 555 }, tags: tags, handles: handles, localEndpoint: 0)
       guard case .failed(let failure, _) = again else {
         return XCTFail("second resolution unexpectedly succeeded")
       }
       XCTAssertEqual(failure, .consumedPeer)
+    }
+  }
+
+  /// A kernel-object ordinal may not be a second representation of a
+  /// bootstrap peer endpoint. Open, consumed and terminally closed endpoint
+  /// identities all refuse admission, because only the servicePeer resolution
+  /// edge may move that object and only exactly once.
+  func testResolutionRefusesBootstrapEndpointsPassedAsKernelObjects() {
+    let storage = TableStorage(count: 8)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let driverName = nameBytes("tessera.storage.boot")
+    guard case .registered(let registration) = table.register(
+      name: driverName, process: 10, endpoint: 999)
+    else { return XCTFail() }
+
+    withServices { storage in
+      [
+        storage.service("tessera.init", [
+          BootWiringEntry(tag: 15, kind: .kernelObject, operand: 3)
+        ]),
+        storage.service("tessera.storage.boot", []),
+      ]
+    } body: { services in
+      let tags = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 1)
+      let handles = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+      defer {
+        tags.deallocate()
+        handles.deallocate()
+      }
+      let open = BootWiringResolution.resolve(
+        service: 0, wiring: services, registry: &table,
+        object: { _ in 999 }, tags: tags, handles: handles, localEndpoint: 0)
+      XCTAssertEqual(open, .failed(.conflictingObject, 0))
+      XCTAssertEqual(table.lookupEndpoint(999)?.process, 10)
+
+      XCTAssertTrue(table.consumeEndpoint(token: registration.token))
+      let consumed = BootWiringResolution.resolve(
+        service: 0, wiring: services, registry: &table,
+        object: { _ in 999 }, tags: tags, handles: handles, localEndpoint: 0)
+      XCTAssertEqual(consumed, .failed(.conflictingObject, 0))
+
+      XCTAssertTrue(table.restoreConsumedEndpoint(token: registration.token, endpoint: 999))
+      XCTAssertTrue(table.closeUnconsumedEndpoint(token: registration.token, endpoint: 999))
+      let closed = BootWiringResolution.resolve(
+        service: 0, wiring: services, registry: &table,
+        object: { _ in 999 }, tags: tags, handles: handles, localEndpoint: 0)
+      XCTAssertEqual(closed, .failed(.conflictingObject, 0))
+      XCTAssertEqual(table.closedEndpointCount, 1)
     }
   }
 
@@ -302,7 +351,7 @@ final class BootWiringTests: XCTestCase {
           objectReads += 1
           return 777
         },
-        tags: tags, handles: handles)
+        tags: tags, handles: handles, localEndpoint: 0)
       XCTAssertEqual(result, .failed(.unregisteredService, 0))
       XCTAssertEqual(objectReads, 0)
     }
@@ -336,7 +385,7 @@ final class BootWiringTests: XCTestCase {
       }
       let result = BootWiringResolution.resolve(
         service: 0, wiring: services, registry: &table,
-        object: { _ in nil }, tags: tags, handles: handles)
+        object: { _ in nil }, tags: tags, handles: handles, localEndpoint: 0)
       guard case .failed(let failure, _) = result else {
         return XCTFail("resolution unexpectedly succeeded")
       }

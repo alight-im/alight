@@ -960,7 +960,9 @@ final class DeepTimerCompositionTests: XCTestCase {
       XCTAssertEqual(lane.programmedComparator, 100)
 
       let restored = try XCTUnwrap(
-        restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(lane: &lane, cpu: 0))
+        restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
+          lane: &lane, cpu: 0,
+          executionKey: execution.key, sleepTimerKey: sleepTimer.key))
       XCTAssertNil(lane.programmedComparator)
       XCTAssertNotEqual(restored.execution.key, execution.key)
       XCTAssertNotEqual(restored.sleepTimer.key, sleepTimer.key)
@@ -969,6 +971,71 @@ final class DeepTimerCompositionTests: XCTestCase {
       XCTAssertEqual(
         lane.deadlineSourceToken(restored.sleepTimer.key),
         kernelSchedulerSleepQueueIdentity(on: 0))
+    }
+  }
+
+  /// A live pair can be reused only because restoration is positive
+  /// hardware-loss evidence in its own right. Reuse must still discard the
+  /// compare word the lane believed before the power transition; otherwise a
+  /// disorderly offline/online sequence could trust hardware state that no
+  /// longer exists.
+  func testSchedulerRestorationReusesLivePairAndDiscardsComparator() throws {
+    try withLane(centerSlots: 6) { lane in
+      let execution = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let sleepTimer = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &lane, cpu: 0))
+      let sources = try XCTUnwrap(KernelSchedulerDeepDeadlineSources(
+        cpu: 0, executionKey: execution.key, sleepTimerKey: sleepTimer.key, lane: lane))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+      XCTAssertEqual(
+        programKernelSchedulerWakeSources(
+          lane: &lane, sources: sources,
+          schedulerWake: KernelSchedulerWakeSources(
+            execution: .atMonotonic(100), sleepTimers: .none),
+          clock: clock, hardware: &hardware),
+        .programmed(100))
+      XCTAssertEqual(lane.programmedComparator, 100)
+
+      let restored = try XCTUnwrap(
+        restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
+          lane: &lane, cpu: 0,
+          executionKey: execution.key, sleepTimerKey: sleepTimer.key))
+
+      XCTAssertEqual(restored, sources)
+      XCTAssertNil(lane.programmedComparator)
+      XCTAssertEqual(hardware.programmed, 100)
+    }
+  }
+
+  /// Restoration never repairs conflicting center evidence by duplication.
+  /// A half-live pair, a missing stored half and a live foreign-token key all
+  /// refuse the transaction while the surviving live registration remains the
+  /// only projection of its kind.
+  func testSchedulerRestorationRefusesConflictingStoredEvidence() throws {
+    try withLane(centerSlots: 8) { lane in
+      let execution = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let sleepTimer = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &lane, cpu: 0))
+
+      XCTAssertNil(
+        restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
+          lane: &lane, cpu: 0,
+          executionKey: nil, sleepTimerKey: sleepTimer.key))
+
+      let foreign = try XCTUnwrap(lane.registerDeadlineSource(token: 99, domain: .monotonic))
+      XCTAssertNil(
+        restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
+          lane: &lane, cpu: 0,
+          executionKey: foreign, sleepTimerKey: sleepTimer.key))
+      XCTAssertEqual(lane.deadlineSourceToken(execution.key), kernelSchedulerDeepDeadlineToken(on: 0))
+
+      XCTAssertTrue(lane.unregisterDeadlineSource(sleepTimer.key))
+      XCTAssertNil(
+        restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
+          lane: &lane, cpu: 0,
+          executionKey: execution.key, sleepTimerKey: sleepTimer.key))
+      XCTAssertEqual(lane.deadlineSourceToken(execution.key), kernelSchedulerDeepDeadlineToken(on: 0))
     }
   }
 

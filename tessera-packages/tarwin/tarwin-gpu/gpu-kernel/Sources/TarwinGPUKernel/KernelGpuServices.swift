@@ -64,7 +64,7 @@ extension GpuDeviceMemoryServiceMachine {
   @_semantics("tarwin.context.any")
   public func gpuDeviceMemoryProcessTerminated(_ client: UnsafePointer<ObjectHeader>) {
     unsafe gpuDeviceMemoryFootprints.pointee.terminated(client)
-    gpuDeviceMemoryPublisher.gpuFootprintPublicationTerminated(client)
+    unsafe gpuDeviceMemoryPublisher.gpuFootprintPublicationTerminated(client)
   }
 }
 

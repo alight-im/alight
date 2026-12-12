@@ -75,13 +75,23 @@ public protocol EarlyBootMachine {
   /// failed, the write side of a later failed boot attempt, or the peer
   /// end of a service no other service is wired to hold.
   mutating func closeKernelEnd(_ end: End)
+  /// Close the kernel-held bootstrap peer endpoint identified by `endpoint`
+  /// after the completed chain has proved that no startup wiring consumed it.
+  /// This is the terminal form of `closeKernelEnd` for a live registration:
+  /// the endpoint carried its one startup write, remains kernel-held, and is
+  /// now closed so the bootstrap channel can drain that message but never
+  /// gain a second kernel write or an unowned client reference. Implementations
+  /// resolve the object identity they themselves registered; a consumed
+  /// endpoint must never reach this operation because it is no longer
+  /// kernel-held.
+  mutating func closeKernelEndpoint(_ endpoint: UInt64)
   /// Release the kernel-held object reference whose capability a published
   /// startup message has just consumed. `endpoint` is the kernel object
   /// identifier the wiring resolution consumed and the write carried. This
   /// is a release of the composition's boot reference, never a close of the
   /// receiver's endpoint: the message now carries the only live authority,
   /// and an endpoint never wired into a message is instead closed through
-  /// `closeKernelEnd`.
+  /// `closeKernelEndpoint` at completed-chain cleanup.
   mutating func releaseConsumedEndpoint(_ endpoint: UInt64)
 }
 
@@ -143,7 +153,7 @@ public enum EarlyServiceBoot {
 
     let resolution = unsafe BootWiringResolution.resolve(
       service: service, wiring: services, registry: &table, object: objects,
-      tags: tags, handles: handles)
+      tags: tags, handles: handles, localEndpoint: machine.koid(of: pair.peer))
     let count: Int
     switch resolution {
     case .failed(let failure, let entry):
@@ -195,7 +205,7 @@ public enum EarlyServiceBoot {
     switch registration {
     case .registered:
       return .ready
-    case .invalidName, .duplicate, .conflictingObject, .noSpace:
+    case .invalidName, .duplicate, .conflictingObject, .noSpace, .bootWindowClosed:
       // The wiring was validated and the order respected, so a registration
       // failure here means the composition's table or object identities are
       // not the ones the wiring required; exact, boot-fatal, and impossible

@@ -979,7 +979,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
   }
 }
 
-extension KernelServiceSpace where CPU: DirectSwitchEndingCPU {
+extension KernelServiceSpace where CPU: DirectSwitchEndingCPU, CPU: ~Copyable {
   /// End the wait of `thread` with the scheduler's explicit terminal cause.
   /// Deadline interrupts pass the scheduler's deadline value here rather
   /// than letting the portable state machine report an ordinary resume.

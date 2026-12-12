@@ -1,0 +1,176 @@
+//! The file system core (`Backing`) never lets a network silence hang a
+//! caller without a bound: a dead server fails the operation with
+//! ETIMEDOUT, operations behind it fail fast instead of each paying the
+//! wait, and a probe notices the server's recovery without a restart.
+
+import Foundation
+import Testing
+
+@testable import CairnExternalFramework
+
+/// Serves blobs from memory, or hangs forever while `serving` is off:
+/// a server that never answers.
+private actor HangingBlobApi: WorkspaceApi {
+  var contents: [String: Data] = [:]
+  var serving = true
+
+  func hang() { serving = false }
+  func recover() { serving = true }
+
+  func put(_ bytes: Data) -> String {
+    let id = blobId(of: bytes)
+    contents[id] = bytes
+    return id
+  }
+
+  private func answer(_ id: String) async throws -> Data {
+    while !serving {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    guard let bytes = contents[id] else { throw ClientError("no blob \(id)") }
+    return bytes
+  }
+
+  func get(_ path: String) async throws -> JSONValue { .null }
+  func post(_ path: String, body: JSONValue) async throws -> JSONValue { .null }
+  func postBytes(_ path: String, _ body: Data) async throws -> JSONValue { .null }
+  func bytes(_ path: String) async throws -> Data { Data() }
+  func blob(_ id: String) async throws -> Data { try await answer(id) }
+  func blobsPack(_ ids: [String]) async throws -> [Data]? {
+    var out: [Data] = []
+    for id in ids {
+      out.append(try await answer(id))
+    }
+    return out
+  }
+  func uploadMissing(_ files: [(blobId: String, path: URL)]) async throws -> Int { 0 }
+  func main(repo: String) async throws -> UInt64 { 0 }
+}
+
+struct BoundedWaitTests {
+  /// A backing over one placeholder file in a scratch workspace, with the
+  /// waits tightened to test scale.
+  private func makeBacking(
+    scratch: URL, api: HangingBlobApi, contents: Data
+  ) async throws -> (Backing, UInt64) {
+    let files = scratch.appendingPathComponent("files", isDirectory: true)
+    try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+    let id = await api.put(contents)
+    try writePlaceholders(
+      in: files,
+      entries: [ViewEntry(name: "a.swift", kind: "file", id: id, size: UInt64(contents.count))])
+    let store = LocalStore(home: scratch.appendingPathComponent("home", isDirectory: true))
+    let workspace = Workspace(
+      api: api, cache: BlobCache(directory: store.blobsDirectory),
+      state: WorkspaceState(
+        id: "00000000000000bb", repo: "tessera", root: files.path(percentEncoded: false), base: 1),
+      store: store)
+    let backing = Backing(
+      workspace: workspace, files: files, persistentInodes: false,
+      networkTimeouts: MountNetworkTimeouts(
+        listing: .milliseconds(300),
+        blobFloor: .milliseconds(300),
+        blobBytesPerSecond: 256 * 1024,
+        serverDownCooldown: .milliseconds(400)))
+    return (backing, await backing.inode(for: "a.swift"))
+  }
+
+  private func makeScratch(_ name: String) throws -> URL {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-\(name)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    return scratch
+  }
+
+  /// A read through a server that never answers fails with ETIMEDOUT in
+  /// bounded time instead of hanging without one.
+  @Test func testAReadThroughADeadServerTimesOut() async throws {
+    let scratch = try makeScratch("bounded-wait")
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let api = HangingBlobApi()
+    let contents = Data("let answer = 42\n".utf8)
+    let (backing, inode) = try await makeBacking(scratch: scratch, api: api, contents: contents)
+    await api.hang()
+
+    let started = ContinuousClock.now
+    do {
+      _ = try await backing.read(inode, offset: 0, size: 100)
+      Issue.record("the read hung or succeeded through a dead server")
+      return
+    } catch let failure as FileSystemFailure {
+      #expect(failure.code == ETIMEDOUT)
+    }
+    let elapsed = ContinuousClock.now - started
+    #expect(elapsed < .seconds(10), "the wait is bounded: \(elapsed)")
+  }
+
+  /// Once the server has timed out, the operations behind it fail fast —
+  /// a `rm -rf` over unfilled folders errors through rather than paying
+  /// one full timeout per folder — and after the cooldown a probe finds
+  /// the recovered server and serves again, with no restart.
+  @Test func testOperationsFailFastThenAProbeNoticesRecovery() async throws {
+    let scratch = try makeScratch("fail-fast")
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let api = HangingBlobApi()
+    let contents = Data("let answer = 42\n".utf8)
+    let (backing, inode) = try await makeBacking(scratch: scratch, api: api, contents: contents)
+    await api.hang()
+
+    // The first read pays the bounded wait and trips the outage.
+    _ = try? await backing.read(inode, offset: 0, size: 100)
+
+    // Behind it, reads fail fast: well under the floor, nothing close to
+    // another bounded wait each.
+    let started = ContinuousClock.now
+    for _ in 0 ..< 5 {
+      do {
+        _ = try await backing.read(inode, offset: 0, size: 100)
+        Issue.record("a read through a dead server answered")
+      } catch let failure as FileSystemFailure {
+        #expect(failure.code == ETIMEDOUT)
+      }
+    }
+    let fastFails = ContinuousClock.now - started
+    #expect(fastFails < .milliseconds(300), "five fail-fast reads took \(fastFails)")
+
+    // The server recovers; past the cooldown a probe is allowed through
+    // and the mount serves again without a restart.
+    await api.recover()
+    try await Task.sleep(for: .milliseconds(600))
+    #expect(try await backing.read(inode, offset: 0, size: 100) == contents)
+  }
+
+  /// `withinBoundedWait` drops the loser of the race: a worker that never
+  /// answers does not hold the caller, however uncancellable it is.
+  @Test func testTheBoundedWaitDoesNotWaitForTheLoser() async throws {
+    let started = ContinuousClock.now
+    do {
+      let _: Int = try await withinBoundedWait(
+        .milliseconds(200),
+        timeout: FileSystemFailure(ETIMEDOUT, "test")
+      ) {
+        // Not even cancellation ends this wait: the caller must still
+        // hear the timeout.
+        while true {
+          try? await Task.sleep(for: .seconds(1))
+        }
+        return 42
+      }
+      Issue.record("a worker that never answers answered")
+    } catch let failure as FileSystemFailure {
+      #expect(failure.code == ETIMEDOUT)
+    }
+    #expect(ContinuousClock.now - started < .seconds(2))
+  }
+
+  /// A worker inside the bound answers normally.
+  @Test func testTheBoundedWaitPassesAnswersThrough() async throws {
+    let answer: Int = try await withinBoundedWait(
+      .seconds(5),
+      timeout: FileSystemFailure(ETIMEDOUT, "test")
+    ) {
+      42
+    }
+    #expect(answer == 42)
+  }
+}

@@ -718,7 +718,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   }
 }
 
-extension ActiveServiceCalls where CPU: DirectSwitchEndingCPU {
+extension ActiveServiceCalls where CPU: DirectSwitchEndingCPU, CPU: ~Copyable {
   /// Expire one due call while reporting the explicit scheduler end to the
   /// caller whose donation is revoked. The deadline heap rule is unchanged:
   /// only the earliest entry is examined, and an inconsistent or stale token

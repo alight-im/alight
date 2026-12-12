@@ -1050,12 +1050,15 @@ enum ProbePlatform: KernelSchedulerPlatform {
   /// Restore the processor's scheduler registration after its offline
   /// transition. The architectural compare may not have survived the power
   /// transition; restoration therefore always discards comparator belief,
-  /// and the replacement generation becomes the only key later scheduler
-  /// publications may use.
+  /// even when a live center generation is reused. Dead stored generations
+  /// are replaced as one exact pair; conflicting live evidence is refused
+  /// rather than duplicated.
   static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineSources? {
     guard let lane = probeDeepLane(on: cpu) else { return nil }
     guard let restored = unsafe restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
-      lane: &lane.pointee, cpu: cpu)
+      lane: &lane.pointee, cpu: cpu,
+      executionKey: probeDeepSchedulerSource(on: cpu),
+      sleepTimerKey: probeDeepSleepTimerSource(on: cpu))
     else { return nil }
     guard probeSetDeepSchedulerSource(on: cpu, restored.execution.key),
       probeSetDeepSleepTimerSource(on: cpu, restored.sleepTimer.key)

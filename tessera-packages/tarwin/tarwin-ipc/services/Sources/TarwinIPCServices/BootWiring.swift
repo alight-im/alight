@@ -9,7 +9,10 @@ public enum BootEntryKind: UInt8 {
   /// A kernel object the composition mints for the service: a resource of
   /// section 9.4 for init, the root node or the service's own job for the
   /// system processes of LibTessera section 11.5. `operand` is the
-  /// composition's ordinal for it, opaque here.
+  /// composition's ordinal for it, opaque here. The object it resolves to
+  /// may not be any bootstrap peer endpoint: those endpoints move only
+  /// through `servicePeer` consumption, never through this ordinary object
+  /// representation.
   case kernelObject = 0
   /// The bootstrap peer end of another early service: the entry is how one
   /// kernel-started service discovers and reaches another before any
@@ -233,13 +236,20 @@ public enum BootWiring {
 }
 
 /// Why resolving one startup entry failed. The cases are exact for the
-/// boot-fatal panic record and never cascade: a missing kernel object, an
+/// boot-fatal panic record and never cascade: a missing kernel object, a
+/// kernel-object token conflicting with bootstrap endpoint ownership, an
 /// unregistered referenced service, a peer end an earlier write already
 /// consumed (which means the boot ran out of order, because the validator
 /// refuses shared peers) or output storage too small.
 public enum BootEntryFailure: Equatable {
   /// The kernel object the composition was asked for does not exist.
   case missingObject
+  /// The kernel object token is the bootstrap peer endpoint of a live boot
+  /// service or of the service currently booting. That object is not an
+  /// ordinary ordinal object: its exactly-once ownership is governed by
+  /// `servicePeer` wiring, so admitting it through the kernel-object
+  /// representation would bypass consumption and release.
+  case conflictingObject
   /// The referenced service is not registered — it was never started, or
   /// its registration was withdrawn after a death.
   case unregisteredService
@@ -311,13 +321,15 @@ public enum BootWiringResolution {
   /// the consumer named by the wiring is the only process that ever holds
   /// it. `tags` and `handles` are caller storage of at least the service's
   /// entry count; the answer is how many entries were resolved, or the
-  /// first failure with its entry index. On any failure nothing is
-  /// consumed: resolution is a dry run first and a consumption pass only
-  /// when every entry resolved — a startup write that cannot be completed
-  /// leaves every other service's wiring intact. The object ordinal is
-  /// read exactly once, in the dry run, so a stateful or changing
-  /// composition cannot pass the proof and then answer differently to the
-  /// consumption pass.
+  /// first failure with its entry index. `localEndpoint` is the peer end of
+  /// the service currently booting, not yet present in the registry; zero
+  /// is used only by resolution tests that intentionally have no such end.
+  /// On any failure nothing is consumed: resolution is a dry run first and
+  /// a consumption pass only when every entry resolved — a startup write
+  /// that cannot be completed leaves every other service's wiring intact.
+  /// The object ordinal is read exactly once, in the dry run, so a stateful
+  /// or changing composition cannot pass the proof and then answer
+  /// differently to the consumption pass.
   // Invariant: `tags`/`handles` are written only below the entry count the
   // caller sized them for; consumption happens only after the full dry run
   // resolved, keeping the exactly-once and all-or-nothing rules.
@@ -328,7 +340,8 @@ public enum BootWiringResolution {
     registry table: inout BootServiceTable,
     object: (UInt32) -> UInt64?,
     tags: UnsafeMutableBufferPointer<UInt32>,
-    handles: UnsafeMutableBufferPointer<UInt64>
+    handles: UnsafeMutableBufferPointer<UInt64>,
+    localEndpoint: UInt64
   ) -> BootResolutionOutcome {
     guard service >= 0, service < services.count else {
       return .failed(.unregisteredService, 0)
@@ -345,6 +358,16 @@ public enum BootWiringResolution {
       case .kernelObject:
         guard let token = object(entry.operand), token != 0 else {
           return .failed(.missingObject, index)
+        }
+        // A bootstrap peer is not an ordinary object merely because its
+        // object identifier is in the startup object directory. The registry
+        // admission covers every endpoint of services already registered;
+        // `localEndpoint` covers the service currently booting, which is not
+        // registered until after its write. Admitting either here would move
+        // the same endpoint without the servicePeer consumption edge and its
+        // exactly-once kernel reference release.
+        guard token != localEndpoint, !table.endpointObjectIsRegistered(token) else {
+          return .failed(.conflictingObject, index)
         }
         unsafe handles[index] = token
       case .servicePeer:

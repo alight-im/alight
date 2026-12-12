@@ -88,8 +88,16 @@ registered, and the transactional early-service start (decision IP-102) in
 which the child end is installed before anything is written, the startup
 message is published before registration, and a failure of any step closes
 both ends and leaves nothing half-visible so death attribution is never
-ambiguous (IP-101). The registry's supervision handoff is one terminal
-constant-time edge: it freezes the exact registration and consumed-endpoint
+ambiguous (IP-101). Kernel-object startup entries are object-admission
+checked too: a bootstrap peer endpoint, whether open, consumed, terminally
+closed or the end of the service currently booting, can be moved only by the
+service-peer consumption edge and never as an ordinary ordinal object. A
+completed chain also gives every bootstrap peer end its terminal owner
+exactly once: endpoints consumed into startup messages are left to those
+messages, while endpoints no service consumed are retired from death
+attribution before the kernel closes their one boot-chain reference. The
+registry's supervision handoff is one terminal constant-time
+edge: it freezes the exact registration, consumed-endpoint and closed-endpoint
 census init took over, makes boot-window lookup and mutation inert without a
 slot scan, and lets the object lifecycle drop both boot-registry routing
 words while preserving polling and buffer-account routing. Service event

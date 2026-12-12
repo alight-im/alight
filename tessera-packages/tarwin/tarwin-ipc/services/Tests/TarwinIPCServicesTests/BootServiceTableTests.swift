@@ -139,6 +139,70 @@ final class BootServiceTableTests: XCTestCase {
     XCTAssertNil(table.lookupEndpoint(50))
   }
 
+  /// Terminal cleanup of an unconsumed bootstrap endpoint is not consumption
+  /// and not service death. It retires endpoint discovery exactly once while
+  /// keeping the process registration live for the supervision handoff.
+  func testCloseUnconsumedEndpointRetiresDiscoveryButKeepsTheService() {
+    let storage = TableStorage(count: 4)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let name = nameBytes("tessera.init")
+    let other = nameBytes("tessera.bootdrv")
+    guard case .registered(let registration) = table.register(name: name, process: 5, endpoint: 50)
+    else { return XCTFail() }
+
+    XCTAssertFalse(
+      table.closeUnconsumedEndpoint(token: registration.token, endpoint: 51),
+      "terminal cleanup may not invent a different endpoint")
+    XCTAssertTrue(table.closeUnconsumedEndpoint(token: registration.token, endpoint: 50))
+    XCTAssertFalse(
+      table.closeUnconsumedEndpoint(token: registration.token, endpoint: 50),
+      "terminal cleanup ran twice")
+    XCTAssertEqual(table.closedEndpointCount, 1)
+    XCTAssertEqual(table.consumedEndpointCount, 0)
+    XCTAssertNil(table.lookupEndpoint(50))
+    XCTAssertEqual(table.lookup(name: name)?.endpoint, 0)
+    XCTAssertEqual(table.lookupProcess(5)?.process, 5)
+
+    // A closed end was never moved into a startup message: neither the
+    // consume nor unpublished-write rollback transition may rewrite it, and
+    // its unique object identity still cannot become another registration.
+    XCTAssertFalse(table.consumeEndpoint(token: registration.token))
+    XCTAssertFalse(table.restoreConsumedEndpoint(token: registration.token, endpoint: 50))
+    XCTAssertEqual(
+      table.register(name: other, process: 6, endpoint: 50), .conflictingObject)
+
+    let handoff = table.endBootWindow()
+    XCTAssertEqual(
+      handoff,
+      BootServiceHandoff(
+        newlyEnded: true, registrations: 1, consumedEndpoints: 0, closedEndpoints: 1))
+    XCTAssertEqual(handoff.unconsumedEndpoints, 1)
+    XCTAssertEqual(handoff.openEndpoints, 0)
+  }
+
+  /// Consumption owns one endpoint state and terminal closure the other;
+  /// neither may follow the other, because the first means a startup message
+  /// owns the capability while the second means the kernel still does.
+  func testConsumedAndClosedEndpointStatesAreMutuallyExclusive() {
+    let storage = TableStorage(count: 4)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let name = nameBytes("devicekit.manager")
+    guard case .registered(let registration) = table.register(name: name, process: 5, endpoint: 50)
+    else { return XCTFail() }
+
+    XCTAssertTrue(table.consumeEndpoint(token: registration.token))
+    XCTAssertFalse(table.closeUnconsumedEndpoint(token: registration.token, endpoint: 50))
+    XCTAssertEqual(table.closedEndpointCount, 0)
+    XCTAssertTrue(table.restoreConsumedEndpoint(token: registration.token, endpoint: 50))
+    XCTAssertTrue(table.closeUnconsumedEndpoint(token: registration.token, endpoint: 50))
+    XCTAssertEqual(table.closedEndpointCount, 1)
+    XCTAssertTrue(table.withdraw(token: registration.token))
+    XCTAssertEqual(table.closedEndpointCount, 0)
+    XCTAssertEqual(table.count, 0)
+  }
+
   func testObjectIdentitiesCannotRegisterTwice() {
     let storage = TableStorage(count: 4)
     defer { storage.destroy() }
@@ -241,6 +305,7 @@ final class BootServiceTableTests: XCTestCase {
     XCTAssertNil(table.copyName(of: initRegistration.token, into: output))
     XCTAssertFalse(table.consumeEndpoint(token: initRegistration.token))
     XCTAssertFalse(table.restoreConsumedEndpoint(token: driverRegistration.token, endpoint: 102))
+    XCTAssertFalse(table.closeUnconsumedEndpoint(token: initRegistration.token, endpoint: 101))
     XCTAssertFalse(table.withdraw(token: initRegistration.token))
 
     let lateName = nameBytes("late.service")

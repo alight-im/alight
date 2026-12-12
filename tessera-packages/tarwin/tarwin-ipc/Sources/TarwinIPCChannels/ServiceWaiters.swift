@@ -417,7 +417,7 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   }
 }
 
-extension WaitingService where CPU: DirectSwitchEndingCPU {
+extension WaitingService where CPU: DirectSwitchEndingCPU, CPU: ~Copyable {
   /// Withdraw the receiver and report the explicit direct-operation end to
   /// the scheduler. The token rule is unchanged: false means the receiver
   /// was already consumed, so no second terminal edge may be produced.
@@ -426,7 +426,7 @@ extension WaitingService where CPU: DirectSwitchEndingCPU {
   }
 }
 
-extension ServiceWaiters where CPU: DirectSwitchEndingCPU {
+extension ServiceWaiters where CPU: DirectSwitchEndingCPU, CPU: ~Copyable {
   /// End the wait of `thread` with the explicit terminal cause `end`. This
   /// is the scheduler timer and thread-cancellation form of
   /// `withdraw(thread:cpu:now:)`; waking for queued work remains the ordinary
