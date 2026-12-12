@@ -338,6 +338,53 @@ public struct DebugNetworkEndpoint: ~Copyable {
     emitFrame(max(14 + 20 + 8 + echo.dataBytes, 60)) { frame[Int($0)] }
   }
 
+  /// Emit one bounded IPv4 destination-unreachable refusal. RFC 792's quote
+  /// is the original IPv4 header and the first sixty-four bits of its payload;
+  /// a shorter proven payload contributes all its bytes. Variable IPv4 options
+  /// are part of the quoted header. The answer reverses only the Internet and
+  /// link tuple and touches no TCP connection state. Exact unicast admission
+  /// above supplies RFC 1122's broadcast and multicast error silence by
+  /// construction.
+  private func sendIPv4Unreachable(
+    code: UInt8,
+    ethernet: DebugEthernetFrame,
+    ipv4: DebugIPv4Packet,
+    byte: (UInt64) -> UInt8,
+    emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+  ) {
+    let quotedBytes = ipv4.headerBytes + min(ipv4.payloadBytes, 8)
+    var frame = InlineArray<128, UInt8>(repeating: 0)
+    writeDebugEthernetHeader(
+      destination: ethernet.source, source: configuration.localMAC,
+      etherType: DebugEtherType.ipv4
+    ) { frame[Int($0)] = $1 }
+    writeDebugICMPv4DestinationUnreachable(
+      code: code, quotedBytes: quotedBytes,
+      quote: { byte(ethernet.payloadOffset + $0) }
+    ) { frame[Int($0) + 34] = $1 }
+    _ = writeDebugIPv4Header(
+      source: configuration.localIPv4, destination: ipv4.source, proto: 1,
+      identification: 0, timeToLive: 64,
+      payloadBytes: 8 + quotedBytes
+    ) { frame[Int($0) + 14] = $1 }
+    emitFrame(max(14 + 20 + 8 + quotedBytes, 60)) { frame[Int($0)] }
+  }
+
+  /// Emit RFC 1122's port-unreachable refusal for valid UDP input. The
+  /// endpoint has no UDP listener at all, so every nonzero destination port
+  /// is closed evidence. A validated UDP datagram always has the eight payload
+  /// bytes RFC 792 asks the error quote to carry. A damaged datagram is not
+  /// proof of closed-port input and remains silent.
+  private func sendUDPPortUnreachable(
+    ethernet: DebugEthernetFrame,
+    ipv4: DebugIPv4Packet,
+    byte: (UInt64) -> UInt8,
+    emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+  ) {
+    sendIPv4Unreachable(
+      code: 3, ethernet: ethernet, ipv4: ipv4, byte: byte, emitFrame: emitFrame)
+  }
+
   /// Emit RFC 9293's reset for TCP input that has no connection control
   /// block. A reset-bearing input is never answered; otherwise an ACK-bearing
   /// offender is answered at its acknowledgement number, while a non-ACK
@@ -409,10 +456,34 @@ public struct DebugNetworkEndpoint: ~Copyable {
       return
     }
 
-    guard ipv4.proto == 6,
-      let tcp = parseDebugTCPSegment(
+    if ipv4.proto == 17 {
+      // The debug endpoint listens only for its TCP byte stream. Valid UDP
+      // input therefore has no user-datagram socket behind it; RFC 1122 makes
+      // the bounded ICMP port-unreachable answer the closed-port evidence
+      // rather than silent retransmission. Malformed UDP is not input to a
+      // port at all and is dropped.
+      guard parseDebugUDPv4Datagram(
         length: ipv4.payloadBytes, source: ipv4.source, destination: ipv4.destination,
-        byte: { byte(ethernet.payloadOffset + ipv4.payloadOffset + $0) }),
+        byte: { byte(ethernet.payloadOffset + ipv4.payloadOffset + $0) }) != nil
+      else { return }
+      sendUDPPortUnreachable(ethernet: ethernet, ipv4: ipv4, byte: byte, emitFrame: emitFrame)
+      return
+    }
+
+    if ipv4.proto != 6 {
+      // ICMP is spoken above and UDP has its port-specific error above. Every
+      // other valid unicast IPv4 protocol number names transport machinery the
+      // stopped endpoint does not have. RFC 1122 makes protocol-unreachable
+      // the exact refusal; unlike malformed UDP there is no protocol payload
+      // grammar here to validate before the refusal.
+      sendIPv4Unreachable(
+        code: 2, ethernet: ethernet, ipv4: ipv4, byte: byte, emitFrame: emitFrame)
+      return
+    }
+
+    guard let tcp = parseDebugTCPSegment(
+      length: ipv4.payloadBytes, source: ipv4.source, destination: ipv4.destination,
+      byte: { byte(ethernet.payloadOffset + ipv4.payloadOffset + $0) }),
       tcp.sourcePort != 0
     else { return }
 

@@ -2295,3 +2295,246 @@ func networkEndpointICMPv4EchoDoesNotDisturbTheDebuggerConnection() {
   #expect(data.tcp.payloadBytes == 1)
   #expect(data.tcp.sequence == 5001)
 }
+
+private func udpChecksum(source: UInt32, destination: UInt32, datagram: [UInt8]) -> UInt16 {
+  var pseudo = [UInt8](repeating: 0, count: 12)
+  pseudo[0] = UInt8(source >> 24)
+  pseudo[1] = UInt8((source >> 16) & 0xff)
+  pseudo[2] = UInt8((source >> 8) & 0xff)
+  pseudo[3] = UInt8(source & 0xff)
+  pseudo[4] = UInt8(destination >> 24)
+  pseudo[5] = UInt8((destination >> 16) & 0xff)
+  pseudo[6] = UInt8((destination >> 8) & 0xff)
+  pseudo[7] = UInt8(destination & 0xff)
+  pseudo[9] = 17
+  pseudo[10] = UInt8(datagram.count >> 8)
+  pseudo[11] = UInt8(datagram.count & 0xff)
+  let sum = checksumBytes(checksumBytes(0, pseudo), datagram)
+  let checksum = UInt16(~sum & 0xffff)
+  return checksum == 0 ? 0xffff : checksum
+}
+
+private func udpFrame(
+  payload: [UInt8] = [0xa5], sourcePort: UInt16 = 53_000, destinationPort: UInt16 = 9_999,
+  zeroChecksum: Bool = false, damageChecksum: Bool = false, lengthOverride: UInt16? = nil,
+  ipv4Options: [UInt8] = [],
+  sourceMAC: DebugMacAddress = endpointPeerMAC, sourceIP: UInt32 = endpointPeerIP,
+  destinationMAC: DebugMacAddress = endpointLocalMAC, destinationIP: UInt32 = endpointLocalIP
+) -> [UInt8] {
+  #expect(ipv4Options.count % 4 == 0)
+  var udp = [UInt8](repeating: 0, count: 8 + payload.count)
+  udp[0] = UInt8(sourcePort >> 8)
+  udp[1] = UInt8(sourcePort & 0xff)
+  udp[2] = UInt8(destinationPort >> 8)
+  udp[3] = UInt8(destinationPort & 0xff)
+  let udpLength = lengthOverride ?? UInt16(udp.count)
+  udp[4] = UInt8(udpLength >> 8)
+  udp[5] = UInt8(udpLength & 0xff)
+  for index in 0..<payload.count { udp[8 + index] = payload[index] }
+  if !zeroChecksum {
+    var checksum = udpChecksum(source: sourceIP, destination: destinationIP, datagram: udp)
+    if damageChecksum { checksum ^= 0x0001 }
+    udp[6] = UInt8(checksum >> 8)
+    udp[7] = UInt8(checksum & 0xff)
+  }
+
+  var frame = [UInt8](repeating: 0, count: 14 + 20 + ipv4Options.count + udp.count)
+  writeDebugEthernetHeader(
+    destination: destinationMAC, source: sourceMAC, etherType: DebugEtherType.ipv4
+  ) { frame[Int($0)] = $1 }
+  for index in 0..<ipv4Options.count { frame[34 + index] = ipv4Options[index] }
+  for index in 0..<udp.count { frame[34 + ipv4Options.count + index] = udp[index] }
+  #expect(
+    writeDebugIPv4Header(
+      source: sourceIP, destination: destinationIP, proto: 17,
+      identification: 0x4000, timeToLive: 64,
+      payloadBytes: UInt64(ipv4Options.count + udp.count)
+    ) { frame[Int($0) + 14] = $1 })
+  if !ipv4Options.isEmpty {
+    // The fixed writer proves the total-length arithmetic. Replace the IHL
+    // with the option-bearing header length and recompute the header checksum
+    // over exactly that header, as IPv4 requires.
+    frame[14] = 0x40 | UInt8((20 + ipv4Options.count) / 4)
+    frame[24] = 0
+    frame[25] = 0
+    var bytes: [UInt8] = []
+    for index in 0..<(20 + ipv4Options.count) { bytes.append(frame[14 + index]) }
+    let sum = checksumBytes(0, bytes)
+    let checksum = UInt16(~sum & 0xffff)
+    frame[24] = UInt8(checksum >> 8)
+    frame[25] = UInt8(checksum & 0xff)
+  }
+  return frame
+}
+
+private func parseICMPErrorFrame(_ frame: [UInt8])
+  -> (ethernet: DebugEthernetFrame, ipv4: DebugIPv4Packet, icmpBase: Int)?
+{
+  guard let ethernet = parseDebugEthernetFrame(length: UInt64(frame.count), byte: { frame[Int($0)] }),
+    ethernet.etherType == DebugEtherType.ipv4,
+    let ipv4 = parseDebugIPv4Packet(length: ethernet.payloadBytes, byte: {
+      frame[Int($0 + ethernet.payloadOffset)]
+    }), ipv4.proto == 1
+  else { return nil }
+  return (ethernet, ipv4, Int(ethernet.payloadOffset + ipv4.payloadOffset))
+}
+
+@Test
+func networkEndpointAnswersClosedUDPInputWithExactPortUnreachable() {
+  let harness = EndpointHarness()
+  let input = udpFrame(payload: [0xde, 0xad, 0xbe], sourcePort: 50_123, destinationPort: 7_777)
+  harness.receive(input)
+  #expect(harness.emitted.count == 1)
+  guard let frame = harness.emitted.first,
+    let error = parseICMPErrorFrame(frame)
+  else {
+    Issue.record("UDP port-unreachable reply did not parse")
+    return
+  }
+  #expect(error.ethernet.destination == endpointPeerMAC)
+  #expect(error.ethernet.source == endpointLocalMAC)
+  #expect(error.ipv4.source == endpointLocalIP)
+  #expect(error.ipv4.destination == endpointPeerIP)
+  #expect(error.ipv4.payloadBytes == 36)  // ICMP header plus 20+8 quote
+  #expect(frame.count == 70)
+  #expect(frame[error.icmpBase] == 3)
+  #expect(frame[error.icmpBase + 1] == 3)
+  for index in 4..<8 { #expect(frame[error.icmpBase + index] == 0) }
+  #expect(
+    debugInternetChecksum(bytes: error.ipv4.payloadBytes) {
+      frame[error.icmpBase + Int($0)]
+    } == 0)
+  // The quote is byte-for-byte the offender's IPv4 header plus its whole
+  // fixed UDP header, not a rewritten or truncated copy.
+  for index in 0..<28 {
+    #expect(frame[error.icmpBase + 8 + index] == input[14 + index])
+  }
+}
+
+@Test
+func networkEndpointAcceptsIPv4UDPZeroChecksumAndQuotesOptionHeadersExactly() {
+  let harness = EndpointHarness()
+  let options: [UInt8] = [1, 1, 1, 1]  // four one-byte NOP options
+  let input = udpFrame(zeroChecksum: true, ipv4Options: options)
+  harness.receive(input)
+  #expect(harness.emitted.count == 1)
+  guard let frame = harness.emitted.first,
+    let error = parseICMPErrorFrame(frame)
+  else {
+    Issue.record("option-quoting UDP refusal did not parse")
+    return
+  }
+  #expect(error.ipv4.payloadBytes == 40)  // ICMP header plus 24+8 quote
+  for index in 0..<32 {
+    #expect(frame[error.icmpBase + 8 + index] == input[14 + index])
+  }
+}
+
+@Test
+func networkEndpointDropsUDPInputThatIsNotValidClosedPortEvidence() {
+  let harness = EndpointHarness()
+  harness.receive(udpFrame(damageChecksum: true))
+  harness.receive(udpFrame(lengthOverride: 10))
+  harness.receive(udpFrame(destinationPort: 0))
+  harness.receive(udpFrame(destinationMAC: endpointMac(0x02, 0, 0, 0, 0, 9)))
+  harness.receive(udpFrame(destinationIP: endpointIP(10, 0, 2, 255)))
+  #expect(harness.emitted.isEmpty)
+}
+
+@Test
+func networkEndpointUDPPortUnreachableDoesNotDisturbTheDebuggerConnection() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.receive(udpFrame())
+  #expect(harness.emitted.count == 1)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+
+  harness.reply = { byte in byte == 97 ? [120] : [] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [97]))
+  #expect(harness.received == [97])
+  guard let data = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("post-UDP data reply did not parse")
+    return
+  }
+  #expect(data.tcp.payloadBytes == 1)
+  #expect(data.tcp.sequence == 5001)
+}
+
+private func unknownProtocolFrame(
+  proto: UInt8 = 99, payload: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8, 9],
+  sourceMAC: DebugMacAddress = endpointPeerMAC, sourceIP: UInt32 = endpointPeerIP,
+  destinationMAC: DebugMacAddress = endpointLocalMAC, destinationIP: UInt32 = endpointLocalIP
+) -> [UInt8] {
+  var frame = [UInt8](repeating: 0, count: 14 + 20 + payload.count)
+  writeDebugEthernetHeader(
+    destination: destinationMAC, source: sourceMAC, etherType: DebugEtherType.ipv4
+  ) { frame[Int($0)] = $1 }
+  for index in 0..<payload.count { frame[34 + index] = payload[index] }
+  #expect(
+    writeDebugIPv4Header(
+      source: sourceIP, destination: destinationIP, proto: proto,
+      identification: 0x5000, timeToLive: 64, payloadBytes: UInt64(payload.count)
+    ) { frame[Int($0) + 14] = $1 })
+  return frame
+}
+
+@Test
+func networkEndpointAnswersUnsupportedIPv4ProtocolWithExactUnreachable() {
+  let harness = EndpointHarness()
+  let input = unknownProtocolFrame()
+  harness.receive(input)
+  #expect(harness.emitted.count == 1)
+  guard let frame = harness.emitted.first,
+    let error = parseICMPErrorFrame(frame)
+  else {
+    Issue.record("protocol-unreachable reply did not parse")
+    return
+  }
+  #expect(error.ipv4.source == endpointLocalIP)
+  #expect(error.ipv4.destination == endpointPeerIP)
+  #expect(error.ipv4.payloadBytes == 36)
+  #expect(frame[error.icmpBase] == 3)
+  #expect(frame[error.icmpBase + 1] == 2)
+  #expect(
+    debugInternetChecksum(bytes: error.ipv4.payloadBytes) {
+      frame[error.icmpBase + Int($0)]
+    } == 0)
+  for index in 0..<28 {
+    #expect(frame[error.icmpBase + 8 + index] == input[14 + index])
+  }
+}
+
+@Test
+func networkEndpointProtocolUnreachableQuotesAShortPayloadWithoutInventingBytes() {
+  let harness = EndpointHarness()
+  let input = unknownProtocolFrame(payload: [])
+  harness.receive(input)
+  #expect(harness.emitted.count == 1)
+  guard let frame = harness.emitted.first,
+    let error = parseICMPErrorFrame(frame)
+  else {
+    Issue.record("short protocol-unreachable reply did not parse")
+    return
+  }
+  #expect(error.ipv4.payloadBytes == 28)  // ICMP header plus the bare IPv4 header quote
+  #expect(frame.count == 62)
+  for index in 0..<20 {
+    #expect(frame[error.icmpBase + 8 + index] == input[14 + index])
+  }
+}
+
+@Test
+func networkEndpointUnsupportedIPv4ProtocolDoesNotDisturbTheDebuggerConnection() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.receive(unknownProtocolFrame())
+  #expect(harness.emitted.count == 1)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+}

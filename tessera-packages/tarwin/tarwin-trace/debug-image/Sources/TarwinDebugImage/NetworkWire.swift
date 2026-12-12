@@ -433,3 +433,93 @@ public func writeDebugICMPv4EchoReply(
   put(2, UInt8(checksum >> 8))
   put(3, UInt8(checksum & 0xff))
 }
+
+/// A UDP/IPv4 datagram validated far enough for the endpoint to know whether
+/// it is input to a closed user-datagram port. The stopped-machine debugger
+/// itself has no UDP listener; this evidence exists so the endpoint can emit
+/// the ICMP refusal the Internet protocol requires rather than leaving every
+/// UDP peer to retransmit until its own timeout.
+public struct DebugUDPv4Datagram: Sendable, Equatable {
+  public let sourcePort: UInt16
+  public let destinationPort: UInt16
+  public let payloadBytes: UInt64
+}
+
+/// UDP's pseudo-header sum, folded but not complemented. `udpBytes` is the
+/// UDP header plus payload length and `byte` reads the UDP header itself.
+func debugUDPChecksumSum(
+  source: UInt32, destination: UInt32, udpBytes: UInt64, byte: (UInt64) -> UInt8
+) -> UInt64 {
+  var sum: UInt64 = 0
+  sum &+= UInt64(source >> 16) + UInt64(source & 0xffff)
+  sum &+= UInt64(destination >> 16) + UInt64(destination & 0xffff)
+  sum &+= UInt64(17) &+ udpBytes
+  var index: UInt64 = 0
+  while index + 1 < udpBytes {
+    sum &+= UInt64(debugNet16(byte, index))
+    index += 2
+  }
+  if index < udpBytes { sum &+= UInt64(byte(index)) << 8 }
+  while sum >> 16 != 0 { sum = (sum & 0xffff) &+ (sum >> 16) }
+  return sum
+}
+
+/// Parse one UDP datagram already bounded to its IPv4 payload. UDP's length
+/// is the whole datagram, not a minimum or a separate padding hint inside the
+/// IPv4 payload, so it must equal the IPv4 payload length exactly. IPv4's
+/// zero checksum means checksum omission; a nonzero checksum is validated
+/// over the pseudo-header, header and data before either port is trusted.
+/// Destination port zero is reserved rather than a listener name and is not
+/// valid input to this endpoint. A zero source port remains UDP's documented
+/// no-source-port form.
+public func parseDebugUDPv4Datagram(
+  length: UInt64, source: UInt32, destination: UInt32, byte: (UInt64) -> UInt8
+) -> DebugUDPv4Datagram? {
+  guard length >= 8 else { return nil }
+  let udpBytes = UInt64(debugNet16(byte, 4))
+  guard udpBytes == length else { return nil }
+  let destinationPort = debugNet16(byte, 2)
+  guard destinationPort != 0 else { return nil }
+  let checksum = debugNet16(byte, 6)
+  if checksum != 0 {
+    let sum = debugUDPChecksumSum(
+      source: source, destination: destination, udpBytes: udpBytes, byte: byte)
+    guard sum == 0xffff else { return nil }
+  }
+  return DebugUDPv4Datagram(
+    sourcePort: debugNet16(byte, 0), destinationPort: destinationPort,
+    payloadBytes: udpBytes - 8)
+}
+
+/// Write one ICMPv4 destination-unreachable message with its correct
+/// checksum. RFC 792's quote is the offending IPv4 header and at least the
+/// first sixty-four bits of its payload; callers pass the exact bounded quote
+/// they proved exists. The four unused bytes are zero. This writer owns bytes
+/// 0..<8+quotedBytes through the same `put` destination the IPv4 writer
+/// shares.
+public func writeDebugICMPv4DestinationUnreachable(
+  code: UInt8, quotedBytes: UInt64, quote: (UInt64) -> UInt8,
+  put: (UInt64, UInt8) -> Void
+) {
+  put(0, 3)  // destination unreachable
+  put(1, code)
+  put(2, 0)
+  put(3, 0)
+  put(4, 0)
+  put(5, 0)
+  put(6, 0)
+  put(7, 0)
+  var index: UInt64 = 0
+  while index < quotedBytes {
+    put(8 + index, quote(index))
+    index += 1
+  }
+  let checksum = debugInternetChecksum(bytes: 8 + quotedBytes) { at in
+    if at == 0 { return 3 }
+    if at == 1 { return code }
+    if at < 8 { return 0 }
+    return quote(at - 8)
+  }
+  put(2, UInt8(checksum >> 8))
+  put(3, UInt8(checksum & 0xff))
+}
