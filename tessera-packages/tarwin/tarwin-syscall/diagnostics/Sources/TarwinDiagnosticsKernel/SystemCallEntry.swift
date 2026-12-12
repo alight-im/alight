@@ -24,7 +24,6 @@ import TarwinSyscallExact
 /// instruction address the origin proof tested; when that PC is so malformed
 /// that no instruction address can be reconstructed, the raw saved PC is the
 /// only honest remaining evidence.
-@usableFromInline
 @inlinable
 func systemCallDiagnosticPC(_ isa: CallISA, savedPC: UInt64) -> UInt64 {
   isa.instruction(savedPC: savedPC) ?? savedPC

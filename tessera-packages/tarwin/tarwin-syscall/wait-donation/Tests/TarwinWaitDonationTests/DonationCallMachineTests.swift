@@ -1,5 +1,6 @@
 import TarwinCallKernel
 import TarwinChannelCalls
+import TarwinDiagnosticsKernel
 import TarwinIPC
 import TarwinIPCChannels
 import TarwinIoCompletion
@@ -479,6 +480,19 @@ final class DonationCallMachineTests: XCTestCase {
       base: base, donation: UnsafePointer(pinned.value), scheduler: cpu, waiter: 3)
     requireCompositionMachineRefinements(machine)
 
+    XCTAssertTrue(machine.callerMayTrace)
+    machine.wakeLogReader()
+    machine.wakeTraceReader()
+    XCTAssertEqual(base.callerMayTraceReads, 1)
+    XCTAssertEqual(base.logReaderWakes, 1)
+    XCTAssertEqual(base.traceReaderWakes, 1)
+    XCTAssertEqual(machine.crashReports, base.crashReports)
+    machine.wakeCrashReportReader()
+    machine.persistCrashReportStore()
+    XCTAssertEqual(base.crashReportPointerReads, 2)
+    XCTAssertEqual(base.crashReportReaderWakes, 1)
+    XCTAssertEqual(base.crashReportPersists, 1)
+
     XCTAssertEqual(machine.clockCounter(), 12_345)
     XCTAssertEqual(machine.cpuTimeOfCurrentThread(), 678)
     XCTAssertEqual(base.counterReads, 1)
@@ -572,8 +586,11 @@ private final class StubPorts: IoPorts {
 /// machine contracts.
 private final class RecordingCompositionMachine: RecordingProviderMachine,
   TimeCallMachine, WorkIntervalMachine, LaunchCallMachine, StreamCallMachine,
-  ExceptionChannelMachine
+  ExceptionChannelMachine, DiagnosticsMachine, KernelCrashReportMachine
 {
+  private let crashReportStorage: UnsafeMutableRawBufferPointer
+  private let crashReportCursor: UnsafeMutablePointer<KernelCrashReportCursor>
+  private let crashReportSpace: UnsafeMutablePointer<KernelCrashReportSpace>
   let stubPorts = StubPorts()
   var counterReads = 0
   var currentThreadTimeReads = 0
@@ -588,6 +605,38 @@ private final class RecordingCompositionMachine: RecordingProviderMachine,
   var streamBufferQueries: [UInt64] = []
   var streamForwards: [UInt64] = []
   var channelOffers = 0
+  var callerMayTraceReads = 0
+  var logReaderWakes = 0
+  var traceReaderWakes = 0
+  var crashReportReaderWakes = 0
+  var crashReportPersists = 0
+  var crashReportPointerReads = 0
+
+  override init() {
+    let bytes = KernelCrashReportLayout.regionBytes(slots: 2, payloadBytes: 256)!
+    let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 4096)
+    let cursor = UnsafeMutablePointer<KernelCrashReportCursor>.allocate(capacity: 1)
+    cursor.initialize(to: KernelCrashReportCursor())
+    let reportSpace = UnsafeMutablePointer<KernelCrashReportSpace>.allocate(capacity: 1)
+    crashReportStorage = storage
+    crashReportCursor = cursor
+    crashReportSpace = reportSpace
+    super.init()
+    guard let space = KernelCrashReportSpace(
+      storage: storage, slots: 2, payloadBytes: 256, cursor: cursor)
+    else {
+      fatalError("the test crash-report geometry is valid")
+    }
+    reportSpace.initialize(to: space)
+  }
+
+  deinit {
+    crashReportSpace.deinitialize(count: 1)
+    crashReportSpace.deallocate()
+    crashReportCursor.deinitialize(count: 1)
+    crashReportCursor.deallocate()
+    crashReportStorage.deallocate()
+  }
 
   func clockCounter() -> UInt64 {
     counterReads += 1
@@ -648,6 +697,32 @@ private final class RecordingCompositionMachine: RecordingProviderMachine,
     return .submitted
   }
 
+  var callerMayTrace: Bool {
+    callerMayTraceReads += 1
+    return true
+  }
+
+  func wakeLogReader() {
+    logReaderWakes += 1
+  }
+
+  func wakeTraceReader() {
+    traceReaderWakes += 1
+  }
+
+  var crashReports: UnsafePointer<KernelCrashReportSpace> {
+    crashReportPointerReads += 1
+    return UnsafePointer(crashReportSpace)
+  }
+
+  func wakeCrashReportReader() {
+    crashReportReaderWakes += 1
+  }
+
+  func persistCrashReportStore() {
+    crashReportPersists += 1
+  }
+
   var exceptionScratch: UnsafeMutableRawBufferPointer {
     UnsafeMutableRawBufferPointer(start: nil, count: 0)
   }
@@ -664,7 +739,8 @@ private final class RecordingCompositionMachine: RecordingProviderMachine,
 private func requireCompositionMachineRefinements<Machine>(
   _ machine: Machine
 ) where Machine: TimeCallMachine, Machine: WorkIntervalMachine, Machine: LaunchCallMachine,
-  Machine: StreamCallMachine, Machine: ExceptionChannelMachine
+  Machine: StreamCallMachine, Machine: ExceptionChannelMachine, Machine: DiagnosticsMachine,
+  Machine: KernelCrashReportMachine
 {}
 
 private func launchPortsOf<Machine: LaunchCallMachine>(_ machine: Machine) -> Machine.Ports {

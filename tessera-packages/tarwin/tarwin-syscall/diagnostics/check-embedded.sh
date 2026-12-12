@@ -36,6 +36,7 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     compile_module TarwinTime tarwin-time/Sources/TarwinTime
     compile_module TarwinObject tarwin-object/Sources/TarwinObject
     compile_module TarwinSync tarwin-sync/Sources/TarwinSync
+    compile_module TarwinTrace tarwin-trace/Sources/TarwinTrace
     compile_module TarwinObjectCalls tarwin-syscall/providers/Sources/TarwinObjectCalls
     compile_module TarwinSyncCalls tarwin-syscall/providers/Sources/TarwinSyncCalls
     compile_module TarwinKernelCalls tarwin-syscall/providers/Sources/TarwinKernelCalls

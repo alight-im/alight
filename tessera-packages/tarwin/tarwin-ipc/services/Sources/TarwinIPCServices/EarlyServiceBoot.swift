@@ -133,7 +133,7 @@ public enum EarlyServiceBoot {
     tags: UnsafeMutableBufferPointer<UInt32>,
     handles: UnsafeMutableBufferPointer<UInt64>
   ) -> EarlyBootOutcome {
-    guard service < services.count, process != 0 else { return .unwired }
+    guard service >= 0, service < services.count, process != 0 else { return .unwired }
     guard let pair = machine.makePair(for: process) else { return .noSpace }
     guard machine.installInitial(pair.child, of: process) else {
       machine.closeKernelEnd(pair.child)

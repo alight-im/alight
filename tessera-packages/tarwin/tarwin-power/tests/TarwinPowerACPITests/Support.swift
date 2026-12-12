@@ -280,6 +280,26 @@ func collaborativeControlBlock(uid: UInt32, entries: [CpcFixtureEntry]) -> [UInt
   return definitionBlock(scope: "_SB_", deviceObject)
 }
 
+/// A one-processor SSDT whose `_CPC` is a zero-argument control method
+/// returning the supplied package. Runtime re-evaluation tests use this form
+/// so the evaluator really executes firmware rather than only rereading a
+/// static Name object.
+func collaborativeControlMethodBlock(uid: UInt32, entries: [CpcFixtureEntry]) -> [UInt8] {
+  var encodedElements: [UInt8] = []
+  for entry in entries { encodedElements += fixtureCpcElement(entry) }
+  let packageBody = [UInt8(entries.count)] + encodedElements
+  let cpc = [0x12] + package(packageBody)
+  let methodBody = Array("_CPC".utf8) + [0x00, 0xa4] + cpc
+  let method = [0x14] + package(methodBody)
+
+  var device = numberedName(0x43, 0)
+  device += [0x08] + Array("_HID".utf8) + [0x0d] + Array("ACPI0007".utf8) + [0]
+  device += dword("_UID", uid)
+  device += method
+  let deviceObject = [0x5b, 0x82] + package(device)
+  return definitionBlock(scope: "_SB_", deviceObject)
+}
+
 /// An SSDT that reopens `\_SB.<device>` and adds one integer Name object.
 /// Runtime-object tests use this to vary `_PDL` without recompiling the
 /// machine fixture or duplicating an object already present there.

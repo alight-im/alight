@@ -84,6 +84,8 @@ final class CrashReportStoreTests: XCTestCase {
     XCTAssertEqual(validated.process, 0xca55)
     XCTAssertEqual(validated.thread, 0xbeef)
     XCTAssertEqual(validated.runtimeCode, 0x1234_0006)
+    XCTAssertEqual(validated.cause, .exception)
+    XCTAssertEqual(validated.retiredMemoryPage, 0)
     XCTAssertEqual(validated.faultAddress, 0x7788)
     XCTAssertEqual(validated.signingSource, 3)
     XCTAssertTrue(validated.developerMode)
@@ -135,6 +137,8 @@ final class CrashReportStoreTests: XCTestCase {
       return
     }
     XCTAssertEqual(evidence.validation.runtimeCode, 15)
+    XCTAssertEqual(evidence.validation.cause, .memoryError)
+    XCTAssertEqual(evidence.validation.retiredMemoryPage, 0x5000)
     XCTAssertEqual(evidence.validation.faultAddress, 0x5000)
     XCTAssertEqual(evidence.validation.teamBytes, 0)
     XCTAssertEqual(evidence.validation.storedFrameCount, 0)
@@ -259,19 +263,19 @@ final class CrashReportStoreTests: XCTestCase {
       application: 1, team: 0, signingSource: 0, developerMode: false)!
     var registerWords: [UInt64] = [1]
     var frames: [UInt64] = []
+    space.setServiceAttached(true)
     registerWords.withUnsafeBufferPointer { registers in
       frames.withUnsafeBufferPointer { backtrace in
         withUnsafePointer(to: &space) { spacePointer in
           let machine = Machine(space: spacePointer, identity: identity)
           let message = exceptionMessage(registers: registers, backtrace: backtrace)
-          space.setServiceAttached(true)
           XCTAssertEqual(KernelCrashReportRecorder.recordException(message, identity: identity, machine: machine), .published(readerWaiting: false))
           XCTAssertEqual(KernelCrashReportRecorder.recordException(message, identity: identity, machine: machine), .published(readerWaiting: false))
           XCTAssertEqual(KernelCrashReportRecorder.recordException(message, identity: identity, machine: machine), .droppedFull)
-          XCTAssertEqual(space.lostCount, 1)
         }
       }
     }
+    XCTAssertEqual(space.lostCount, 1)
     var reader = KernelCrashReportReader(mapping: space.serviceRegion)!
     guard case .report(let first) = reader.read() else {
       XCTFail("expected first retained report")
@@ -370,6 +374,7 @@ final class CrashReportStoreTests: XCTestCase {
       application: 1, team: 0, signingSource: 0, developerMode: false)!
     var registerWords: [UInt64] = [0x0123]
     var frames: [UInt64] = []
+    let serviceRegion = space.serviceRegion
     registerWords.withUnsafeBufferPointer { registers in
       frames.withUnsafeBufferPointer { backtrace in
         withUnsafePointer(to: &space) { spacePointer in
@@ -379,7 +384,7 @@ final class CrashReportStoreTests: XCTestCase {
             KernelCrashReportRecorder.recordException(message, identity: identity, machine: machine),
             .published(readerWaiting: false))
 
-          var reader = KernelCrashReportReader(mapping: space.serviceRegion)!
+          var reader = KernelCrashReportReader(mapping: serviceRegion)!
           guard case .report(let pending) = reader.read() else {
             XCTFail("expected pending report")
             return
@@ -471,6 +476,7 @@ final class CrashReportStoreTests: XCTestCase {
     var registerWords: [UInt64] = [1]
     var frames: [UInt64] = []
     space.setServiceAttached(true)
+    let serviceRegion = space.serviceRegion
     registerWords.withUnsafeBufferPointer { registers in
       frames.withUnsafeBufferPointer { backtrace in
         withUnsafePointer(to: &space) { spacePointer in
@@ -484,17 +490,17 @@ final class CrashReportStoreTests: XCTestCase {
             .published(readerWaiting: false))
           // Head is two, so tail four claims consumption of a sequence that
           // has never been published.
-          space.serviceRegion.baseAddress!.storeBytes(
+          serviceRegion.baseAddress!.storeBytes(
             of: UInt64(4).littleEndian,
             toByteOffset: KernelCrashReportLayout.tailOffset, as: UInt64.self)
           XCTAssertEqual(
             KernelCrashReportRecorder.recordException(message, identity: identity, machine: machine),
             .droppedFull)
-          XCTAssertEqual(space.publishedCount, 2)
-          XCTAssertEqual(space.lostCount, 1)
         }
       }
     }
+    XCTAssertEqual(space.publishedCount, 2)
+    XCTAssertEqual(space.lostCount, 1)
   }
 
   /// Unproved process identity and an unrepresentable frame chain fail closed:
@@ -516,10 +522,10 @@ final class CrashReportStoreTests: XCTestCase {
             application: 1, team: 0, signingSource: 0, developerMode: false)!
           let machine = Machine(space: spacePointer, identity: identity)
           XCTAssertEqual(KernelCrashReportRecorder.recordException(message, identity: identity, machine: machine), .rejected)
-          XCTAssertEqual(space.publishedCount, 0)
         }
       }
     }
+    XCTAssertEqual(space.publishedCount, 0)
   }
 
   /// Service backpressure is not consumption: the same pending report is
@@ -658,7 +664,7 @@ final class CrashReportStoreTests: XCTestCase {
   }
 
   /// The crash handler's whole-ring drain surfaces overwrite loss and then
-  /// delivers the retained report, rather than making the service drive that
+  /// delivers the retained reports, rather than making the service drive that
   /// recovery through repeated single-step plumbing.
   func testDrainSurfacesOverwriteSkipsThenDeliversRetainedReports() {
     let (storage, cursor) = makeSpace(slots: 2, payloadBytes: 256)
@@ -696,7 +702,7 @@ final class CrashReportStoreTests: XCTestCase {
           return true
         }), .empty)
     XCTAssertEqual(skips, [2])
-    XCTAssertEqual(drained, [2])
+    XCTAssertEqual(drained, [2, 3])
     XCTAssertEqual(service.step { _ in true }, .empty)
   }
 }

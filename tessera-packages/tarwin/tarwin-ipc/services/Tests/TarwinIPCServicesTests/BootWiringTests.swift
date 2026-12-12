@@ -281,6 +281,33 @@ final class BootWiringTests: XCTestCase {
     }
   }
 
+  func testResolutionRefusesNegativeServiceBeforeIndexingOrObjects() {
+    let storage = TableStorage(count: 8)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+
+    withServices { storage in
+      [storage.service("tessera.init", [])]
+    } body: { services in
+      let tags = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 1)
+      let handles = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+      defer {
+        tags.deallocate()
+        handles.deallocate()
+      }
+      var objectReads = 0
+      let result = BootWiringResolution.resolve(
+        service: -1, wiring: services, registry: &table,
+        object: { _ in
+          objectReads += 1
+          return 777
+        },
+        tags: tags, handles: handles)
+      XCTAssertEqual(result, .failed(.unregisteredService, 0))
+      XCTAssertEqual(objectReads, 0)
+    }
+  }
+
   func testFailedResolutionConsumesNothing() {
     let storage = TableStorage(count: 8)
     defer { storage.destroy() }

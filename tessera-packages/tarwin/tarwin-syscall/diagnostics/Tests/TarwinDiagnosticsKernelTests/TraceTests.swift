@@ -171,7 +171,7 @@ final class TraceTests: XCTestCase {
     host.record("io")
     host.trace(TarwinCall.traceEnd, "io")
     let region = host.space.pointee.traceRegion
-    let tail = UserTraceRingLayout.pageBytes + UserTraceRingLayout.tailOffset
+    let tail = TarwinDiagnosticsKernel.UserTraceRingLayout.pageBytes + TarwinDiagnosticsKernel.UserTraceRingLayout.tailOffset
     for bogus in [UInt64(5), UInt64(1) << 40, UInt64(1) << 63] {
       region.storeBytes(of: bogus.littleEndian, toByteOffset: tail, as: UInt64.self)
       host.trace(TarwinCall.traceEnd, "io")

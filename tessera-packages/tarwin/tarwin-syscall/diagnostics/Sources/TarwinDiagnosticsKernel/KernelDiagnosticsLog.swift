@@ -32,7 +32,7 @@ public struct KernelDiagnosticsLog: ~Copyable, @unchecked Sendable {
   // `KernelLog.init` requires; no additional bytes are touched here.
   @_semantics("tarwin.context.any")
   public init?(storage: UnsafeMutableRawBufferPointer, capacity: UInt64, filter: KernelLogFilter) {
-    guard let log = KernelLog(storage: storage, capacity: capacity, filter: filter) else {
+    guard let log = unsafe KernelLog(storage: storage, capacity: capacity, filter: filter) else {
       return nil
     }
     self.log = log

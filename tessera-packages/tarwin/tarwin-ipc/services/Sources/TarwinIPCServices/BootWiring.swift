@@ -285,7 +285,7 @@ public enum BootWiringResolution {
     handles: UnsafeBufferPointer<UInt64>,
     entries limit: Int
   ) {
-    guard service < services.count else { return }
+    guard service >= 0, service < services.count else { return }
     let entries = unsafe services[service].entries
     let upper = limit < entries.count ? limit : entries.count
     guard upper > 0 else { return }
@@ -330,7 +330,9 @@ public enum BootWiringResolution {
     tags: UnsafeMutableBufferPointer<UInt32>,
     handles: UnsafeMutableBufferPointer<UInt64>
   ) -> BootResolutionOutcome {
-    guard service < services.count else { return .failed(.unregisteredService, 0) }
+    guard service >= 0, service < services.count else {
+      return .failed(.unregisteredService, 0)
+    }
     let entries = unsafe services[service].entries
     guard tags.count >= entries.count, handles.count >= entries.count else {
       return .failed(.outputTooSmall, 0)

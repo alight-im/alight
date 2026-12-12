@@ -546,6 +546,31 @@ private func performanceDomain<Host: AcpiHost>(
 
 // MARK: _CPC
 
+/// Re-evaluate one processor node's own `_CPC` object.
+///
+/// This is the runtime counterpart of the boot-time scan in
+/// `acpiPerformanceStates`: after processor Notify 0x83 or 0x85 the event
+/// composition evaluates the object again and passes the complete replacement
+/// to `AcpiPerformanceEventTable.refreshCollaborative`. Success(nil) means
+/// the processor has no `_CPC`; a present object that cannot be evaluated is
+/// `.evaluation`, and one whose shape or value vocabulary violates the same
+/// revision 1...3 contract enforced at boot is `.malformedTable`. AML
+/// evaluation may allocate and may run firmware control methods, so this is
+/// notifier/boot composition rather than scheduler or interrupt machinery.
+public func acpiEvaluateCollaborativeControl<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, node: AcpiNodeID
+) -> Result<AcpiCollaborativeControl?, AcpiPerformanceFailure> {
+  switch acpi.ownValue(node, acpiName("_CPC")) {
+  case .absent: return .success(nil)
+  case .failed: return .failure(.evaluation)
+  case .value(let value):
+    guard let control = collaborativeControl(&acpi, value) else {
+      return .failure(.malformedTable)
+    }
+    return .success(control)
+  }
+}
+
 /// A `_CPC` package: the entry count, the revision, then the entries of that
 /// revision (17, 21 or 23 elements for revisions 1, 2 and 3). Nil when it is
 /// not that, an entry is neither a 32-bit integer nor a register, a

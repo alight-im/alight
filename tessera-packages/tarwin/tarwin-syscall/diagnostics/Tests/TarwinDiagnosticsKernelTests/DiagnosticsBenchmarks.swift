@@ -1,6 +1,7 @@
 import TarwinABI
 import TarwinDiagnosticsKernel
 import TarwinKernelCalls
+import TarwinObject
 import TarwinSyscall
 import XCTest
 
@@ -123,13 +124,14 @@ final class DiagnosticsBenchmarks: XCTestCase {
       cursor.initialize(to: KernelCrashReportCursor())
       var space = KernelCrashReportSpace(
         storage: storage, slots: slots, payloadBytes: payloadBytes, cursor: cursor)!
-      var registers: [UInt64] = [1, 2]
-      var frames: [UInt64] = [0x1000, 0x2000]
+      let registers: [UInt64] = [1, 2]
+      let frames: [UInt64] = [0x1000, 0x2000]
       registers.withUnsafeBufferPointer { registerBuffer in
         frames.withUnsafeBufferPointer { frameBuffer in
           let message = ExceptionMessage(
             cause: .permission, threadKoid: 2, processKoid: 1, faultingAddress: 3,
             registers: registerBuffer, backtrace: frameBuffer)!
+          let serviceRegion = space.serviceRegion
           withUnsafePointer(to: &space) { spacePointer in
             let machine = Machine(space: spacePointer)
             let identity = KernelCrashIdentity(
@@ -139,7 +141,7 @@ final class DiagnosticsBenchmarks: XCTestCase {
                 message, identity: identity, machine: machine)
             }
             let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: payloadBytes, alignment: 16)
-            var service = KernelCrashReportService(mapping: space.serviceRegion, scratch: scratch)!
+            var service = KernelCrashReportService(mapping: serviceRegion, scratch: scratch)!
             let rounds = 10_000
             costs.append(
               perOperation(rounds) {

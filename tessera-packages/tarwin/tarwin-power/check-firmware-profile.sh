@@ -2,7 +2,7 @@
 # Builds the devicetree idle-state, thermal-zone, thermal-cooling,
 # operating-point, operating-point-dependency, clock, assigned-clock,
 # basic-clock, GPIO-controlled-clock and basic-clock-rate resolution, interconnect, wake-source,
-# power-domain, power-domain-performance, regulator, devicetree/fixed-ACPI system-power decoders, terminal-handler chain projections and hardware-variant energy/frequency projections
+# power-domain, power-domain-performance, regulator, devicetree/fixed-ACPI system-power decoders, PCC channel/CPPC client machinery, terminal-handler chain projections and hardware-variant energy/frequency projections
 # (Sources/TarwinPowerFirmware) as
 # non-allocating Embedded Swift for the three ISAs, with
 # profile/FirmwareProfile.swift instantiating them over a
@@ -32,5 +32,5 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   module TarwinPower "$root"/tarwin-power/Sources/TarwinPower/*.swift
   module TarwinPowerFirmware "$root"/tarwin-power/Sources/TarwinPowerFirmware/*.swift
   module TarwinPowerFirmwareProfile "$here/profile/FirmwareProfile.swift"
-  printf '%s\n' "$target: non-allocating embedded devicetree power decoders built"
+  printf '%s\n' "$target: non-allocating embedded power firmware machinery built"
 done

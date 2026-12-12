@@ -113,6 +113,32 @@ final class EarlyBootTests: XCTestCase {
     XCTAssertNil(fixture.table.lookupEndpoint(registration.endpoint))
   }
 
+  func testInvalidServiceAndProcessAreRefusedBeforeChannelCreation() {
+    var fixture = Fixture()
+    defer { fixture.storage.destroy() }
+    let services = fixture.wiring()
+    defer { services.deallocate() }
+    let (scratch, tags, handles) = fixture.scratchBuffers()
+    defer {
+      scratch.deallocate()
+      tags.deallocate()
+      handles.deallocate()
+    }
+    var machine = fixture.harness
+
+    let negative = EarlyServiceBoot.start(
+      service: -1, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
+      machine: &machine, process: 100, identity: machine.makeIdentity(),
+      objects: { _ in 501 }, scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(negative, .unwired)
+    let zeroProcess = EarlyServiceBoot.start(
+      service: 0, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
+      machine: &machine, process: 0, identity: machine.makeIdentity(),
+      objects: { _ in 501 }, scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(zeroProcess, .unwired)
+    XCTAssertTrue(machine.pairs.isEmpty, "an unwired boot still made a channel pair")
+  }
+
   func testInstallFailureClosesTheKernelEndAndRegistersNothing() {
     var fixture = Fixture()
     defer { fixture.storage.destroy() }

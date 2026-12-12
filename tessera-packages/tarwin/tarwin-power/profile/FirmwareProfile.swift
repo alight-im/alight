@@ -1,5 +1,5 @@
-// Instantiates the devicetree decoders over a concrete blob so that
-// `check-firmware-profile.sh` holds their specialized code, not only their
+// Instantiates the devicetree/fixed-ACPI decoders and PCC CPPC client over a
+// concrete blob so that `check-firmware-profile.sh` holds their specialized code, not only their
 // generic declarations, to the non-allocating Embedded profile.
 import KCore
 import TarwinPower
@@ -503,11 +503,51 @@ public func firmwareSystemPowerProfile(
   return total
 }
 
-// Instantiates the fixed ACPI communications-channel decoder in the same
-// non-allocating Embedded profile.
+private struct FirmwarePCCMemoryProfile: PCCSharedMemoryAccess {
+  let bytes: UnsafeMutableRawPointer
+
+  func loadPCCByte(at offset: UInt64) -> UInt8 {
+    bytes.advanced(by: Int(offset)).load(as: UInt8.self)
+  }
+
+  func storePCCByte(at offset: UInt64, value: UInt8) {
+    bytes.advanced(by: Int(offset)).storeBytes(of: value, as: UInt8.self)
+  }
+
+  func interlockedLoadPCCStatus(at offset: UInt64) -> UInt16 {
+    UInt16(loadPCCByte(at: offset)) | UInt16(loadPCCByte(at: offset + 1)) << 8
+  }
+
+  func interlockedUpdatePCCStatus(at offset: UInt64, clearBits: UInt16, setBits: UInt16) {
+    let new = interlockedLoadPCCStatus(at: offset) & ~clearBits | setBits
+    storePCCByte(at: offset, value: UInt8(truncatingIfNeeded: new))
+    storePCCByte(at: offset + 1, value: UInt8(truncatingIfNeeded: new >> 8))
+  }
+
+  func pccOrderingBarrier() {}
+}
+
+private struct FirmwarePCCRegistersProfile: PCCRegisterAccess {
+  let word: UnsafeMutablePointer<UInt64>
+
+  func readPCCRegister(_ register: FixedAcpiGenericAddress, accessBytes: Int) -> UInt64? {
+    word.pointee
+  }
+
+  func writePCCRegister(
+    _ register: FixedAcpiGenericAddress, accessBytes: Int, value: UInt64
+  ) -> Bool {
+    word.pointee = value
+    return true
+  }
+}
+
+// Instantiates the fixed ACPI communications-channel decoder and CPPC client
+// in the same non-allocating Embedded profile.
 public func firmwarePCCProfile(
   _ blob: UnsafeRawPointer, _ length: Int,
-  _ subspaces: UnsafeMutablePointer<FixedAcpiPCCSubspace>, _ subspaceCount: Int
+  _ subspaces: UnsafeMutablePointer<FixedAcpiPCCSubspace>, _ subspaceCount: Int,
+  _ sharedMemory: UnsafeMutableRawPointer, _ registerWord: UnsafeMutablePointer<UInt64>
 ) -> Int {
   let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
   var total = 0
@@ -520,6 +560,26 @@ public func firmwarePCCProfile(
       total += Int(subspaces[0].type)
       total += Int(subspaces[0].doorbellRegister.bitWidth)
       total += Int(subspaces[0].minimumTurnaroundTime)
+      let memory = FirmwarePCCMemoryProfile(bytes: sharedMemory)
+      let registers = FirmwarePCCRegistersProfile(word: registerWord)
+      if let channel = PCCChannel(
+        subspace: subspaces[0], subspaceID: 0,
+        platformInterruptCapable: evidence.platformInterruptCapable,
+        memory: memory, registers: registers),
+        var client = PCCCPPCClient(channel: channel)
+      {
+        let register = PerformanceRegister(
+          space: PerformanceRegister.platformChannel, bitWidth: 8, bitOffset: 0,
+          accessSize: 0, address: 0)
+        if client.stageWrite(register: register, value: 1) == .staged { total += 1 }
+        if case .started = client.submitWrite(
+          notifyOnCompletion: false, periodic: false, nowMicroseconds: 0)
+        {
+          total += 1
+        }
+        if case .complete = client.pollCommand(nowMicroseconds: 1) { total += 1 }
+        if client.readRegister(register) != nil { total += 1 }
+      }
     }
   }
   return total

@@ -57,8 +57,8 @@ final class TraceServiceDrainTests: XCTestCase {
   func testMalformedEvidenceIsNotConsumed() {
     let host = Host(cpus: 1)
     makeEvent(host)
-    let firstRecordByte = UserTraceRingLayout.pageBytes + UserTraceRingLayout.slotsOffset
-      + UserTraceRingLayout.attributionBytes
+    let firstRecordByte = TarwinDiagnosticsKernel.UserTraceRingLayout.pageBytes + TarwinDiagnosticsKernel.UserTraceRingLayout.slotsOffset
+      + TarwinDiagnosticsKernel.UserTraceRingLayout.attributionBytes
     host.space.pointee.traceRegion.storeBytes(of: 99, toByteOffset: firstRecordByte, as: UInt8.self)
     let reader = UserTraceReader(mapping: host.space.pointee.traceRegion)!
     var ring = reader.serviceRing(0)!
@@ -88,7 +88,9 @@ final class TraceServiceDrainTests: XCTestCase {
         seen.append((record.header.monotonicNanos, record.header.value))
         return true
       }, .progress)
-    XCTAssertEqual(seen, [(20, 2)])
+    XCTAssertEqual(seen.count, 1)
+    XCTAssertEqual(seen.first?.0, 20)
+    XCTAssertEqual(seen.first?.1, 2)
     XCTAssertEqual(replacement.step { _ in true }, .empty)
   }
 

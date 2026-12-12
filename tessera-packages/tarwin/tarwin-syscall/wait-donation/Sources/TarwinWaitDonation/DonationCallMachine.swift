@@ -1,5 +1,6 @@
 import TarwinCallKernel
 import TarwinChannelCalls
+import TarwinDiagnosticsKernel
 import TarwinIPCChannels
 import TarwinKernelCalls
 import TarwinLaunchKernel
@@ -33,9 +34,10 @@ import TarwinWorkIntervalKernel
 /// requirement is forwarded unchanged. The provider refinement contracts are
 /// forwarded conditionally as well, so wrapping a complete production machine
 /// does not erase thread control, task usage, process creation, presence,
-/// exception, crash, diagnostic, time, work-interval, launch, stream or
-/// exception-channel capabilities. Machine refinements owned by packages
-/// above the syscall layer — the IPC kernel's port, channel, service and
+/// exception, crash, diagnostics, persistent crash-report, time,
+/// work-interval, launch, stream or exception-channel capabilities. Machine
+/// refinements owned by packages above the syscall layer — the IPC kernel's
+/// port, channel, service and
 /// timer machines, the memory kernel, the device, GPU, power and counter
 /// machines — are outside this adapter's reach because the package may not
 /// depend upward into them; the package owning such a refinement, or the
@@ -419,5 +421,39 @@ extension DonationCallMachine: ExceptionChannelMachine where Base: ExceptionChan
     _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) -> R
   ) -> R? {
     unsafe base.withExceptionChannel(handler, body)
+  }
+}
+
+extension DonationCallMachine: DiagnosticsMachine where Base: DiagnosticsMachine {
+  @_semantics("tarwin.context.any")
+  public var callerMayTrace: Bool { base.callerMayTrace }
+
+  @_semantics("tarwin.context.any")
+  public func wakeLogReader() {
+    base.wakeLogReader()
+  }
+
+  @_semantics("tarwin.context.any")
+  public func wakeTraceReader() {
+    base.wakeTraceReader()
+  }
+}
+
+/// Crash-report storage is a machine capability beside rather than inside
+/// `CallMachine`, but it is part of the same production composition surface:
+/// the canonical exception and memory-error recording implementations are
+/// available only when the machine preserves this conformance.
+extension DonationCallMachine: KernelCrashReportMachine where Base: KernelCrashReportMachine {
+  @_semantics("tarwin.context.any")
+  public var crashReports: UnsafePointer<KernelCrashReportSpace> { unsafe base.crashReports }
+
+  @_semantics("tarwin.context.any")
+  public func wakeCrashReportReader() {
+    base.wakeCrashReportReader()
+  }
+
+  @_semantics("tarwin.context.any")
+  public func persistCrashReportStore() {
+    base.persistCrashReportStore()
   }
 }

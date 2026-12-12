@@ -183,14 +183,14 @@ public struct KernelCrashReportSpace: ~Copyable, @unchecked Sendable {
       ordering: .sequentiallyConsistent)
     if tail == 0 || tail > head &+ 1 { tail = 1 }
     let full = head &- tail &+ 1 >= UInt64(slots)
-    if full && unsafe cursor.pointee.attended != 0 {
+    if full && (unsafe cursor.pointee.attended) != 0 {
       unsafe cursor.pointee.lost &+= 1
       unsafe sharedWord(base, KernelCrashReportLayout.lostOffset).pointee.store(
         cursor.pointee.lost, ordering: .sequentiallyConsistent)
       return .droppedFull
     }
 
-    let slot = slotBase(sequence: sequence)
+    let slot = unsafe slotBase(sequence: sequence)
     let sequenceWord = unsafe sharedWord(slot, 0)
     let lengthWord = unsafe sharedWord(slot, 8)
     unsafe sequenceWord.pointee.store(0, ordering: .sequentiallyConsistent)
@@ -294,7 +294,9 @@ private struct KernelCrashSnapshot {
   let process: UInt64
   let thread: UInt64
   let runtimeCode: UInt32
+  let crashCause: TarwinTrace.CrashReportCause
   let faultAddress: UInt64
+  let retiredMemoryPage: UInt64
   let identity: KernelCrashIdentity
   let registers: UnsafeBufferPointer<UInt64>
   let backtrace: UnsafeBufferPointer<UInt64>
@@ -311,13 +313,13 @@ extension KernelCrashSnapshot: CrashSnapshot {
   func developerTeamByte(_ offset: UInt16) -> UInt8 {
     UInt8((identity.team >> (UInt64(offset) * 8)) & 0xff)
   }
-  var registerBytes: UInt32 { UInt32(registers.count * 8) }
+  var registerBytes: UInt32 { UInt32((unsafe registers).count * 8) }
   func registerByte(_ offset: UInt32) -> UInt8 {
     let word = unsafe registers[Int(offset / 8)]
     return UInt8((word >> (UInt64(offset % 8) * 8)) & 0xff)
   }
   var frameCount: UInt16 {
-    backtrace.count > 256 ? UInt16.max : UInt16(backtrace.count)
+    (unsafe backtrace).count > 256 ? UInt16.max : UInt16((unsafe backtrace).count)
   }
   func frame(_ index: UInt16) -> UInt64 {
     unsafe backtrace[Int(index)]
@@ -334,12 +336,13 @@ public enum KernelCrashReportRecorder {
   public static func recordException<M: KernelCrashReportMachine>(
     _ message: borrowing ExceptionMessage, identity: KernelCrashIdentity?, machine: M
   ) -> KernelCrashReportWrite {
-    guard let identity, message.backtrace.count <= 256
+    guard let identity, (unsafe message.backtrace).count <= 256
     else { return .rejected }
     let snapshot = unsafe KernelCrashSnapshot(
       process: message.processKoid, thread: message.threadKoid,
       runtimeCode: crashReportReasonCode(.exception(message.cause)),
-      faultAddress: message.faultingAddress, identity: identity,
+      crashCause: .exception, faultAddress: message.faultingAddress,
+      retiredMemoryPage: 0, identity: identity,
       registers: message.registers, backtrace: message.backtrace)
     let outcome = unsafe machine.crashReports.pointee.record(snapshot) {
       machine.persistCrashReportStore()
@@ -354,11 +357,12 @@ public enum KernelCrashReportRecorder {
   public static func recordMemoryError<M: KernelCrashReportMachine>(
     _ evidence: borrowing MemoryErrorCrashEvidence, identity: KernelCrashIdentity?, machine: M
   ) -> KernelCrashReportWrite {
-    guard let identity, evidence.backtrace.count <= 256
+    guard let identity, (unsafe evidence.backtrace).count <= 256
     else { return .rejected }
     let snapshot = unsafe KernelCrashSnapshot(
       process: evidence.processKoid, thread: evidence.threadKoid,
-      runtimeCode: crashReportReasonCode(.memoryError), faultAddress: evidence.retiredPage,
+      runtimeCode: crashReportReasonCode(.memoryError), crashCause: .memoryError,
+      faultAddress: evidence.retiredPage, retiredMemoryPage: evidence.retiredPage,
       identity: identity, registers: evidence.registers, backtrace: evidence.backtrace)
     let outcome = unsafe machine.crashReports.pointee.record(snapshot) {
       machine.persistCrashReportStore()
@@ -402,7 +406,7 @@ extension ExceptionMachine where Self: KernelCrashReportMachine {
     _ message: borrowing ExceptionMessage,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) {
-    _ = KernelCrashReportRecorder.recordException(message, of: process, machine: self)
+    _ = unsafe KernelCrashReportRecorder.recordException(message, of: process, machine: self)
   }
 }
 
@@ -415,7 +419,7 @@ extension MemoryErrorMachine where Self: KernelCrashReportMachine {
     _ evidence: borrowing MemoryErrorCrashEvidence,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) {
-    _ = KernelCrashReportRecorder.recordMemoryError(evidence, of: process, machine: self)
+    _ = unsafe KernelCrashReportRecorder.recordMemoryError(evidence, of: process, machine: self)
   }
 }
 
@@ -535,7 +539,7 @@ public struct KernelCrashReportReader: ~Copyable {
       advanceTail(to: oldest)
       return .skipped(to: oldest)
     }
-    let slot = slotBase(sequence: wanted)
+    let slot = unsafe slotBase(sequence: wanted)
     let sequence = unsafe sharedWord(slot, 0).pointee.load(ordering: .sequentiallyConsistent)
     if sequence == 0 { return .empty }
     guard sequence == wanted else {
@@ -626,7 +630,7 @@ public struct KernelCrashReportService: ~Copyable {
     mapping: UnsafeMutableRawBufferPointer,
     scratch: UnsafeMutableRawBufferPointer
   ) {
-    guard let reader = KernelCrashReportReader(mapping: mapping) else { return nil }
+    guard let reader = unsafe KernelCrashReportReader(mapping: mapping) else { return nil }
     self.reader = reader
     unsafe self.scratch = scratch
   }
@@ -690,7 +694,7 @@ public struct KernelCrashReportService: ~Copyable {
     case .skipped(let retained): return .skipped(to: retained)
     case .report(let evidence):
       let length = Int(evidence.validation.length)
-      guard length <= unsafe scratch.count,
+      guard length <= (unsafe scratch).count,
         let destination = unsafe scratch.baseAddress,
         let source = unsafe evidence.bytes.baseAddress
       else { return .scratchTooSmall }

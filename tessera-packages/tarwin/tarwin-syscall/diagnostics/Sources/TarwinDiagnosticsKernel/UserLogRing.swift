@@ -317,7 +317,7 @@ public struct UserLogReader {
   /// outside the checked region.
   public func serviceRing(_ ring: Int) -> UserLogServiceRing? {
     guard ring >= 0, ring < rings else { return nil }
-    return UserLogServiceRing(base: ringBase(ring), capacity: capacity)
+    return unsafe UserLogServiceRing(base: ringBase(ring), capacity: capacity)
   }
 }
 
@@ -425,9 +425,13 @@ public struct UserLogServiceRing: ~Copyable {
   ) -> UserLogServiceDrainResult {
     while true {
       let head = head()
-      let oldest = oldest()
-      guard oldest <= head, head &- oldest <= UInt64(capacity) else { return .invalid }
-      if position < oldest || position > head || position & 7 != 0 { position = oldest }
+      let oldestPosition = oldest()
+      guard oldestPosition <= head, head &- oldestPosition <= UInt64(capacity) else {
+        return .invalid
+      }
+      if position < oldestPosition || position > head || position & 7 != 0 {
+        position = oldestPosition
+      }
       guard position != head else { return .empty }
 
       var length: UInt32 = 0

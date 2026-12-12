@@ -599,4 +599,32 @@ final class AcpiPerformanceStateTests: XCTestCase {
     XCTAssertEqual(resolved.failure, .inconsistentOrdering)
   }
 
+  /// Notify-driven CPPC replacement uses the same object contract as boot
+  /// rather than a partial or separate runtime decoder.
+  func testRuntimeCollaborativeEvaluationUsesBootContract() throws {
+    var acpi = loaded(collaborativeControlMethodBlock(uid: 0, entries: validCollaborativeEntries()))
+    let node = try XCTUnwrap(acpi.lookup(Array("\\_SB.C000".utf8)))
+    let evaluated = try acpiEvaluateCollaborativeControl(&acpi, node: node).get()
+    let control = try XCTUnwrap(evaluated)
+    XCTAssertEqual(control.revision, 3)
+    XCTAssertEqual(control.highestPerformance, .value(300))
+    guard case .register(let desired) = control.desiredPerformance else {
+      return XCTFail("no desired register")
+    }
+    XCTAssertEqual(desired.address, 0x1004)
+    XCTAssertEqual(control.referenceCounter.address, 0x1020)
+
+    switch acpiEvaluateCollaborativeControl(&acpi, node: acpi.root) {
+    case .success(nil): break
+    default: XCTFail("root unexpectedly has collaborative control")
+    }
+
+    var malformedEntries = validCollaborativeEntries()
+    malformedEntries[7] = .integer(9)
+    var malformed = loaded(collaborativeControlBlock(uid: 0, entries: malformedEntries))
+    let malformedNode = try XCTUnwrap(malformed.lookup(Array("\\_SB.C000".utf8)))
+    XCTAssertEqual(
+      acpiEvaluateCollaborativeControl(&malformed, node: malformedNode).failure,
+      .malformedTable)
+  }
 }

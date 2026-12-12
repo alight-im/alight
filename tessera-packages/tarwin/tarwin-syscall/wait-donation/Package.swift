@@ -11,6 +11,7 @@ let package = Package(
   dependencies: [
     .package(name: "TarwinProviders", path: "../providers"),
     .package(name: "TarwinChannelCalls", path: "../channel-calls"),
+    .package(name: "TarwinDiagnosticsKernel", path: "../diagnostics"),
     .package(name: "TarwinLaunchKernel", path: "../launch"),
     .package(name: "TarwinStreamKernel", path: "../streams"),
     .package(name: "TarwinWorkIntervalKernel", path: "../work-intervals"),
@@ -31,6 +32,7 @@ let package = Package(
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
         .product(name: "TarwinTimeKernel", package: "TarwinProviders"),
         .product(name: "TarwinChannelCalls", package: "TarwinChannelCalls"),
+        .product(name: "TarwinDiagnosticsKernel", package: "TarwinDiagnosticsKernel"),
         .product(name: "TarwinLaunchKernel", package: "TarwinLaunchKernel"),
         .product(name: "TarwinStreamKernel", package: "TarwinStreamKernel"),
         .product(name: "TarwinWorkIntervalKernel", package: "TarwinWorkIntervalKernel"),
@@ -49,6 +51,7 @@ let package = Package(
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
         .product(name: "TarwinTimeKernel", package: "TarwinProviders"),
         .product(name: "TarwinChannelCalls", package: "TarwinChannelCalls"),
+        .product(name: "TarwinDiagnosticsKernel", package: "TarwinDiagnosticsKernel"),
         .product(name: "TarwinLaunchKernel", package: "TarwinLaunchKernel"),
         .product(name: "TarwinStreamKernel", package: "TarwinStreamKernel"),
         .product(name: "TarwinWorkIntervalKernel", package: "TarwinWorkIntervalKernel"),

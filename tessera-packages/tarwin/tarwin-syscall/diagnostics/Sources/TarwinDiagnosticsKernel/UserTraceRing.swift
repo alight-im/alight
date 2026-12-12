@@ -272,7 +272,7 @@ public struct UserTraceReader {
   /// Nil when `ring` is outside the region.
   public func serviceRing(_ ring: Int) -> UserTraceCallServiceRing? {
     guard ring >= 0, ring < rings else { return nil }
-    return UserTraceCallServiceRing(base: ringBase(ring), capacity: capacity)
+    return unsafe UserTraceCallServiceRing(base: ringBase(ring), capacity: capacity)
   }
 }
 
@@ -384,7 +384,7 @@ public struct UserTraceCallServiceRing: ~Copyable {
     let tail = unsafe sharedWord(base, UserTraceRingLayout.tailOffset).pointee.load(
       ordering: .acquiring)
     guard let drain = UserTraceCallDrain(capacity: capacity, consumed: tail) else { return nil }
-    self.base = unsafe base
+    unsafe self.base = base
     self.capacity = capacity
     self.drain = drain
   }
@@ -458,7 +458,7 @@ public struct UserTraceCallServiceRing: ~Copyable {
     let capacity = self.capacity
     return drain.step(
       head: head(),
-      copyByte: { Self.copyByte(base: base, capacity: capacity, slot: $0, index: $1) },
+      copyByte: { unsafe Self.copyByte(base: base, capacity: capacity, slot: $0, index: $1) },
       sink: sink,
       releaseTail: { value in
         // Invariant: `base` is a checked ring base, so the tail word lies in

@@ -265,8 +265,8 @@ public struct AcpiPerformanceEventTable: ~Copyable {
   }
 
   /// Replace one processor's CPPC evidence after Notify 0x83 or 0x85.
-  /// Composition owns any AML re-evaluation of `_CPC` and passes the exact
-  /// replacement control here; register-backed fields are then read through
+  /// Composition re-evaluates `_CPC` through `acpiEvaluateCollaborativeControl`
+  /// and passes the exact replacement control here; register-backed fields are then read through
   /// the same machine port as at bind time. Valid input is compared
   /// atomically with the previous valid snapshot. Unresolvable input clears
   /// the valid snapshot fail closed, exactly as an unreadable `_PPC` does for
