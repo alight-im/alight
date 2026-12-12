@@ -4,8 +4,11 @@ import TarwinArchRv64
 import TarwinArchX64
 import TarwinCallKernel
 import TarwinDiagnosticsKernel
+import TarwinMM
+import TarwinSched
 import TarwinSync
 import TarwinSyscall
+import TarwinTaskCore
 import TarwinTrace
 import XCTest
 
@@ -206,6 +209,97 @@ private func loadSystemCallFrameWord(
   byteOffset: Int
 ) -> UInt64 {
   frame.load(fromByteOffset: byteOffset, as: UInt64.self)
+}
+
+private func systemBoundaryResources() -> ProcessResourceSummary {
+  ProcessResourceSummary(
+    handlesToClose: 3, memoryBytesToRelease: 128 * 1024,
+    observersToNotify: 2, job: 2)!
+}
+
+private func systemBoundaryKey(_ low: UInt64) -> ProcessKey128 {
+  ProcessKey128(low: low, high: low + 1)
+}
+
+private func systemBoundaryPolicy() -> JobPolicy {
+  JobPolicy(
+    memoryLimit: .max, jetsamBand: 0, qosCeiling: 5,
+    cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000_000,
+    ioCeiling: .max, maximumProcesses: 64,
+    maximumThreadsPerProcess: 64, maximumHandlesPerProcess: 1_024,
+    entitlementCeiling: .max, killOnClose: false)!
+}
+
+private func systemBoundaryLaunch(isa: TaskISA) -> ProcessLaunchContract {
+  ProcessLaunchContract(
+    isa: isa,
+    identity: ProcessIdentity(
+      application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false,
+      isMain: false),
+    entitlements: 0, entitlementCeiling: 0,
+    keys: ProcessKeySet(
+      ia: systemBoundaryKey(101), ib: systemBoundaryKey(201),
+      da: systemBoundaryKey(301), db: systemBoundaryKey(401),
+      ga: systemBoundaryKey(501)),
+    memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
+    shadowStackConfiguration: ProcessShadowStackConfiguration(
+      isa: isa, hardwareShadowStackPresent: true)!,
+    syscallRange: SyscallRange(lowerBound: 0x1000, upperBound: 0x2000)!,
+    bootstrapChannel: 9, startupHandles: 0, launchResource: 10,
+    addressSpace: 11, handleTable: 12, processHandle: 13, launcherChannel: 14)!
+}
+
+private func systemBoundaryThread(isa: TaskISA) -> ThreadCreateContract {
+  let page = isa.pageSize
+  let base = page * 48
+  let stackBytes = page * 8
+  let top = base + stackBytes
+  let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: stackBytes, isa: isa)!
+  let entryStackPointer = isa == .x64 ? top - 8 : top
+  return ThreadCreateContract(
+    isa: isa, entry: 0x1100, argument: 0, stackPointer: entryStackPointer,
+    tcb: 0x40_0000,
+    userStackBase: base, userStackBytes: stackBytes, userGuardBytes: 64 * 1024,
+    userGuardBelow: true, shadowStackBytes: shadow, shadowGuardBelow: true,
+    shadowGuardAbove: true, userShadowStackPrivate: true,
+    kernelStackBytes: ThreadCreateContract.requiredKernelStackBytes(for: isa),
+    kernelGuardBelow: true, kernelShadowStackBytes: page)!
+}
+
+private enum SystemBoundaryLifecycleFixtureFailure: Error {
+  case construction
+}
+
+private func withSystemBoundaryLifecycle<T>(
+  isa: TaskISA,
+  _ body: (inout ProcessExecutionLifecycle, inout JobTable) throws -> T
+) throws -> T {
+  var threadStorage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 4)
+  var jobStorage = [TarwinTaskCore.JobSlot](repeating: TarwinTaskCore.JobSlot(), count: 4)
+  return try jobStorage.withUnsafeMutableBufferPointer { jobBuffer in
+    var jobs = JobTable(storage: jobBuffer)
+    guard jobs.createRoot(id: 1, policy: systemBoundaryPolicy()),
+      jobs.createJob(parent: 1, id: 2, policy: systemBoundaryPolicy())
+    else { throw SystemBoundaryLifecycleFixtureFailure.construction }
+    return try threadStorage.withUnsafeMutableBufferPointer { threadBuffer in
+      guard var lifecycle = ProcessExecutionLifecycle(
+        threadStorage: threadBuffer,
+        launch: systemBoundaryLaunch(isa: isa),
+        job: 2,
+        jobs: jobs,
+        startTime: 0,
+        initialResidentBytes: 0,
+        initialMappedBytes: 0,
+        mainThreadID: 1,
+        mainThreadContract: systemBoundaryThread(isa: isa),
+        mainThreadRuntime: ThreadRuntimeState(
+          isa: isa, tcb: 0x40_0000,
+          availableUnits: .architecturallyPossible(for: isa))!)
+      else { throw SystemBoundaryLifecycleFixtureFailure.construction }
+      return try body(&lifecycle, &jobs)
+    }
+  }
 }
 
 final class LifecycleSystemCallTrapCompositionTests: XCTestCase {
@@ -695,4 +789,749 @@ final class LifecycleSystemCallTrapCompositionTests: XCTestCase {
       _ = bound.file
     }
   }
+
+  func testAarch64TrapBoundaryDispatchesSystemCallInsideOneEntry() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    let diagnostics = SystemCallDiagnosticsFixture()
+    fixture.withRegistry { registry in
+      guard let bound = bindSystemCallImage(fixture: fixture, registry: &registry) else { return }
+      var provider = SystemCallProvider()
+      var scratch = [UInt64](repeating: 0, count: 4)
+      do {
+        try withSystemBoundaryLifecycle(isa: .aarch64) { lifecycle, jobs in
+          guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+            XCTFail("main thread did not start")
+            return
+          }
+          var capture = [UInt64](
+            repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
+          var backtrace = [UInt64](repeating: 0, count: 2)
+          withAarch64SystemCallFrame(libraryPC: Self.imageBase + 0x10) { frame in
+            scratch.withUnsafeMutableBufferPointer { scratch in
+              capture.withUnsafeMutableBufferPointer { capture in
+                backtrace.withUnsafeMutableBufferPointer { backtrace in
+                  let outcome = registry.deliverAarch64TrapWithSystemCalls(
+                    slot: .lowerA64Sync,
+                    syndrome: ArmExceptionSyndrome(rawValue: 0x5600_0000),
+                    faultAddress: 0,
+                    exceptionLink: Self.imageBase + 0x14,
+                    copyFaults: .empty,
+                    translationControl: 0,
+                    directFaultingAddress: Self.imageBase + 0x14,
+                    lifecycle: &lifecycle,
+                    faulting: lifecycle.mainThread,
+                    frame: frame,
+                    registerStorage: capture,
+                    backtraceStorage: backtrace,
+                    jobs: &jobs,
+                    systemCrashHandler: nil,
+                    threadKoid: 1,
+                    processKoid: bound.koid,
+                    resources: systemBoundaryResources(),
+                    readWord: { _ in nil },
+                    handlePageFault: { _ in .waitForMemory },
+                    deliver: { _, _, _ in .resumeThread },
+                    recordExceptionCrashReport: { _ in false },
+                    extendedVectorScheduler: { _, _ in .refused },
+                    recordBackingCrashReport: { _ in false },
+                    userRange: 0x1_0000..<0x2_0000_0000,
+                    scratch: scratch,
+                    provider: &provider,
+                    diagnostics: diagnostics.log,
+                    cpu: 0,
+                    at: { 0 })
+                  XCTAssertEqual(outcome, .systemCall(.resumeEL0))
+                }
+              }
+            }
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: 0), 0)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: 8), TarwinCall.objectInfo)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: 16), 11)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: 24), 13)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: 32), 44)
+          }
+        }
+      } catch {
+        XCTFail("lifecycle fixture failed: \(error)")
+      }
+      XCTAssertEqual(provider.entered, 1)
+      XCTAssertTrue(systemCallDiagnosticReports(diagnostics.log).isEmpty)
+      _ = bound.backing
+      _ = bound.file
+    }
+  }
+
+  func testAarch64TrapBoundaryPreservesBadOriginTerminationEvidence() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    let diagnostics = SystemCallDiagnosticsFixture()
+    fixture.withRegistry { registry in
+      guard let bound = bindSystemCallImage(fixture: fixture, registry: &registry) else { return }
+      var provider = SystemCallProvider()
+      var scratch = [UInt64](repeating: 0, count: 4)
+      do {
+        try withSystemBoundaryLifecycle(isa: .aarch64) { lifecycle, jobs in
+          guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+            XCTFail("main thread did not start")
+            return
+          }
+          var capture = [UInt64](
+            repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
+          var backtrace = [UInt64](repeating: 0, count: 2)
+          withAarch64SystemCallFrame(libraryPC: Self.imageBase + 0x28) { frame in
+            scratch.withUnsafeMutableBufferPointer { scratch in
+              capture.withUnsafeMutableBufferPointer { capture in
+                backtrace.withUnsafeMutableBufferPointer { backtrace in
+                  let outcome = registry.deliverAarch64TrapWithSystemCalls(
+                    slot: .lowerA64Sync,
+                    syndrome: ArmExceptionSyndrome(rawValue: 0x5600_0000),
+                    faultAddress: 0,
+                    exceptionLink: Self.imageBase + 0x2c,
+                    copyFaults: .empty,
+                    translationControl: 0,
+                    directFaultingAddress: Self.imageBase + 0x2c,
+                    lifecycle: &lifecycle,
+                    faulting: lifecycle.mainThread,
+                    frame: frame,
+                    registerStorage: capture,
+                    backtraceStorage: backtrace,
+                    jobs: &jobs,
+                    systemCrashHandler: nil,
+                    threadKoid: 1,
+                    processKoid: bound.koid,
+                    resources: systemBoundaryResources(),
+                    readWord: { _ in nil },
+                    handlePageFault: { _ in .waitForMemory },
+                    deliver: { _, _, _ in .resumeThread },
+                    recordExceptionCrashReport: { _ in false },
+                    extendedVectorScheduler: { _, _ in .refused },
+                    recordBackingCrashReport: { _ in false },
+                    userRange: 0x1_0000..<0x2_0000_0000,
+                    scratch: scratch,
+                    provider: &provider,
+                    diagnostics: diagnostics.log,
+                    cpu: 0,
+                    at: { 0 })
+                  guard case .badSystemCallOriginTermination(
+                    .processTerminated(let effects, let sweep)) = outcome
+                  else {
+                    XCTFail("bad origin did not claim crash termination: \(outcome)")
+                    return
+                  }
+                  XCTAssertEqual(effects.reason, .crashed)
+                  XCTAssertEqual(effects.exitCode, 0)
+                  XCTAssertEqual(sweep.visited, 1)
+                  XCTAssertEqual(sweep.stoppedAtSafePoint, 1)
+                  XCTAssertTrue(sweep.processEmpty)
+                  XCTAssertTrue(lifecycle.isTerminated)
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        XCTFail("lifecycle fixture failed: \(error)")
+      }
+      XCTAssertEqual(provider.entered, 0)
+      XCTAssertEqual(systemCallDiagnosticReports(diagnostics.log), [
+        TarwinDiagnosticReport(
+          .systemCallOutsideLibTessera, subject: bound.koid, detail: Self.imageBase + 0x28)!
+      ])
+      _ = bound.backing
+      _ = bound.file
+    }
+  }
+
+  func testBadSystemCallOriginTerminationRejectsNonTrapEvidenceExactly() throws {
+    try withSystemBoundaryLifecycle(isa: .aarch64) { lifecycle, jobs in
+      XCTAssertEqual(
+        lifecycle.terminateForBadSystemCallOrigin(
+          faulting: lifecycle.mainThread,
+          resources: systemBoundaryResources(),
+          jobs: &jobs),
+        .invalidFaultingState)
+      guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+        XCTFail("main thread did not start")
+        return
+      }
+      let unknown = ThreadExecutionToken(id: 999, generation: 1)!
+      XCTAssertEqual(
+        lifecycle.terminateForBadSystemCallOrigin(
+          faulting: unknown,
+          resources: systemBoundaryResources(),
+          jobs: &jobs),
+        .invalidToken)
+      guard case .processTerminated = lifecycle.terminateForBadSystemCallOrigin(
+        faulting: lifecycle.mainThread,
+        resources: systemBoundaryResources(),
+        jobs: &jobs)
+      else {
+        XCTFail("running system-call evidence did not claim termination")
+        return
+      }
+      XCTAssertEqual(
+        lifecycle.terminateForBadSystemCallOrigin(
+          faulting: lifecycle.mainThread,
+          resources: systemBoundaryResources(),
+          jobs: &jobs),
+        .processAlreadyTerminated)
+    }
+  }
+
+  func testAarch64TrapBoundaryKeepsMissingImageAssociationFailClosed() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    let diagnostics = SystemCallDiagnosticsFixture()
+    fixture.withRegistry { registry in
+      guard let admitted = admitSystemCallProcess(fixture: fixture, registry: &registry)
+      else { return }
+      var provider = SystemCallProvider()
+      var scratch = [UInt64](repeating: 0, count: 4)
+      do {
+        try withSystemBoundaryLifecycle(isa: .aarch64) { lifecycle, jobs in
+          guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+            XCTFail("main thread did not start")
+            return
+          }
+          var capture = [UInt64](
+            repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
+          var backtrace = [UInt64](repeating: 0, count: 2)
+          withAarch64SystemCallFrame(libraryPC: Self.imageBase + 0x10) { frame in
+            scratch.withUnsafeMutableBufferPointer { scratch in
+              capture.withUnsafeMutableBufferPointer { capture in
+                backtrace.withUnsafeMutableBufferPointer { backtrace in
+                  XCTAssertEqual(
+                    registry.deliverAarch64TrapWithSystemCalls(
+                      slot: .lowerA64Sync,
+                      syndrome: ArmExceptionSyndrome(rawValue: 0x5600_0000),
+                      faultAddress: 0,
+                      exceptionLink: Self.imageBase + 0x14,
+                      copyFaults: .empty,
+                      translationControl: 0,
+                      directFaultingAddress: Self.imageBase + 0x14,
+                      lifecycle: &lifecycle,
+                      faulting: lifecycle.mainThread,
+                      frame: frame,
+                      registerStorage: capture,
+                      backtraceStorage: backtrace,
+                      jobs: &jobs,
+                      systemCrashHandler: nil,
+                      threadKoid: 1,
+                      processKoid: admitted.koid,
+                      resources: systemBoundaryResources(),
+                      readWord: { _ in nil },
+                      handlePageFault: { _ in .waitForMemory },
+                      deliver: { _, _, _ in .resumeThread },
+                      recordExceptionCrashReport: { _ in false },
+                      extendedVectorScheduler: { _, _ in .refused },
+                      recordBackingCrashReport: { _ in false },
+                      userRange: 0x1_0000..<0x2_0000_0000,
+                      scratch: scratch,
+                      provider: &provider,
+                      diagnostics: diagnostics.log,
+                      cpu: 0,
+                      at: { 0 }),
+                    .imageAssociationUnavailable)
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        XCTFail("lifecycle fixture failed: \(error)")
+      }
+      XCTAssertEqual(provider.entered, 0)
+      XCTAssertTrue(systemCallDiagnosticReports(diagnostics.log).isEmpty)
+    }
+  }
+
+  func testX64TrapBoundaryDispatchesSystemCallWithObserverInsideOneEntry() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    let diagnostics = SystemCallDiagnosticsFixture()
+    fixture.withRegistry { registry in
+      guard let bound = bindSystemCallImage(fixture: fixture, registry: &registry) else { return }
+      var provider = SystemCallProvider()
+      var observer = SystemCallObserver()
+      var scratch = [UInt64](repeating: 0, count: 4)
+      do {
+        try withSystemBoundaryLifecycle(isa: .x64) { lifecycle, jobs in
+          guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+            XCTFail("main thread did not start")
+            return
+          }
+          var capture = [UInt64](
+            repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .x64))
+          var backtrace = [UInt64](repeating: 0, count: 2)
+          withSystemCallTrapFrame(
+            byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment
+          ) { frame in
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.vector, value: X64TrapLayout.syscallVector)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.fromUser, value: 1)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rcx, value: Self.imageBase + 0x12)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rip, value: Self.imageBase + 0x12)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rax, value: TarwinCall.objectInfo)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rdi, value: 20)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rsi, value: 21)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rbx, value: 55)
+            scratch.withUnsafeMutableBufferPointer { scratch in
+              capture.withUnsafeMutableBufferPointer { capture in
+                backtrace.withUnsafeMutableBufferPointer { backtrace in
+                  XCTAssertEqual(
+                    registry.deliverX64TrapWithSystemCalls(
+                      vector: X64TrapLayout.syscallVector,
+                      errorCode: 0,
+                      faultAddress: 0,
+                      instructionPointer: Self.imageBase + 0x12,
+                      fromUser: true,
+                      copyFaults: .empty,
+                      directFaultingAddress: Self.imageBase + 0x12,
+                      lifecycle: &lifecycle,
+                      faulting: lifecycle.mainThread,
+                      frame: frame,
+                      x64FSBase: 0x40_0000,
+                      registerStorage: capture,
+                      backtraceStorage: backtrace,
+                      jobs: &jobs,
+                      systemCrashHandler: nil,
+                      threadKoid: 1,
+                      processKoid: bound.koid,
+                      resources: systemBoundaryResources(),
+                      readWord: { _ in nil },
+                      handlePageFault: { _ in .waitForMemory },
+                      deliver: { _, _, _ in .resumeThread },
+                      recordExceptionCrashReport: { _ in false },
+                      extendedVectorScheduler: { _, _ in .refused },
+                      recordBackingCrashReport: { _ in false },
+                      userRange: 0x1_0000..<0x2_0000_0000,
+                      scratch: scratch,
+                      provider: &provider,
+                      observer: &observer,
+                      diagnostics: diagnostics.log,
+                      cpu: 0,
+                      at: { 0 }),
+                    .systemCall(.resumeUser))
+                  storeSystemCallFrameWord(
+                    frame, byteOffset: X64TrapLayout.rcx, value: Self.imageBase + 0x30)
+                  storeSystemCallFrameWord(
+                    frame, byteOffset: X64TrapLayout.rip, value: Self.imageBase + 0x30)
+                  let badOrigin = registry.deliverX64TrapWithSystemCalls(
+                    vector: X64TrapLayout.syscallVector,
+                    errorCode: 0,
+                    faultAddress: 0,
+                    instructionPointer: Self.imageBase + 0x30,
+                    fromUser: true,
+                    copyFaults: .empty,
+                    directFaultingAddress: Self.imageBase + 0x30,
+                    lifecycle: &lifecycle,
+                    faulting: lifecycle.mainThread,
+                    frame: frame,
+                    x64FSBase: 0x40_0000,
+                    registerStorage: capture,
+                    backtraceStorage: backtrace,
+                    jobs: &jobs,
+                    systemCrashHandler: nil,
+                    threadKoid: 1,
+                    processKoid: bound.koid,
+                    resources: systemBoundaryResources(),
+                    readWord: { _ in nil },
+                    handlePageFault: { _ in .waitForMemory },
+                    deliver: { _, _, _ in .resumeThread },
+                    recordExceptionCrashReport: { _ in false },
+                    extendedVectorScheduler: { _, _ in .refused },
+                    recordBackingCrashReport: { _ in false },
+                    userRange: 0x1_0000..<0x2_0000_0000,
+                    scratch: scratch,
+                    provider: &provider,
+                    observer: &observer,
+                    diagnostics: diagnostics.log,
+                    cpu: 0,
+                    at: { 0 })
+                  guard case .badSystemCallOriginTermination(
+                    .processTerminated(let effects, let sweep)) = badOrigin
+                  else {
+                    XCTFail("x64 bad origin did not claim crash termination: \(badOrigin)")
+                    return
+                  }
+                  XCTAssertEqual(effects.reason, .crashed)
+                  XCTAssertEqual(effects.exitCode, 0)
+                  XCTAssertEqual(sweep.stoppedAtSafePoint, 1)
+                  XCTAssertTrue(lifecycle.isTerminated)
+                }
+              }
+            }
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rax), 0)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rdx), TarwinCall.objectInfo)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rsi), 21)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rdi), 23)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rbx), 55)
+          }
+        }
+      } catch {
+        XCTFail("lifecycle fixture failed: \(error)")
+      }
+      XCTAssertEqual(provider.entered, 1)
+      XCTAssertEqual(observer.entries, 1)
+      XCTAssertEqual(observer.exits, 1)
+      XCTAssertEqual(observer.numbers, [TarwinCall.objectInfo, TarwinCall.objectInfo])
+      XCTAssertEqual(systemCallDiagnosticReports(diagnostics.log), [
+        TarwinDiagnosticReport(
+          .systemCallOutsideLibTessera, subject: bound.koid, detail: Self.imageBase + 0x2e)!
+      ])
+      _ = bound.backing
+      _ = bound.file
+    }
+  }
+
+  func testX64TrapBoundaryDistinguishesSyscallSpecificFrameCorruption() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    let diagnostics = SystemCallDiagnosticsFixture()
+    fixture.withRegistry { registry in
+      guard let bound = bindSystemCallImage(fixture: fixture, registry: &registry) else { return }
+      var provider = SystemCallProvider()
+      var scratch = [UInt64](repeating: 0, count: 4)
+      do {
+        try withSystemBoundaryLifecycle(isa: .x64) { lifecycle, jobs in
+          guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+            XCTFail("main thread did not start")
+            return
+          }
+          var capture = [UInt64](
+            repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .x64))
+          var backtrace = [UInt64](repeating: 0, count: 2)
+          withSystemCallTrapFrame(
+            byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment
+          ) { frame in
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.vector, value: X64TrapLayout.syscallVector)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.fromUser, value: 1)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rcx, value: Self.imageBase + 0x12)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rip, value: Self.imageBase + 0x12)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rax, value: TarwinCall.objectInfo)
+            scratch.withUnsafeMutableBufferPointer { scratch in
+              capture.withUnsafeMutableBufferPointer { capture in
+                backtrace.withUnsafeMutableBufferPointer { backtrace in
+                  storeSystemCallFrameWord(
+                    frame, byteOffset: X64TrapLayout.rcx, value: Self.imageBase + 0x14)
+                  XCTAssertEqual(
+                    registry.deliverX64TrapWithSystemCalls(
+                      vector: X64TrapLayout.syscallVector,
+                      errorCode: 0,
+                      faultAddress: 0,
+                      instructionPointer: Self.imageBase + 0x12,
+                      fromUser: true,
+                      copyFaults: .empty,
+                      directFaultingAddress: Self.imageBase + 0x12,
+                      lifecycle: &lifecycle,
+                      faulting: lifecycle.mainThread,
+                      frame: frame,
+                      x64FSBase: 0x40_0000,
+                      registerStorage: capture,
+                      backtraceStorage: backtrace,
+                      jobs: &jobs,
+                      systemCrashHandler: nil,
+                      threadKoid: 1,
+                      processKoid: bound.koid,
+                      resources: systemBoundaryResources(),
+                      readWord: { _ in nil },
+                      handlePageFault: { _ in .waitForMemory },
+                      deliver: { _, _, _ in .resumeThread },
+                      recordExceptionCrashReport: { _ in false },
+                      extendedVectorScheduler: { _, _ in .refused },
+                      recordBackingCrashReport: { _ in false },
+                      userRange: 0x1_0000..<0x2_0000_0000,
+                      scratch: scratch,
+                      provider: &provider,
+                      diagnostics: diagnostics.log,
+                      cpu: 0,
+                      at: { 0 }),
+                    .invalidSystemCallMachineEvidence)
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        XCTFail("lifecycle fixture failed: \(error)")
+      }
+      XCTAssertEqual(provider.entered, 0)
+      XCTAssertTrue(systemCallDiagnosticReports(diagnostics.log).isEmpty)
+      _ = bound.backing
+      _ = bound.file
+    }
+  }
+
+  func testX64TrapBoundaryPassesInterruptThroughWithoutProviderEntry() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    let diagnostics = SystemCallDiagnosticsFixture()
+    fixture.withRegistry { registry in
+      guard let bound = bindSystemCallImage(fixture: fixture, registry: &registry) else { return }
+      var provider = SystemCallProvider()
+      var scratch = [UInt64](repeating: 0, count: 4)
+      do {
+        try withSystemBoundaryLifecycle(isa: .x64) { lifecycle, jobs in
+          var capture = [UInt64](
+            repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .x64))
+          var backtrace = [UInt64](repeating: 0, count: 2)
+          withSystemCallTrapFrame(
+            byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment
+          ) { frame in
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.vector, value: 32)
+            storeSystemCallFrameWord(frame, byteOffset: X64TrapLayout.rip, value: 0x1100)
+            scratch.withUnsafeMutableBufferPointer { scratch in
+              capture.withUnsafeMutableBufferPointer { capture in
+                backtrace.withUnsafeMutableBufferPointer { backtrace in
+                  XCTAssertEqual(
+                    registry.deliverX64TrapWithSystemCalls(
+                      vector: 32,
+                      errorCode: 0,
+                      faultAddress: 0,
+                      instructionPointer: 0x1100,
+                      fromUser: false,
+                      copyFaults: .empty,
+                      directFaultingAddress: 0x1100,
+                      lifecycle: &lifecycle,
+                      faulting: lifecycle.mainThread,
+                      frame: frame,
+                      x64FSBase: 0x40_0000,
+                      registerStorage: capture,
+                      backtraceStorage: backtrace,
+                      jobs: &jobs,
+                      systemCrashHandler: nil,
+                      threadKoid: 1,
+                      processKoid: bound.koid,
+                      resources: systemBoundaryResources(),
+                      readWord: { _ in nil },
+                      handlePageFault: { _ in .waitForMemory },
+                      deliver: { _, _, _ in .resumeThread },
+                      recordExceptionCrashReport: { _ in false },
+                      extendedVectorScheduler: { _, _ in .refused },
+                      recordBackingCrashReport: { _ in false },
+                      userRange: 0x1_0000..<0x2_0000_0000,
+                      scratch: scratch,
+                      provider: &provider,
+                      diagnostics: diagnostics.log,
+                      cpu: 0,
+                      at: { 0 }),
+                    .interrupt)
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        XCTFail("lifecycle fixture failed: \(error)")
+      }
+      XCTAssertEqual(provider.entered, 0)
+      _ = bound.backing
+      _ = bound.file
+    }
+  }
+
+  func testAarch64TrapBoundaryPreservesVectorFirstUseWithoutProviderEntry() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    let diagnostics = SystemCallDiagnosticsFixture()
+    fixture.withRegistry { registry in
+      guard let admitted = admitSystemCallProcess(fixture: fixture, registry: &registry)
+      else { return }
+      var provider = SystemCallProvider()
+      var scratch = [UInt64](repeating: 0, count: 4)
+      do {
+        try withSystemBoundaryLifecycle(isa: .aarch64) { lifecycle, jobs in
+          guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+            XCTFail("main thread did not start")
+            return
+          }
+          let syndrome = ArmExceptionSyndrome(
+            rawValue: UInt64(ArmExceptionClass.sveAccess.rawValue) << 26)
+          var capture = [UInt64](repeating: 0xa5, count: 1)
+          var backtrace = [UInt64](repeating: 0, count: 1)
+          var schedulerCalls: [(TarwinSched.ExtendedVectorUnit, UInt64)] = []
+          withSystemCallTrapFrame(byteCount: ArmTrapLayout.allocationSize, alignment: 16) { frame in
+            storeSystemCallFrameWord(
+              frame, byteOffset: ArmTrapLayout.vectorSlotKind,
+              value: UInt64(ArmExceptionVectorSlot.lowerA64Sync.rawValue))
+            storeSystemCallFrameWord(frame, byteOffset: ArmTrapLayout.esr, value: syndrome.rawValue)
+            storeSystemCallFrameWord(frame, byteOffset: ArmTrapLayout.elr, value: 0x1100)
+            scratch.withUnsafeMutableBufferPointer { scratch in
+              capture.withUnsafeMutableBufferPointer { capture in
+                backtrace.withUnsafeMutableBufferPointer { backtrace in
+                  XCTAssertEqual(
+                    registry.deliverAarch64TrapWithSystemCalls(
+                      slot: .lowerA64Sync,
+                      syndrome: syndrome,
+                      faultAddress: 0,
+                      exceptionLink: 0x1100,
+                      copyFaults: .empty,
+                      translationControl: 0,
+                      directFaultingAddress: 0x1100,
+                      lifecycle: &lifecycle,
+                      faulting: lifecycle.mainThread,
+                      frame: frame,
+                      registerStorage: capture,
+                      backtraceStorage: backtrace,
+                      jobs: &jobs,
+                      systemCrashHandler: nil,
+                      threadKoid: 1,
+                      processKoid: admitted.koid,
+                      resources: systemBoundaryResources(),
+                      readWord: { _ in nil },
+                      handlePageFault: { _ in .waitForMemory },
+                      deliver: { _, _, _ in .resumeThread },
+                      recordExceptionCrashReport: { _ in false },
+                      extendedVectorScheduler: { unit, thread in
+                        schedulerCalls.append((unit, thread))
+                        return .enabled
+                      },
+                      recordBackingCrashReport: { _ in false },
+                      userRange: 0x1_0000..<0x2_0000_0000,
+                      scratch: scratch,
+                      provider: &provider,
+                      diagnostics: diagnostics.log,
+                      cpu: 0,
+                      at: { 0 }),
+                    .extendedVectorFirstUse(.enabled(.trapOnceAndEnable)))
+                }
+              }
+            }
+          }
+          XCTAssertEqual(schedulerCalls.count, 1)
+          XCTAssertEqual(schedulerCalls.first?.0, .sve)
+          XCTAssertEqual(schedulerCalls.first?.1, 1)
+          XCTAssertEqual(lifecycle.usesExtendedVector(.sve, of: lifecycle.mainThread), true)
+          XCTAssertEqual(capture, [0xa5])
+        }
+      } catch {
+        XCTFail("lifecycle fixture failed: \(error)")
+      }
+      XCTAssertEqual(provider.entered, 0)
+      XCTAssertTrue(systemCallDiagnosticReports(diagnostics.log).isEmpty)
+    }
+  }
+
+  func testRv64TrapBoundaryDispatchesSystemCallInsideOneEntry() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    let diagnostics = SystemCallDiagnosticsFixture()
+    fixture.withRegistry { registry in
+      guard let bound = bindSystemCallImage(fixture: fixture, registry: &registry) else { return }
+      var provider = SystemCallProvider()
+      var observer = SystemCallObserver()
+      var scratch = [UInt64](repeating: 0, count: 4)
+      do {
+        try withSystemBoundaryLifecycle(isa: .rv64) { lifecycle, jobs in
+          guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+            XCTFail("main thread did not start")
+            return
+          }
+          var registers = [UInt64](repeating: 0, count: 32)
+          var backtrace = [UInt64](repeating: 0, count: 2)
+          withSystemCallTrapFrame(
+            byteCount: Rv64TrapLayout.allocationSize, alignment: Rv64TrapLayout.alignment
+          ) { frame in
+            storeSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.fromUser, value: 1)
+            storeSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.scause, value: Rv64TrapLayout.ecallFromU)
+            storeSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.sstatus, value: 0)
+            storeSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.sepc, value: Self.imageBase + 0x10)
+            storeSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.a0, value: 30)
+            storeSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.a1, value: 31)
+            storeSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.a7, value: TarwinCall.objectInfo)
+            storeSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.s0, value: 77)
+            scratch.withUnsafeMutableBufferPointer { scratch in
+              registers.withUnsafeMutableBufferPointer { registerStorage in
+                backtrace.withUnsafeMutableBufferPointer { backtrace in
+                  XCTAssertEqual(
+                    registry.deliverRv64TrapWithSystemCalls(
+                      cause: RvTrapCause.environmentCallFromU,
+                      trapValue: 0,
+                      exceptionPC: Self.imageBase + 0x10,
+                      fromUser: true,
+                      copyFaults: .empty,
+                      leaf: nil,
+                      directFaultingAddress: Self.imageBase + 0x10,
+                      lifecycle: &lifecycle,
+                      faulting: lifecycle.mainThread,
+                      frame: frame,
+                      registerStorage: registerStorage,
+                      backtraceStorage: backtrace,
+                      jobs: &jobs,
+                      systemCrashHandler: nil,
+                      threadKoid: 1,
+                      processKoid: bound.koid,
+                      resources: systemBoundaryResources(),
+                      readWord: { _ in nil },
+                      handlePageFault: { _ in .waitForMemory },
+                      deliver: { _, _, _ in .resumeThread },
+                      recordExceptionCrashReport: { _ in false },
+                      recordBackingCrashReport: { _ in false },
+                      userRange: 0x1_0000..<0x2_0000_0000,
+                      scratch: scratch,
+                      provider: &provider,
+                      observer: &observer,
+                      diagnostics: diagnostics.log,
+                      cpu: 0,
+                      at: { 0 }),
+                    .systemCall(.resumeUser))
+                  storeSystemCallFrameWord(
+                    frame, byteOffset: Rv64TrapLayout.sepc, value: Self.imageBase + 0x28)
+                  let badOrigin = registry.deliverRv64TrapWithSystemCalls(
+                    cause: RvTrapCause.environmentCallFromU,
+                    trapValue: 0,
+                    exceptionPC: Self.imageBase + 0x28,
+                    fromUser: true,
+                    copyFaults: .empty,
+                    leaf: nil,
+                    directFaultingAddress: Self.imageBase + 0x28,
+                    lifecycle: &lifecycle,
+                    faulting: lifecycle.mainThread,
+                    frame: frame,
+                    registerStorage: registerStorage,
+                    backtraceStorage: backtrace,
+                    jobs: &jobs,
+                    systemCrashHandler: nil,
+                    threadKoid: 1,
+                    processKoid: bound.koid,
+                    resources: systemBoundaryResources(),
+                    readWord: { _ in nil },
+                    handlePageFault: { _ in .waitForMemory },
+                    deliver: { _, _, _ in .resumeThread },
+                    recordExceptionCrashReport: { _ in false },
+                    recordBackingCrashReport: { _ in false },
+                    userRange: 0x1_0000..<0x2_0000_0000,
+                    scratch: scratch,
+                    provider: &provider,
+                    observer: &observer,
+                    diagnostics: diagnostics.log,
+                    cpu: 0,
+                    at: { 0 })
+                  guard case .badSystemCallOriginTermination(
+                    .processTerminated(let effects, let sweep)) = badOrigin
+                  else {
+                    XCTFail("rv64 bad origin did not claim crash termination: \(badOrigin)")
+                    return
+                  }
+                  XCTAssertEqual(effects.reason, .crashed)
+                  XCTAssertEqual(effects.exitCode, 0)
+                  XCTAssertEqual(sweep.stoppedAtSafePoint, 1)
+                  XCTAssertTrue(lifecycle.isTerminated)
+                }
+              }
+            }
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.a0), 0)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.a1), TarwinCall.objectInfo)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.a2), 31)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.a3), 33)
+            XCTAssertEqual(loadSystemCallFrameWord(frame, byteOffset: Rv64TrapLayout.s0), 77)
+          }
+        }
+      } catch {
+        XCTFail("lifecycle fixture failed: \(error)")
+      }
+      XCTAssertEqual(provider.entered, 1)
+      XCTAssertEqual(observer.entries, 1)
+      XCTAssertEqual(observer.exits, 1)
+      XCTAssertEqual(systemCallDiagnosticReports(diagnostics.log), [
+        TarwinDiagnosticReport(
+          .systemCallOutsideLibTessera, subject: bound.koid, detail: Self.imageBase + 0x28)!
+      ])
+      _ = bound.backing
+      _ = bound.file
+    }
+  }
+
 }

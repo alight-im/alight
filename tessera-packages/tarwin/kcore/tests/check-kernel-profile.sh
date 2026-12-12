@@ -242,15 +242,34 @@ object() { # module, extra swiftc arguments..., sources
 }
 object_is_general_only() { # module
   module=$1
-  llvm-objdump -d --no-show-raw-insn "$out/$module.o" \
-    | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
-    | grep -E '(^|[[:space:],[{(])[vqdshbz][0-9]+([] ,.})]|$)' >"$out/$module.fp" || true
+  # b, h, s, d, q and v are the scalar and SIMD views of the architectural
+  # vector registers; z and p are the SVE vector and predicate registers;
+  # ZA and ZT0 are SME state; FPCR, FPSR and FPMR are the floating-point
+  # control, status and mode state. Read register tokens with alphanumeric
+  # boundaries rather than a list of punctuation: an SME slice is printed as
+  # `za[w12, 0]`, where the opening bracket is itself the boundary. The
+  # FFR access instructions are read as mnemonics too because `setffr`
+  # writes that first-fault state without naming a register at all. The
+  # vector-length and streaming-mode controls are not scanned: they hold no
+  # data of a thread.
+  llvm-objdump -d --no-show-raw-insn "$out/$module.o" >"$out/$module.dis" 2>"$out/$module.objdump.log" \
+    || { cat "$out/$module.objdump.log" >&2; echo "cannot disassemble $module for aarch64" >&2; exit 1; }
+  awk -F'\t' '
+    /^[ \t]*[0-9a-f]+:/ {
+      mnemonic = tolower($2); gsub(/[ \t]+/, "", mnemonic)
+      operands = tolower($3); gsub(/<[^>]*>/, "", operands)
+      if (operands ~ /(^|[^a-z0-9_])([vqdshbz][0-9]+|p[0-9]+|za([0-9]+[hv]?)?|zt0|fpcr|fpsr|fpmr)([^a-z0-9_]|$)/ \
+          || mnemonic ~ /^(setffr|wrffr|rdffr|rdffrs)$/)
+        print $2 "\t" operands
+    }' "$out/$module.dis" >"$out/$module.fp"
   if [ -s "$out/$module.fp" ]; then
     head -n 20 "$out/$module.fp" >&2
     echo "$module uses floating-point or vector registers" >&2
     exit 1
   fi
-  if llvm-objdump -h "$out/$module.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
+  llvm-objdump -h "$out/$module.o" >"$out/$module.sections" 2>"$out/$module.headers.log" \
+    || { cat "$out/$module.headers.log" >&2; echo "cannot read $module sections for aarch64" >&2; exit 1; }
+  if grep -E '\.eh_frame|\.gcc_except_table' "$out/$module.sections" >/dev/null; then
     echo "$module was built with unwind tables" >&2
     exit 1
   fi
@@ -265,10 +284,13 @@ object_is_general_only() { # module
 # merged bodies).
 object_has_landing_pads() { # module
   module=$1
-  llvm-nm --defined-only --extern-only "$out/$module.o" \
-    | awk '$2 == "T" || $2 == "W" { print $3 }' >"$out/$module.global"
-  llvm-objdump -d --no-show-raw-insn "$out/$module.o" | awk -F'\t' '
-    FILENAME != "-" { global[$0] = 1; next }
+  llvm-nm --defined-only --extern-only "$out/$module.o" >"$out/$module.nm" 2>"$out/$module.nm.log" \
+    || { cat "$out/$module.nm.log" >&2; echo "cannot read $module symbols for aarch64" >&2; exit 1; }
+  awk '$2 == "T" || $2 == "W" { print $3 }' "$out/$module.nm" >"$out/$module.global"
+  llvm-objdump -d --no-show-raw-insn "$out/$module.o" >"$out/$module.pad-dis" 2>"$out/$module.pad-objdump.log" \
+    || { cat "$out/$module.pad-objdump.log" >&2; echo "cannot disassemble $module for aarch64 landing pads" >&2; exit 1; }
+  awk -F'\t' '
+    NR == FNR { global[$0] = 1; next }
     /^[0-9a-f]+ <.*>:$/ {
       name = $0; sub(/^[0-9a-f]+ </, "", name); sub(/>:$/, "", name)
       first = (name in global); next
@@ -278,7 +300,7 @@ object_has_landing_pads() { # module
       instruction = $2 " " $3; gsub(/[ ]+/, " ", instruction); sub(/ $/, "", instruction)
       if (instruction != "bti c" && instruction != "bti jc" && instruction != "paciasp")
         print name " " instruction
-    }' "$out/$module.global" - >"$out/$module.pads"
+    }' "$out/$module.global" "$out/$module.pad-dis" >"$out/$module.pads"
   if [ ! -s "$out/$module.global" ] || [ -s "$out/$module.pads" ]; then
     head -n 20 "$out/$module.pads" >&2
     echo "$module has functions without a branch-target landing pad" >&2
@@ -294,10 +316,138 @@ if (object_is_general_only VectorZero) 2>/dev/null; then
   echo "vector registers in an unrestricted object were not found" >&2
   exit 1
 fi
+[ -s "$out/VectorZero.fp" ] \
+  || { echo "the aarch64 machine-code scan did not see the unrestricted vector arithmetic" >&2; exit 1; }
 if (object_has_landing_pads VectorZero) 2>/dev/null; then
   echo "missing landing pads in an unprotected object were not found" >&2
   exit 1
 fi
+[ -s "$out/VectorZero.pads" ] \
+  || { echo "the aarch64 landing-pad scan did not see the unprotected entries" >&2; exit 1; }
+# The scan fixtures are assembled, not compiled: no compile of kernel Swift
+# emits them, so the proof that the scan sees them needs hand-written machine
+# code. The harness names the Embedded toolchain's clang; outside it the
+# compiler's own companion is the clang beside the objects the rest of this
+# script inspects.
+asm_clang=${TARWIN_EMBEDDED_TOOLCHAIN_CLANG:-clang}
+
+# The scan sees the architectural floating-point and vector state in every
+# spelling the restrictions prevent: the scalar and SIMD register views,
+# the floating-point control/status/mode registers, SVE vector and predicate
+# registers, the first-fault register access instructions (including
+# `setffr`, which names no operand), SME ZA and ZT0 state, and the slice
+# spelling `za[w12, 0]` whose opening bracket a punctuation-list scan does
+# not treat as a boundary. Each fixture must be refused by the instruction
+# scan, not by the unwind-table half of the rule.
+aarch64_scan_fixture() { # name, march, assembly on standard input
+  name=$1; march=$2
+  cat >"$out/$name.S"
+  "$asm_clang" --target=aarch64-unknown-elf -march="$march" -c "$out/$name.S" -o "$out/$name.o" \
+    2>"$out/$name.asm.log" || { cat "$out/$name.asm.log" >&2; exit 1; }
+  if (object_is_general_only "$name") 2>/dev/null; then
+    echo "the aarch64 machine-code scan accepted \`$3\`" >&2; exit 1
+  fi
+  [ -s "$out/$name.fp" ] \
+    || { echo "the aarch64 machine-code scan did not see \`$3\`" >&2; exit 1; }
+}
+for body in 'fadd d0, d1, d2' 'fadd s0, s1, s2' 'ldr b0, [x0]' \
+  'ldr q0, [x0]' 'addv b0, v1.8b' 'mov v0.16b, v1.16b' \
+  'dup v2.4s, w3' 'fmov x0, v4.d[1]' 'mrs x0, fpcr' 'msr fpsr, x1'; do
+  aarch64_scan_fixture aarch64stranger armv8.5-a "$body" <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
+aarch64_scan_fixture aarch64fp16 armv8.5-a+fp16 'fadd h0, h1, h2' <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: fadd h0, h1, h2
+ ret
+ASM
+aarch64_scan_fixture aarch64fpmr armv9.5-a 'mrs x0, fpmr' <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: mrs x0, fpmr
+ ret
+ASM
+for body in 'ptrue p2.b' 'mov z5.s, p1/m, z6.s' 'ldr z0, [x0]' \
+  'rdffr p0.b' 'rdffrs p3.b, p4/z' 'wrffr p0.b' 'setffr'; do
+  aarch64_scan_fixture aarch64sve armv8.5-a+sve "$body" <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
+for body in 'zero {za}' 'str za[w12, 0], [x15]' 'zero {zt0}' 'str zt0, [x15]'; do
+  aarch64_scan_fixture aarch64sme armv9.2-a+sve2+sme2 "$body" <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
+# A malformed object is evidence of neither a clean scan nor clean sections:
+# the object reader's own failure must refuse the module rather than looking
+# like two empty scans through a pipeline.
+printf 'not an ELF object\n' >"$out/corrupt.o"
+if (object_is_general_only corrupt) 2>/dev/null; then
+  echo "the aarch64 machine-code scan accepted a malformed object" >&2
+  exit 1
+fi
+[ -s "$out/corrupt.objdump.log" ] \
+  || { echo "the aarch64 machine-code scan did not report the malformed object" >&2; exit 1; }
+if (object_has_landing_pads corrupt) 2>/dev/null; then
+  echo "the aarch64 landing-pad scan accepted a malformed object" >&2
+  exit 1
+fi
+[ -s "$out/corrupt.nm.log" ] \
+  || { echo "the aarch64 landing-pad scan did not report the malformed object" >&2; exit 1; }
+# The unwind-table half is proven separately: this object is clean to the
+# instruction scan, so its refusal can only come from `.eh_frame`.
+cat >"$out/unwind.S" <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary:
+ mov x0, xzr
+ ret
+.section .eh_frame,"a",@progbits
+.quad 0
+ASM
+"$asm_clang" --target=aarch64-unknown-elf -c "$out/unwind.S" -o "$out/unwind.o" \
+  2>"$out/unwind.asm.log" || { cat "$out/unwind.asm.log" >&2; exit 1; }
+if (object_is_general_only unwind) 2>/dev/null; then
+  echo "the aarch64 object scan accepted unwind tables" >&2
+  exit 1
+fi
+[ ! -s "$out/unwind.fp" ] \
+  || { echo "the aarch64 unwind-table fixture was refused by its instructions" >&2; exit 1; }
+cat >"$out/exception.S" <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary:
+ mov x0, xzr
+ ret
+.section .gcc_except_table,"a",@progbits
+.quad 0
+ASM
+"$asm_clang" --target=aarch64-unknown-elf -c "$out/exception.S" -o "$out/exception.o" \
+  2>"$out/exception.asm.log" || { cat "$out/exception.asm.log" >&2; exit 1; }
+if (object_is_general_only exception) 2>/dev/null; then
+  echo "the aarch64 object scan accepted an exception table" >&2
+  exit 1
+fi
+[ ! -s "$out/exception.fp" ] \
+  || { echo "the aarch64 exception-table fixture was refused by its instructions" >&2; exit 1; }
 object VectorZero "$here/KernelProfileFixture/VectorZero.swift"
 object KCore "$root"/Sources/KCore/*.swift
 
@@ -332,7 +482,9 @@ x64_object_is_general_only() { # module
   # same rule `check-image-general-registers.sh` applies to a linked kernel.
   # (XCR0 and the XSS register are not that state: they hold no data of a
   # thread.) A store below the stack pointer is the red zone.
-  llvm-objdump -d --no-show-raw-insn "$out/x64-$module.o" | awk -F'\t' '
+  llvm-objdump -d --no-show-raw-insn "$out/x64-$module.o" >"$out/x64-$module.dis" 2>"$out/x64-$module.objdump.log" \
+    || { cat "$out/x64-$module.objdump.log" >&2; echo "cannot disassemble $module for x86-64" >&2; exit 1; }
+  awk -F'\t' '
     /^[ \t]*[0-9a-f]+:/ {
       mnemonic = $2; gsub(/[ \t]+/, "", mnemonic)
       operands = $3; gsub(/<[^>]*>/, "", operands)
@@ -340,13 +492,15 @@ x64_object_is_general_only() { # module
           || operands ~ /[ ,]-0x[0-9a-f]+\(%rsp\)/ \
           || mnemonic ~ /^(f[a-z0-9]+|xsave[a-z0-9]*|xrstor[a-z0-9]*|v?ldmxcsr|v?stmxcsr|emms|ldtilecfg|sttilecfg|tilerelease)$/)
         print $2 "\t" operands
-    }' >"$out/x64-$module.fp"
+    }' "$out/x64-$module.dis" >"$out/x64-$module.fp"
   if [ -s "$out/x64-$module.fp" ]; then
     head -n 20 "$out/x64-$module.fp" >&2
     echo "$module uses floating-point or vector registers, or a red zone, for x86-64" >&2
     exit 1
   fi
-  if llvm-objdump -h "$out/x64-$module.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
+  llvm-objdump -h "$out/x64-$module.o" >"$out/x64-$module.sections" 2>"$out/x64-$module.headers.log" \
+    || { cat "$out/x64-$module.headers.log" >&2; echo "cannot read $module sections for x86-64" >&2; exit 1; }
+  if grep -E '\.eh_frame|\.gcc_except_table' "$out/x64-$module.sections" >/dev/null; then
     echo "$module was built with unwind tables for x86-64" >&2
     exit 1
   fi
@@ -356,10 +510,13 @@ x64_object_is_general_only() { # module
 # jump faults unless its first instruction is `endbr64`.
 x64_object_has_landing_pads() { # module
   module=$1
-  llvm-nm --defined-only --extern-only "$out/x64-$module.o" \
-    | awk '$2 == "T" || $2 == "W" { print $3 }' >"$out/x64-$module.global"
-  llvm-objdump -d --no-show-raw-insn "$out/x64-$module.o" | awk -F'\t' '
-    FILENAME != "-" { global[$0] = 1; next }
+  llvm-nm --defined-only --extern-only "$out/x64-$module.o" >"$out/x64-$module.nm" 2>"$out/x64-$module.nm.log" \
+    || { cat "$out/x64-$module.nm.log" >&2; echo "cannot read $module symbols for x86-64" >&2; exit 1; }
+  awk '$2 == "T" || $2 == "W" { print $3 }' "$out/x64-$module.nm" >"$out/x64-$module.global"
+  llvm-objdump -d --no-show-raw-insn "$out/x64-$module.o" >"$out/x64-$module.pad-dis" 2>"$out/x64-$module.pad-objdump.log" \
+    || { cat "$out/x64-$module.pad-objdump.log" >&2; echo "cannot disassemble $module for x86-64 landing pads" >&2; exit 1; }
+  awk -F'\t' '
+    NR == FNR { global[$0] = 1; next }
     /^[0-9a-f]+ <.*>:$/ {
       name = $0; sub(/^[0-9a-f]+ </, "", name); sub(/>:$/, "", name)
       first = (name in global); next
@@ -369,7 +526,7 @@ x64_object_has_landing_pads() { # module
       instruction = $2 " " $3; gsub(/[ ]+/, " ", instruction); sub(/ $/, "", instruction)
       if (instruction != "endbr64")
         print name " " instruction
-    }' "$out/x64-$module.global" - >"$out/x64-$module.pads"
+    }' "$out/x64-$module.global" "$out/x64-$module.pad-dis" >"$out/x64-$module.pads"
   if [ ! -s "$out/x64-$module.global" ] || [ -s "$out/x64-$module.pads" ]; then
     head -n 20 "$out/x64-$module.pads" >&2
     echo "$module has functions without an indirect-branch landing pad for x86-64" >&2
@@ -387,6 +544,8 @@ if (x64_object_is_general_only X64FloatScale) 2>/dev/null; then
   echo "vector registers in an unrestricted x86-64 object were not found" >&2
   exit 1
 fi
+[ -s "$out/x64-X64FloatScale.fp" ] \
+  || { echo "the x86-64 machine-code scan did not see the unrestricted vector arithmetic" >&2; exit 1; }
 nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
   -enable-experimental-feature Embedded -O -module-name X64VectorZero \
   "$here/KernelProfileFixture/VectorZero.swift" -c -o "$out/x64-X64VectorZero.o" 2>>"$out/x64-unrestricted.log" \
@@ -395,13 +554,8 @@ if (x64_object_has_landing_pads X64VectorZero) 2>/dev/null; then
   echo "missing landing pads in an unprotected x86-64 object were not found" >&2
   exit 1
 fi
-# The scan fixtures are assembled, not compiled: no compile of kernel Swift
-# emits them, so the proof that the scan sees them needs hand-written machine
-# code. The harness names the Embedded toolchain's clang; outside it the
-# compiler's own companion is the clang beside the objects the rest of this
-# script inspects.
-asm_clang=${TARWIN_EMBEDDED_TOOLCHAIN_CLANG:-clang}
-
+[ -s "$out/x64-X64VectorZero.pads" ] \
+  || { echo "the x86-64 landing-pad scan did not see the unprotected entries" >&2; exit 1; }
 # The scan also sees what the restrictions prevent in machine code of the
 # families a register scan alone cannot reach: an x87 operation names no
 # operand register at all (`fninit`), the MXCSR and XSAVE families and the
@@ -433,6 +587,55 @@ ordinary: $body
  ret
 ASM
 done
+printf 'not an ELF object\n' >"$out/x64-corrupt.o"
+if (x64_object_is_general_only corrupt) 2>/dev/null; then
+  echo "the x86-64 machine-code scan accepted a malformed object" >&2
+  exit 1
+fi
+[ -s "$out/x64-corrupt.objdump.log" ] \
+  || { echo "the x86-64 machine-code scan did not report the malformed object" >&2; exit 1; }
+if (x64_object_has_landing_pads corrupt) 2>/dev/null; then
+  echo "the x86-64 landing-pad scan accepted a malformed object" >&2
+  exit 1
+fi
+[ -s "$out/x64-corrupt.nm.log" ] \
+  || { echo "the x86-64 landing-pad scan did not report the malformed object" >&2; exit 1; }
+cat >"$out/unwind.S" <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary:
+ movq %rax, %rbx
+ ret
+.section .eh_frame,"a",@progbits
+.quad 0
+ASM
+"$asm_clang" --target=x86_64-unknown-elf -c "$out/unwind.S" -o "$out/x64-unwind.o" \
+  2>"$out/x64-unwind.asm.log" || { cat "$out/x64-unwind.asm.log" >&2; exit 1; }
+if (x64_object_is_general_only unwind) 2>/dev/null; then
+  echo "the x86-64 object scan accepted unwind tables" >&2
+  exit 1
+fi
+[ ! -s "$out/x64-unwind.fp" ] \
+  || { echo "the x86-64 unwind-table fixture was refused by its instructions" >&2; exit 1; }
+cat >"$out/exception.S" <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary:
+ movq %rax, %rbx
+ ret
+.section .gcc_except_table,"a",@progbits
+.quad 0
+ASM
+"$asm_clang" --target=x86_64-unknown-elf -c "$out/exception.S" -o "$out/x64-exception.o" \
+  2>"$out/x64-exception.asm.log" || { cat "$out/x64-exception.asm.log" >&2; exit 1; }
+if (x64_object_is_general_only exception) 2>/dev/null; then
+  echo "the x86-64 object scan accepted an exception table" >&2
+  exit 1
+fi
+[ ! -s "$out/x64-exception.fp" ] \
+  || { echo "the x86-64 exception-table fixture was refused by its instructions" >&2; exit 1; }
 x64_object X64VectorZero "$here/KernelProfileFixture/VectorZero.swift"
 x64_object KCore "$root"/Sources/KCore/*.swift
 
@@ -468,7 +671,9 @@ rv64_object_is_general_only() { # module
   # (v0..v31, never a hexadecimal token), the vector-length mnemonics and
   # the thread-state CSRs are still read in the operands. (sstatus.FS and
   # sstatus.VS are not thread data: they hold no data of a thread.)
-  llvm-objdump -d --no-show-raw-insn "$out/rv64-$module.o" | awk -F'\t' '
+  llvm-objdump -d --no-show-raw-insn "$out/rv64-$module.o" >"$out/rv64-$module.dis" 2>"$out/rv64-$module.objdump.log" \
+    || { cat "$out/rv64-$module.objdump.log" >&2; echo "cannot disassemble $module for rv64" >&2; exit 1; }
+  awk -F'\t' '
     /^[ \t]*[0-9a-f]+:/ {
       mnemonic = $2; gsub(/[ \t]+/, "", mnemonic)
       operands = $3; gsub(/<[^>]*>/, "", operands)
@@ -478,13 +683,15 @@ rv64_object_is_general_only() { # module
           || operands ~ /(^|[ ,(])v[0-9]+([ ,).]|$)/ \
           || operands ~ /(^|[ ,])(fcsr|frm|fflags|vstart|vxsat|vxrm|vcsr)([ ,]|$)/)
         print $2 "\t" operands
-    }' >"$out/rv64-$module.fp"
+    }' "$out/rv64-$module.dis" >"$out/rv64-$module.fp"
   if [ -s "$out/rv64-$module.fp" ]; then
     head -n 20 "$out/rv64-$module.fp" >&2
     echo "$module uses floating-point or vector registers for rv64" >&2
     exit 1
   fi
-  if llvm-objdump -h "$out/rv64-$module.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
+  llvm-objdump -h "$out/rv64-$module.o" >"$out/rv64-$module.sections" 2>"$out/rv64-$module.headers.log" \
+    || { cat "$out/rv64-$module.headers.log" >&2; echo "cannot read $module sections for rv64" >&2; exit 1; }
+  if grep -E '\.eh_frame|\.gcc_except_table' "$out/rv64-$module.sections" >/dev/null; then
     echo "$module was built with unwind tables for rv64" >&2
     exit 1
   fi
@@ -497,10 +704,13 @@ rv64_object_is_general_only() { # module
 # caller cannot land on.
 rv64_object_has_landing_pads() { # module
   module=$1
-  llvm-nm --defined-only --extern-only "$out/rv64-$module.o" \
-    | awk '$2 == "T" || $2 == "W" { print $3 }' >"$out/rv64-$module.global"
-  llvm-objdump -d --no-show-raw-insn "$out/rv64-$module.o" | awk -F'\t' '
-    FILENAME != "-" { global[$0] = 1; next }
+  llvm-nm --defined-only --extern-only "$out/rv64-$module.o" >"$out/rv64-$module.nm" 2>"$out/rv64-$module.nm.log" \
+    || { cat "$out/rv64-$module.nm.log" >&2; echo "cannot read $module symbols for rv64" >&2; exit 1; }
+  awk '$2 == "T" || $2 == "W" { print $3 }' "$out/rv64-$module.nm" >"$out/rv64-$module.global"
+  llvm-objdump -d --no-show-raw-insn "$out/rv64-$module.o" >"$out/rv64-$module.pad-dis" 2>"$out/rv64-$module.pad-objdump.log" \
+    || { cat "$out/rv64-$module.pad-objdump.log" >&2; echo "cannot disassemble $module for rv64 landing pads" >&2; exit 1; }
+  awk -F'\t' '
+    NR == FNR { global[$0] = 1; next }
     /^[0-9a-f]+ <.*>:$/ {
       name = $0; sub(/^[0-9a-f]+ </, "", name); sub(/>:$/, "", name)
       first = (name in global); next
@@ -510,7 +720,7 @@ rv64_object_has_landing_pads() { # module
       instruction = $2 " " $3; gsub(/[ ]+/, " ", instruction); sub(/ $/, "", instruction)
       if (instruction !~ /^lpad /)
         print name " " instruction
-    }' "$out/rv64-$module.global" - >"$out/rv64-$module.pads"
+    }' "$out/rv64-$module.global" "$out/rv64-$module.pad-dis" >"$out/rv64-$module.pads"
   if [ ! -s "$out/rv64-$module.global" ] || [ -s "$out/rv64-$module.pads" ]; then
     head -n 20 "$out/rv64-$module.pads" >&2
     echo "$module has functions without an indirect-branch landing pad for rv64" >&2
@@ -528,6 +738,8 @@ if (rv64_object_has_landing_pads Rv64VectorZero) 2>/dev/null; then
   echo "missing landing pads in an unprotected rv64 object were not found" >&2
   exit 1
 fi
+[ -s "$out/rv64-Rv64VectorZero.pads" ] \
+  || { echo "the rv64 landing-pad scan did not see the unprotected entries" >&2; exit 1; }
 # The rv64 floating-point scan sees what the integer calling convention
 # prevents: scalar floating-point arithmetic, compiled for an rv64 with the
 # F and D extensions, names the F registers in the object. The fixture is
@@ -577,6 +789,55 @@ rv64_scan_fixture rv64vlen rv64gcv 'vsetvli a0, a1, e8, m1, ta, ma' <<'ASM'
 ordinary: vsetvli a0, a1, e8, m1, ta, ma
  ret
 ASM
+printf 'not an ELF object\n' >"$out/rv64-corrupt.o"
+if (rv64_object_is_general_only corrupt) 2>/dev/null; then
+  echo "the rv64 machine-code scan accepted a malformed object" >&2
+  exit 1
+fi
+[ -s "$out/rv64-corrupt.objdump.log" ] \
+  || { echo "the rv64 machine-code scan did not report the malformed object" >&2; exit 1; }
+if (rv64_object_has_landing_pads corrupt) 2>/dev/null; then
+  echo "the rv64 landing-pad scan accepted a malformed object" >&2
+  exit 1
+fi
+[ -s "$out/rv64-corrupt.nm.log" ] \
+  || { echo "the rv64 landing-pad scan did not report the malformed object" >&2; exit 1; }
+cat >"$out/unwind.S" <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary:
+ add a0, a1, a2
+ ret
+.section .eh_frame,"a",@progbits
+.quad 0
+ASM
+"$asm_clang" --target=riscv64-unknown-elf -c "$out/unwind.S" -o "$out/rv64-unwind.o" \
+  2>"$out/rv64-unwind.asm.log" || { cat "$out/rv64-unwind.asm.log" >&2; exit 1; }
+if (rv64_object_is_general_only unwind) 2>/dev/null; then
+  echo "the rv64 object scan accepted unwind tables" >&2
+  exit 1
+fi
+[ ! -s "$out/rv64-unwind.fp" ] \
+  || { echo "the rv64 unwind-table fixture was refused by its instructions" >&2; exit 1; }
+cat >"$out/exception.S" <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary:
+ add a0, a1, a2
+ ret
+.section .gcc_except_table,"a",@progbits
+.quad 0
+ASM
+"$asm_clang" --target=riscv64-unknown-elf -c "$out/exception.S" -o "$out/rv64-exception.o" \
+  2>"$out/rv64-exception.asm.log" || { cat "$out/rv64-exception.asm.log" >&2; exit 1; }
+if (rv64_object_is_general_only exception) 2>/dev/null; then
+  echo "the rv64 object scan accepted an exception table" >&2
+  exit 1
+fi
+[ ! -s "$out/rv64-exception.fp" ] \
+  || { echo "the rv64 exception-table fixture was refused by its instructions" >&2; exit 1; }
 rv64_object Rv64VectorZero "$here/KernelProfileFixture/VectorZero.swift"
 rv64_object KCore "$root"/Sources/KCore/*.swift
 echo "kernel profile holds"
