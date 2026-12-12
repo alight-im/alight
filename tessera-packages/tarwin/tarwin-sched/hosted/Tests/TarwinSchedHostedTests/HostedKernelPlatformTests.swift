@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import TarwinArchHostedMachine
 import TarwinPower
@@ -1177,6 +1178,8 @@ final class HostedKernelPlatformTests: XCTestCase {
 
     XCTAssertFalse(composition.quiesceDeepTimerComparator(on: -1))
     XCTAssertFalse(composition.quiesceDeepTimerComparator(on: machine.cpuCount))
+    XCTAssertEqual(composition.deepTimerQuiescenceOutcome(on: -1), .unavailable)
+    XCTAssertEqual(composition.deepTimerQuiescenceOutcome(on: machine.cpuCount), .unavailable)
     let restorationGates = try XCTUnwrap(machine.run(cpu: 1) {
       (
         composition.restoreOfflineDeepDeadlineAndPlacement(-1),
@@ -1200,11 +1203,30 @@ final class HostedKernelPlatformTests: XCTestCase {
     // CPU0 is offline here. The machine's refusal is exact transport
     // evidence, while the pinned operation remains queued for the later
     // owner-local drain rather than being silently rearmed or forgotten.
-    XCTAssertFalse(composition.quiesceDeepTimerComparator(on: 0))
-    guard
-      case .quiescenceRefused = composition.quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
-        0, evacuation: KernelSchedulerEvacuation())
-    else { return XCTFail("an offline owner must stop before center withdrawal") }
+    // This fixture's counter is manual, so its hotplug timekeeper is part of
+    // the machine model: advance it only for this bounded refusal wait, then
+    // stop before the deterministic timer assertions below.
+    do {
+      let stopTimekeeper = HostedFlag()
+      let timekeeper = DispatchGroup()
+      timekeeper.enter()
+      DispatchQueue.global().async {
+        while !stopTimekeeper.isSet {
+          _ = machine.advanceCounter(by: 1_000_000)
+          Thread.sleep(forTimeInterval: 0.001)
+        }
+        timekeeper.leave()
+      }
+      defer {
+        stopTimekeeper.set()
+        XCTAssertEqual(timekeeper.wait(timeout: .now() + .seconds(2)), .success)
+      }
+      XCTAssertEqual(composition.deepTimerQuiescenceOutcome(on: 0), .transportRefused)
+      guard
+        case .quiescenceRefused = composition.quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
+          0, evacuation: KernelSchedulerEvacuation())
+      else { return XCTFail("an offline owner must stop before center withdrawal") }
+    }
 
     let ready = HostedFlag()
     let done = HostedFlag()

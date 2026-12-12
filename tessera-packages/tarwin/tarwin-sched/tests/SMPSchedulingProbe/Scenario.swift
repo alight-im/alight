@@ -653,26 +653,20 @@ func remoteCallInterruptIfQueued() {
 func probeQuiesceDeepComparator(on cpu: Int) -> Bool {
   guard cpu >= 0, cpu < cpuCount, let remoteCalls = probeDeepRemoteCalls()
   else { return false }
-  let posted = unsafe remoteCalls.pointee.postQuiescence(on: cpu)
-  let sendDrain: Bool
-  switch posted {
-  case .unavailable:
-    return false
-  case .queued(let interruptTarget):
-    sendDrain = interruptTarget
-  case .busy:
-    // Hotplug serialization makes a busy pinned call the same operation this
-    // caller is already waiting for. Its poster owes the one drain interrupt;
-    // sending another here would turn a wait into duplicate hardware evidence.
-    sendDrain = false
-  }
-  if sendDrain, unsafe !remoteCalls.pointee.sendQuiescenceInterrupt(on: cpu) { return false }
-  let end = monotonic() &+ 20 * millisecond
-  while unsafe !remoteCalls.pointee.quiesced(on: cpu) {
-    guard monotonic() < end else { return false }
-    platformSpinHint()
-  }
-  return true
+  // The architectures use one dedicated remote-call interrupt. Only the
+  // poster the queue itself names as owing transport may send it, but that
+  // poster retries a refused bounded send inside the same twenty-millisecond
+  // hotplug budget rather than stranding the pinned call. A waiter behind
+  // `.busy` still cannot duplicate the earlier poster's architectural
+  // interrupt evidence.
+  let outcome = unsafe remoteCalls.pointee.waitForQuiescence(
+    on: cpu, interruptPolicy: .firstEmptyOnly, timeoutTicks: 20 * millisecond,
+    now: { monotonic() },
+    send: { target in
+      unsafe remoteCalls.pointee.sendQuiescenceInterrupt(on: target)
+    },
+    spin: { platformSpinHint() })
+  return outcome == .quiesced
 }
 
 // Invariant: `runProbe` reserves and initializes exactly one work interval

@@ -158,8 +158,8 @@ public func checkDeepSchedulerInterruptInstance(
 // Instantiate the pinned per-CPU remote-call queues a hotplug composition
 // uses for owner-local deep-comparator quiescence. The external send and
 // disarm hooks are compile-only stand-ins; what matters is that posting,
-// transport, retirement polling and owner interrupt dispatch are all
-// allocation-free freestanding code on every target.
+// bounded transport retry, retirement polling and owner interrupt dispatch
+// are all allocation-free freestanding code on every target.
 public func checkDeepTimerRemoteCallInstance(
   _ queueMemory: UnsafeMutablePointer<KernelRemoteCallQueue>,
   _ callMemory: UnsafeMutablePointer<KernelRemoteCall>, _ cpuCount: Int
@@ -184,6 +184,23 @@ public func checkDeepTimerRemoteCallInstance(
   if remoteCalls.sendQuiescenceInterrupt(on: 0) { seen &+= 64 }
   if remoteCalls.quiesced(on: 0) { seen &+= 128 }
   seen &+= UInt64(remoteCalls.interrupt(on: 0))
+  var waitTicks = UInt64(0)
+  var waitSent = false
+  switch remoteCalls.waitForQuiescence(
+    on: 0, interruptPolicy: .firstEmptyOnly, timeoutTicks: 1,
+    now: { waitTicks },
+    send: { _ in
+      waitSent = true
+      return true
+    },
+    spin: { waitTicks &+= 1 })
+  {
+  case .quiesced: seen &+= 256
+  case .unavailable: seen &+= 512
+  case .transportRefused: seen &+= 1_024
+  case .expired: seen &+= 2_048
+  }
+  if waitSent { seen &+= 4_096 }
   return seen
 }
 

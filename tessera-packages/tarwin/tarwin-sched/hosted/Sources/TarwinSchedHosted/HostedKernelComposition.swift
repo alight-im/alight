@@ -71,6 +71,9 @@ private final class PinnedDeepTimerRemoteCallStorage: @unchecked Sendable {
   private let hasPendingCallsBody: (Int) -> Bool?
   private let quiescedBody: (Int) -> Bool
   private let interruptBody: (Int) -> Void
+  private let waitForQuiescenceBody:
+    (Int, KernelSchedulerDeepTimerQuiescenceInterruptPolicy, UInt64, () -> UInt64, (Int) -> Bool, () -> Void)
+      -> KernelSchedulerDeepTimerQuiescenceWait
   private let deinitializeBody: () -> Void
 
   init?<Platform: KernelSchedulerPlatform>(cpuCount: Int, platform: Platform.Type) {
@@ -107,6 +110,11 @@ private final class PinnedDeepTimerRemoteCallStorage: @unchecked Sendable {
     self.interruptBody = { cpu in
       _ = unsafe remoteCalls.pointee.interrupt(on: cpu)
     }
+    self.waitForQuiescenceBody = { cpu, policy, timeoutTicks, now, send, spin in
+      unsafe remoteCalls.pointee.waitForQuiescence(
+        on: cpu, interruptPolicy: policy, timeoutTicks: timeoutTicks,
+        now: now, send: send, spin: spin)
+    }
     self.deinitializeBody = {
       unsafe remoteCalls.deinitialize(count: 1)
       unsafe remoteCalls.deallocate()
@@ -120,6 +128,17 @@ private final class PinnedDeepTimerRemoteCallStorage: @unchecked Sendable {
   func hasPendingCalls(on cpu: Int) -> Bool? { hasPendingCallsBody(cpu) }
 
   func quiesced(on cpu: Int) -> Bool { quiescedBody(cpu) }
+
+  /// Run the typed object's bounded posting, transport and retirement wait
+  /// while this non-generic owner only carries the machine hooks across the
+  /// hosted closure boundary.
+  func waitForQuiescence(
+    on cpu: Int, interruptPolicy: KernelSchedulerDeepTimerQuiescenceInterruptPolicy,
+    timeoutTicks: UInt64, now: () -> UInt64,
+    send: (Int) -> Bool, spin: () -> Void
+  ) -> KernelSchedulerDeepTimerQuiescenceWait {
+    waitForQuiescenceBody(cpu, interruptPolicy, timeoutTicks, now, send, spin)
+  }
 
   /// Drain the pinned object on the machine-selected owner CPU.
   func interrupt(on cpu: Int) { interruptBody(cpu) }
@@ -361,14 +380,13 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   }
 
   /// Ask an evacuated processor to disarm its own deep deadline comparator
-  /// and return only with exact retirement evidence. The pinned remote call
-  /// preserves section 18.3 ownership even though the hosted machine's
-  /// transport is a closure-bearing remote call: posting allocates nothing,
-  /// the target drains the pinned queue on itself, and its release/retire
-  /// edge publishes both the architectural disarm and the lane comparator
-  /// belief before this operation answers. False means the CPU is absent,
-  /// the machine skipped the target, or an already in-flight operation did
-  /// not retire inside a bounded twenty-millisecond machine-counter wait;
+  /// and return the exact gate at which that bounded operation ended. The
+  /// pinned remote call preserves section 18.3 ownership even though the
+  /// hosted machine's transport is a closure-bearing remote call: posting
+  /// allocates nothing, the target drains the pinned queue on itself, and
+  /// its release/retire edge publishes both the architectural disarm and the
+  /// lane comparator belief before `.quiesced` answers. Transport refusal,
+  /// owner expiry and an absent processor remain distinct negative evidence;
   /// the hotplug controller must not withdraw the center registration on any
   /// of those outcomes.
   ///
@@ -377,47 +395,44 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   /// drain the earlier poster owes, and when it has already been detached
   /// the bounded wait is the exact completion wait the remote-call contract
   /// requires.
-  public func quiesceDeepTimerComparator(on cpu: Int) -> Bool {
-    guard cpu >= 0, cpu < scheduler.cpuCount else { return false }
-    let posted = deepTimerRemoteCalls.postQuiescence(on: cpu)
-    let sendDrain: Bool
-    switch posted {
-    case .unavailable:
-      return false
-    case .queued:
-      // The hosted machine has no raw remote-call vector operation below its
-      // closure transport. Send that transport for every accepted queue post;
-      // a post that joined behind another caller may otherwise depend on a
-      // sender whose machine delivery already failed. A redundant drain of
-      // the same dedicated queue is empty and harmless, while a missing drain
-      // is lost hotplug evidence.
-      sendDrain = true
-    case .busy:
-      sendDrain = deepTimerRemoteCalls.hasPendingCalls(on: cpu) == true
-    }
-
+  public func deepTimerQuiescenceOutcome(
+    on cpu: Int
+  ) -> KernelSchedulerDeepTimerQuiescenceWait {
+    guard cpu >= 0, cpu < scheduler.cpuCount else { return .unavailable }
     let machine = Owner.machine
     let pinnedRemoteCalls = deepTimerRemoteCalls
-    if sendDrain {
-      let accepted = machine.remoteCall(on: [cpu], wait: true) { target in
-        pinnedRemoteCalls.interrupt(on: target)
-      }
-      guard accepted == 1 else { return false }
-    }
-    if deepTimerRemoteCalls.quiesced(on: cpu) { return true }
+    // The machine counter is the same clock the hotplug path uses for its
+    // other bounded waits; twenty milliseconds is hotplug policy, never
+    // timer semantics. A manually clocked machine has no autonomous host-time
+    // bound unless its controller advances that counter while the wait runs.
+    // The hosted closure transport may re-present a still
+    // pending queue because a redundant drain of the dedicated queue is
+    // empty and harmless, while a missing drain is lost hotplug evidence.
+    let outcome = deepTimerRemoteCalls.waitForQuiescence(
+      on: cpu, interruptPolicy: .everyPendingPost,
+      timeoutTicks: max(machine.counterFrequency / 50, 1),
+      now: { machine.counter() },
+      send: { target in
+        machine.remoteCall(on: [target], wait: false) { receiver in
+          pinnedRemoteCalls.interrupt(on: receiver)
+        } == 1
+      },
+      spin: {
+        // Retirement is owned by the target, but this caller still answers
+        // work sent back to it. A synchronous remote-call wait would both
+        // exceed the hotplug budget before the helper could measure it and
+        // hide that exact delivery-point requirement inside the transport.
+        machine.pollInterrupts()
+        hostedSpinPause()
+      })
+    return outcome
+  }
 
-    // `.busy` with an already detached queue means the owner is executing
-    // the bounded disarm now. Wait for its retirement rather than posting a
-    // duplicate. The machine counter is the same clock the hotplug path uses
-    // for its other bounded waits; twenty milliseconds is hotplug policy,
-    // never timer semantics.
-    let start = machine.counter()
-    let budget = max(machine.counterFrequency / 50, 1)
-    while !deepTimerRemoteCalls.quiesced(on: cpu) {
-      guard machine.counter() &- start < budget else { return false }
-      hostedSpinPause()
-    }
-    return true
+  /// Positive owner-local quiescence evidence as the hotplug ordering needs
+  /// it. Use `deepTimerQuiescenceOutcome(on:)` when the negative gate itself
+  /// is diagnostic evidence.
+  public func quiesceDeepTimerComparator(on cpu: Int) -> Bool {
+    deepTimerQuiescenceOutcome(on: cpu) == .quiesced
   }
 
   /// Run the complete owner-quiescence and center-withdrawal ordering for a
