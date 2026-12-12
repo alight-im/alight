@@ -270,6 +270,12 @@ public struct PageTableLeaf: Equatable, Sendable {
   /// still never be backed by immutable code, even though ordinary stores
   /// cannot use the mapping.
   public let writable: Bool
+  /// The write authority is the architecture's control-flow-only store
+  /// rather than an ordinary data store: aarch64 GCS permissions, x64 CET's
+  /// W-clear/D-set leaf, or rv64 Zicfiss W-without-R. Such a leaf is not a
+  /// writable spelling of ordinary memory even though `writable` counts its
+  /// mutation authority for backing-page policy.
+  public let controlFlowWritable: Bool
   /// User mode has translated data access through this mapping. Architectures
   /// with a write-only shadow-stack encoding can make that access control-flow
   /// stores rather than ordinary loads and stores.
@@ -304,11 +310,13 @@ public struct PageTableLeaf: Equatable, Sendable {
     physicalAddress: UInt64, byteCount: UInt64, writable: Bool,
     userAccessible: Bool, userExecutable: Bool, kernelExecutable: Bool,
     memoryEncrypted: Bool = false, memoryAttribute: UInt8 = 0,
-    global: Bool = false, branchTargetGuarded: Bool = false
+    global: Bool = false, branchTargetGuarded: Bool = false,
+    controlFlowWritable: Bool = false
   ) {
     self.physicalAddress = physicalAddress
     self.byteCount = byteCount
     self.writable = writable
+    self.controlFlowWritable = controlFlowWritable
     self.userAccessible = userAccessible
     self.userExecutable = userExecutable
     self.kernelExecutable = kernelExecutable
@@ -320,7 +328,12 @@ public struct PageTableLeaf: Equatable, Sendable {
 }
 
 public enum DecodedPageTableEntry: Equatable, Sendable {
-  /// The entry translates nothing. Storing it only removes authority.
+  /// The canonical empty entry, word zero. Storing it only removes
+  /// authority. Nonzero bits beside a clear present/valid bit are not
+  /// alternate not-present encodings in Tarwin: every constructor and
+  /// break-before-make removal publishes zero, while backing ownership such
+  /// as demand-zero, compressed, swapped or pager state lives in memory
+  /// metadata outside the hardware word.
   case notPresent
   /// The entry names the next-level table at this physical address.
   case table(physicalAddress: UInt64)
@@ -372,7 +385,7 @@ private func decodeAArch64(
   format: ProtectedPageTableFormat
 ) -> DecodedPageTableEntry? {
   guard depth <= 3 else { return nil }
-  guard bit(word, 0) else { return .notPresent }
+  guard bit(word, 0) else { return word == 0 ? .notPresent : nil }
   // With the mandatory 16 KiB granule every output frame is 16 KiB aligned,
   // so descriptor bits [13:12] are part of the output field only in the sense
   // that they must be zero. They are not spare software bits: accepting and
@@ -465,6 +478,7 @@ private func decodeAArch64(
     return nil
   }
   let writable: Bool
+  var controlFlowWritable = false
   let userAccessible: Bool
   let userExecutable: Bool
   let kernelExecutable: Bool
@@ -490,6 +504,7 @@ private func decodeAArch64(
       kernelExecutable = false
     case 14:  // user guarded control stack
       writable = true
+      controlFlowWritable = true
       userAccessible = true
       userExecutable = false
       kernelExecutable = false
@@ -505,6 +520,7 @@ private func decodeAArch64(
       kernelExecutable = true
     case 9:  // kernel guarded control stack
       writable = true
+      controlFlowWritable = true
       userAccessible = false
       userExecutable = false
       kernelExecutable = false
@@ -521,6 +537,15 @@ private func decodeAArch64(
     default:
       return nil
     }
+    // AP[2] is outside the architectural permission index under FEAT_S1PIE,
+    // but it is not noise in a protected write. Tarwin's constructors and the
+    // dirty-sealing edit preserve the direct-layout read-only marker as exact
+    // software ownership: read-only and read-execute indices carry it, while
+    // ordinary-writable and control-flow indices do not. The bit therefore
+    // distinguishes a sealed index-15 leaf from the same index reached through
+    // foreign bit manipulation and gives index 13 no hidden read-only marker.
+    let readOnlyMarker = index == 5 || index == 15 || index == 8 || index == 10
+    guard bit(word, 7) == readOnlyMarker else { return nil }
   } else {
     let userAccess = bit(word, 6)
     let readOnly = bit(word, 7)
@@ -542,6 +567,22 @@ private func decodeAArch64(
   // future write authority in `writable`.
   if !format.aarch64PermissionIndirection && bit(word, 51) {
     guard userAccessible, memoryAttribute != 1 else { return nil }
+  }
+  if controlFlowWritable {
+    // Tarwin's user and kernel GCS constructors publish control-flow memory
+    // only as one final-level 16 KiB normal-write-back leaf. Neither has a
+    // large-block, cache-policy or contiguous-hint variant. The user leaf is
+    // ASID-tagged like every process-private translation; the kernel leaf is
+    // global like the rest of the shared kernel half. AF remains live access
+    // evidence below, but these shape facts are fixed publication ownership:
+    // accepting another form would treat foreign memory ordering, extent or
+    // lifetime state as the dedicated control-flow mechanism.
+    guard depth == 0, memoryAttribute == 0, !bit(word, 52) else { return nil }
+    if userAccessible {
+      guard bit(word, 11) else { return nil }
+    } else {
+      guard !bit(word, 11) else { return nil }
+    }
   }
   // AF is deliberately not constrained to its constructor value. Initial
   // publication sets it, access-aging scans write the clear form at epoch
@@ -582,7 +623,7 @@ private func decodeAArch64(
       writable: writable, userAccessible: userAccessible,
       userExecutable: userExecutable, kernelExecutable: kernelExecutable,
       memoryAttribute: memoryAttribute, global: !bit(word, 11),
-      branchTargetGuarded: bit(word, 50)))
+      branchTargetGuarded: bit(word, 50), controlFlowWritable: controlFlowWritable))
 }
 
 /// x64 table-pointer publication state. Tarwin's root constructors publish a
@@ -624,7 +665,7 @@ private func decodeX64(
   _ word: UInt64, _ depth: UInt8, space: PageTableSpace?, format: ProtectedPageTableFormat
 ) -> DecodedPageTableEntry? {
   guard depth <= (format.x64LA57 ? 4 : 3) else { return nil }
-  guard bit(word, 0) else { return .notPresent }
+  guard bit(word, 0) else { return word == 0 ? .notPresent : nil }
   let architecturalAddressMask: UInt64 = 0x000F_FFFF_FFFF_F000
   let addressing = format.x64Addressing
   let dataAddressMask = ((UInt64(1) << UInt64(addressing.dataAddressBits)) - 1) & ~UInt64(0xFFF)
@@ -717,7 +758,7 @@ private func decodeX64(
       writable: bit(word, 1) || controlFlowWritable, userAccessible: user,
       userExecutable: user && executable, kernelExecutable: !user && executable,
       memoryEncrypted: memoryEncrypted, memoryAttribute: memoryAttribute,
-      global: bit(word, 8)))
+      global: bit(word, 8), controlFlowWritable: controlFlowWritable))
 }
 
 /// RISC-V Sv48/Sv57 entry with mandatory Svpbmt, Svnapot and Zicfiss. Depth
@@ -728,7 +769,7 @@ private func decodeRV64(
   _ word: UInt64, _ depth: UInt8, format: ProtectedPageTableFormat
 ) -> DecodedPageTableEntry? {
   guard depth <= (format.rv64Sv57 ? 4 : 3) else { return nil }
-  guard bit(word, 0) else { return .notPresent }
+  guard bit(word, 0) else { return word == 0 ? .notPresent : nil }
   // Bits 58:54 are reserved in every profile. Bits 60:59 are reserved zero
   // unless Svrsw60t59b is implemented machine-wide.
   guard word & 0x07C0_0000_0000_0000 == 0 else { return nil }
@@ -739,6 +780,7 @@ private func decodeRV64(
   let contiguous = bit(word, 63)
   let readable = bit(word, 1)
   let writable = bit(word, 2)
+  let controlFlowWritable = writable && !readable
   let executable = bit(word, 3)
   let user = bit(word, 4)
   let frame = (word >> 10) & 0x0000_0FFF_FFFF_FFFF
@@ -809,13 +851,15 @@ private func decodeRV64(
       physicalAddress: base << 12, byteCount: byteCount, writable: writable,
       userAccessible: user, userExecutable: user && executable,
       kernelExecutable: !user && executable, memoryAttribute: UInt8(memoryType),
-      global: bit(word, 5)))
+      global: bit(word, 5), controlFlowWritable: controlFlowWritable))
 }
 
 /// Decode the word about to be stored into a translation table.
 /// `depthFromLeaf` is 0 for the last-level table and grows toward the root.
 /// Nil means the encoding is reserved or is one Tarwin never produces in the
-/// evidenced machine format. `space` is the half whose table the word belongs
+/// evidenced machine format. Word zero is the one `.notPresent` encoding;
+/// other bits beside a clear present/valid bit are foreign publication state,
+/// not removable authority. `space` is the half whose table the word belongs
 /// to when feature evidence is half-specific; omitting it decodes the union
 /// of the two halves and is for inspection, not a write decision.
 ///
@@ -851,7 +895,9 @@ public func decodePageTableEntry(
 /// page-table page; and each half of the address space holds only its own
 /// kind of mapping. Shadow-stack control-flow write authority counts as write
 /// authority for the backing-page role even though ordinary stores cannot use
-/// the mapping.
+/// the mapping. Such control-flow memory also has an exact owner: user control
+/// stacks only ordinary anonymous backing and kernel control stacks only
+/// kernel-data backing.
 public func pageTableEntryWriteAllowed(
   _ word: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
   space: PageTableSpace,
@@ -888,6 +934,15 @@ public func pageTableEntryWriteAllowed(
     guard !(leaf.writable && (leaf.userExecutable || leaf.kernelExecutable)) else { return false }
     guard let role = targetRole(leaf.physicalAddress, leaf.byteCount) else { return false }
     let activeFormat = format ?? .base(for: architecture)
+    // Control-flow memory has exact backing ownership as well as exact bits.
+    // A user control stack is private ordinary anonymous memory; a kernel
+    // control stack is kernel data. Guest RAM, immutable code, device memory
+    // and protected table/record frames never become mutable return state
+    // merely because the architectural control-flow encoding is otherwise
+    // shaped correctly.
+    if leaf.controlFlowWritable {
+      guard role == (user ? PageRole.anonymous : PageRole.kernelData) else { return false }
+    }
     // Nonzero aarch64 kernel POIndex and x64 supervisor protection-key values
     // are not alternate spellings of ordinary kernel memory. They are the
     // write-protection ownership key of the protected-data run. The exact

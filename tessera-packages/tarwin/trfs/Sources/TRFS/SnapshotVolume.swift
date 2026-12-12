@@ -1456,6 +1456,66 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     guard let (k, n) = inode(file, root), k == .file else { return nil }
     return n
   }
+
+  /// Sector-backed bytes live for `file` in `root`.
+  ///
+  /// TRFS backs every mapped file page with one whole 4 KiB sector, including
+  /// a partial final page and zero-page backing preallocated beyond EOF. The
+  /// answer is therefore the number of live page mappings times 4 KiB, never
+  /// the byte length rounded up: holes never backed and mappings removed by a
+  /// truncate barrier are absent, while canonical zero backing published for a
+  /// punch or zero range and clone-shared mappings still belong to each file
+  /// that names them. A reserved extent also belongs to the file although no
+  /// snapshot exposes its bytes, so its whole sectors are counted too; a clone
+  /// does not acquire that reservation. An indexed snapshot enumerates only
+  /// the adjacent live tag-3 entries. A chain snapshot applies the same
+  /// newest-mapping and truncate-barrier rule as cloning, with bounded rescans
+  /// rather than heap state. Nil is media or integrity damage, or a non-file
+  /// object. If a theoretical maximum-size file ever has more backing than a
+  /// byte count can represent, the answer saturates at `UInt64.max`; no
+  /// smaller answer is rounded.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
+  public func allocatedBytes(of file: UInt64, in root: TrfsSnapshot) -> UInt64? {
+    guard length(file, in: root) != nil, let mode = mode(root) else { return nil }
+    var backing: UInt64 = 0
+    switch mode {
+    case .tree(let tree):
+      let end = TrfsIndexKey(file, 4, 0)
+      var cursor = TrfsIndexKey(file, 3, 0)
+      scan: while true {
+        switch indexCeil(tree, cursor, before: end) {
+        case .failed: return nil
+        case .end: break scan
+        case .at(let o):
+          cursor = indexKey(o).successor
+          backing += 1
+        }
+      }
+    case .chain:
+      var reference = root
+      while reference != .empty {
+        guard record(reference) else { return nil }
+        let previous = unsafe TrfsSnapshot(p, 32)
+        if unsafe page[112] == 3 && p.word(8) == file {
+          let index = unsafe p.word(16)
+          guard let live = mappingIsLive(in: root, before: reference, file: file, index: index)
+          else { return nil }
+          if live { backing += 1 }
+        }
+        reference = previous
+      }
+    }
+    switch extent(of: file, in: root) {
+    case .damaged: return nil
+    case .absent: break
+    case .extent(let extent):
+      let sum = backing.addingReportingOverflow(extent.sectors)
+      backing = sum.overflow ? .max : sum.partialValue
+    }
+    let counted = backing.multipliedReportingOverflow(by: 4096)
+    return counted.overflow ? .max : counted.partialValue
+  }
+
   /// The volume-local kind of an object in one authenticated snapshot. The
   /// result is a fact used by kernel namespace enforcement, never a capability.
   public func kind(of id: UInt64, in root: TrfsSnapshot) -> TrfsNodeKind? {

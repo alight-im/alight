@@ -603,6 +603,7 @@ extension KernelScheduler {
         cluster: cluster, policy: policy, now: now,
         reschedule: { target in notify(target, from: cpu) })
     else {
+      leave(mask)
       return nil
     }
     unsafe record.pointee.runtimeCapsActive = policy.map {

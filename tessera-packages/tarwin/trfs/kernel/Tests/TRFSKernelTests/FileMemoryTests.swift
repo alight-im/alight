@@ -123,7 +123,7 @@ final class FileMemoryTests: XCTestCase {
       TarwinCall.nodeLookup, [root, at, UInt64(name.utf8.count), TarwinRights.same])
     if node.error != 0 {
       node = c.submit(
-        TarwinCall.nodeCreate, [root, at, UInt64(name.utf8.count), 0, 0, TarwinRights.same])
+        TarwinCall.nodeCreate, [root, at, UInt64(name.utf8.count), 0, 0, KernelFileSpace.nodeMaximumRights])
     }
     XCTAssertEqual(node.error, 0)
     let opened = c.submit(TarwinCall.fileOpen, [node.result0, mode])

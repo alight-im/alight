@@ -413,15 +413,25 @@ extension KernelFileContext: FileIoContext {
     case .success(let operand): found = operand
     }
     let view = found.view
-    let read =
+    let native: (Result<TrfsFileInfo, TrfsNamespaceError>, UInt64?)? =
       calls.machine.withMount(volume: view.volume, mount: view.mount) { mount in
-        mount.namespace.fileInfo(in: mount.volume, file: found.file)
-      } ?? serverFileInfo(found)
+        let answer = mount.namespace.fileInfo(in: mount.volume, file: found.file)
+        guard let snapshot = mount.volume.snapshot else { return (answer, nil) }
+        return (answer, mount.volume.allocatedBytes(of: found.file.object, in: snapshot))
+      }
+    let read = native?.0 ?? serverFileInfo(found)
     guard case .success(let info)? = read else {
       return read == nil ? .invalidHandle : .internalError
     }
+    let blockMask = UInt64(info.blockSize) &- 1
+    var allocated = (info.size &+ blockMask) & ~blockMask
+    if info.size > UInt64.max - blockMask { allocated = .max }
+    if let native {
+      guard let backed = native.1 else { return .internalError }
+      allocated = backed
+    }
     var record: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) = (
-      info.size, (info.size &+ UInt64(info.blockSize) &- 1) & ~(UInt64(info.blockSize) &- 1), 0,
+      info.size, allocated, 0,
       UInt64(info.blockSize) | UInt64(UInt32(truncatingIfNeeded: info.mode)) << 32, info.node,
       info.volume
     )

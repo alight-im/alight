@@ -6,12 +6,12 @@ import TarwinSyscall
 import XCTest
 
 final class FileContextTests: XCTestCase {
-  private let all = TarwinRights.same
+  private let all = KernelFileSpace.nodeMaximumRights
   private let ok = Completion(key: 0, kind: 0, error: 0, result0: 0, result1: 0)
 
   private func create(
     _ c: inout Caller, _ directory: UInt64, _ name: String, directory isDirectory: Bool = false,
-    options: UInt64 = 0, rights: UInt64 = TarwinRights.same
+    options: UInt64 = 0, rights: UInt64 = KernelFileSpace.nodeMaximumRights
   ) -> Completion {
     let at = c.put(name, at: 0)
     return c.submit(
@@ -163,6 +163,32 @@ final class FileContextTests: XCTestCase {
     let beforeBadWrite = host.diskDurableWrites
     XCTAssertNotEqual(c.submit(TarwinCall.fileWrite, [file.result0, 0, bad, 1]).error, 0)
     XCTAssertEqual(host.diskDurableWrites, beforeBadWrite)
+  }
+
+  func testNodeAndFileInfoReportExactSparseAllocation() {
+    var c = Caller(CallHost())
+    let node = create(&c, c.root(), "sparse")
+    let file = open(&c, node.result0, mode: 3)
+    XCTAssertEqual(file.error, 0)
+    XCTAssertEqual(write(&c, file.result0, [7], at: 8192).result0, 1)
+
+    let nodeInfo = c.submit(TarwinCall.nodeInfo, [node.result0, c.address(8192), 128])
+    XCTAssertEqual(nodeInfo.error, 0)
+    XCTAssertEqual(load(c, 8192 + 8, as: UInt64.self), 8193)
+    XCTAssertEqual(load(c, 8192 + 112, as: UInt64.self), 4096)
+    XCTAssertEqual(c.call(TarwinCall.fileInfo, [file.result0, c.address(8192)]).status, 0)
+    XCTAssertEqual(load(c, 8192 + 8, as: UInt64.self), 4096)
+
+    XCTAssertEqual(write(&c, file.result0, [8], at: 0).result0, 1)
+    XCTAssertEqual(c.call(TarwinCall.fileInfo, [file.result0, c.address(8192)]).status, 0)
+    XCTAssertEqual(load(c, 8192 + 8, as: UInt64.self), 8192)
+
+    XCTAssertEqual(c.submit(TarwinCall.fileResize, [file.result0, 4096]).error, 0)
+    XCTAssertEqual(c.call(TarwinCall.fileInfo, [file.result0, c.address(8192)]).status, 0)
+    XCTAssertEqual(load(c, 8192, as: UInt64.self), 4096)
+    XCTAssertEqual(
+      load(c, 8192 + 8, as: UInt64.self), 4096,
+      "truncate removes the distant mapping from live sparse allocation")
   }
 
   func testALargeScatterAppendIsOneTransactionAtTheEnd() {

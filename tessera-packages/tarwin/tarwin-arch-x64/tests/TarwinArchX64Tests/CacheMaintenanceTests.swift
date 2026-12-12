@@ -180,6 +180,24 @@ private func cacheFeatures(
   #expect(machine.events.isEmpty)
 }
 
+@Test func exactUnalignedProbeAddressesAndFenceRulesAreArchitectural() throws {
+  let features = try #require(cacheFeatures(clflushopt: true, clwb: true, cldemote: true))
+  let base = (UInt64(1) << 32) + 65
+  let range = try #require(
+    X64CacheMaintenanceRange(address: base, count: 254, la57: false, features: features))
+
+  #expect(range.lineCount == 4)
+  #expect(range.probeAddress(index: 0) == base)
+  #expect(range.probeAddress(index: 1) == base + 64)
+  #expect(range.probeAddress(index: 2) == base + 128)
+  #expect(range.probeAddress(index: 3) == base + 192)
+  #expect(range.probeAddress(index: 4) == nil)
+  #expect(!X64CacheMaintenanceInstruction.clflush.requiresCompletionFence)
+  #expect(X64CacheMaintenanceInstruction.clflushopt.requiresCompletionFence)
+  #expect(X64CacheMaintenanceInstruction.clwb.requiresCompletionFence)
+  #expect(X64CacheMaintenanceInstruction.cldemote.requiresCompletionFence)
+}
+
 @Test func cacheRangeValidationRunsAtScale() throws {
   let features = try #require(cacheFeatures())
   let clock = ContinuousClock()

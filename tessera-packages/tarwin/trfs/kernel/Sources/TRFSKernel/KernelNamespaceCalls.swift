@@ -319,6 +319,12 @@ extension KernelFileContext: NamespaceContext {
     let record = unsafe UnsafeMutableRawBufferPointer(rebasing: mount.bounce[0..<128])
     unsafe record.initializeMemory(as: UInt8.self, repeating: 0)
     let size = kind == .file ? mount.volume.length(base.view.object, in: snapshot) ?? 0 : 0
+    var allocated: UInt64 = 0
+    if kind == .file && words[2] > 112 {
+      guard let backed = mount.volume.allocatedBytes(of: base.view.object, in: snapshot)
+      else { return .failed(FileCode.ioFailed) }
+      allocated = backed
+    }
     unsafe record.storeBytes(of: UInt32(wireKind(kind)), toByteOffset: 0, as: UInt32.self)
     unsafe record.storeBytes(
       of: mount.namespace.protects(base.view.object) ? 1 : 0, toByteOffset: 4, as: UInt32.self)
@@ -329,7 +335,7 @@ extension KernelFileContext: NamespaceContext {
     // Every TRFS page is encrypted at rest (Tarwin section 20.3).
     unsafe record.storeBytes(of: 1 << 3, toByteOffset: 100, as: UInt32.self)
     unsafe record.storeBytes(of: 4096, toByteOffset: 104, as: UInt32.self)
-    unsafe record.storeBytes(of: (size &+ 4095) & ~4095, toByteOffset: 112, as: UInt64.self)
+    unsafe record.storeBytes(of: allocated, toByteOffset: 112, as: UInt64.self)
     let count = unsafe Int(min(words[2], 128))
     let bytes = unsafe UnsafeRawBufferPointer(rebasing: record[0..<count])
     guard unsafe count == 0 || calls.writeBytes(to: words[1], from: bytes) else {

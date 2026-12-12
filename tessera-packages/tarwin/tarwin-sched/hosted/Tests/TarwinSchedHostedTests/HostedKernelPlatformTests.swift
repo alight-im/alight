@@ -1,3 +1,4 @@
+import Foundation
 import TarwinArchHostedMachine
 import TarwinPower
 import TarwinSched
@@ -1158,6 +1159,122 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(remote.need?.action, DeepRemoteComparatorAction.none)
     XCTAssertEqual(deep.2.cpu, 0)
     XCTAssertEqual(fixture.timerLanes.schedulerBinding(on: 0), deep.2)
+  }
+
+  /// Boot composition also pins the deep-timer remote-call queues. A post
+  /// made while the owner is offline is not cancellation or corruption: once
+  /// that CPU is running, the retry observes the same pinned call, sends the
+  /// drain it still needs, and retires it only after the owner itself has
+  /// disarmed the architectural comparator and the lane's comparator belief.
+  func testHostedBootCompositionQuiescesDeepComparatorThroughRemoteCall() throws {
+    typealias Composition = HostedKernelSchedulerComposition<HostedKernelPlatformOwner>
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try XCTUnwrap(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, evacuationThreadsPerPass: 1,
+      features: [.max, .max], efficiency: [false, false],
+      clocks: UnsafePointer(fixture.clockStorage)))
+
+    XCTAssertFalse(composition.quiesceDeepTimerComparator(on: -1))
+    XCTAssertFalse(composition.quiesceDeepTimerComparator(on: machine.cpuCount))
+    var incomplete = KernelSchedulerEvacuation()
+    incomplete.scanIncomplete = true
+    guard
+      case .evacuationIncomplete = composition.quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
+        0, evacuation: incomplete)
+    else { return XCTFail("incomplete evacuation must stop before owner quiescence") }
+    // CPU0 is offline here. The machine's refusal is exact transport
+    // evidence, while the pinned operation remains queued for the later
+    // owner-local drain rather than being silently rearmed or forgotten.
+    XCTAssertFalse(composition.quiesceDeepTimerComparator(on: 0))
+    guard
+      case .quiescenceRefused = composition.quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
+        0, evacuation: KernelSchedulerEvacuation())
+    else { return XCTFail("an offline owner must stop before center withdrawal") }
+
+    let ready = HostedFlag()
+    let done = HostedFlag()
+    let target = try XCTUnwrap(machine.start(cpu: 0) {
+      machine.restoreInterrupts(0)
+      let counter = machine.counter()
+      guard let time = fixture.clockStorage.pointee.read(counter: counter) else {
+        XCTFail("the fixture clock must read the machine counter")
+        ready.set()
+        return
+      }
+      let programmed = HostedTestPlatform.programWake(
+        on: 0, schedulerWake: .atMonotonic(time.monotonic + 100_000_000), at: time)
+      guard case .programmed = programmed else {
+        XCTFail("the target scheduler wake must reach its deep lane")
+        ready.set()
+        return
+      }
+      ready.set()
+      while !done.isSet { machine.waitForInterrupt() }
+    })
+    defer {
+      done.set()
+      _ = machine.sendReschedule(to: 0)
+      target.join()
+    }
+
+    var waits = 0
+    while !ready.isSet, waits < 10_000 {
+      Thread.sleep(forTimeInterval: 0.0001)
+      waits += 1
+    }
+    XCTAssertTrue(ready.isSet)
+    let lane = try XCTUnwrap(fixture.timerLanes.lane(on: 0))
+    XCTAssertNotNil(lane.pointee.programmedComparator)
+
+    XCTAssertTrue(composition.quiesceDeepTimerComparator(on: 0))
+    XCTAssertNil(lane.pointee.programmedComparator)
+    // Retirement makes the same pinned call reusable; quiescence is an
+    // idempotent owner-local operation, not a one-shot generation token.
+    XCTAssertTrue(composition.quiesceDeepTimerComparator(on: 0))
+    XCTAssertNil(lane.pointee.programmedComparator)
+
+    // Rearm the lane on its owner before the composed sequence. The
+    // withdrawal evidence below can then be `.none` only because the
+    // sequence's own first stage really retired this second comparator;
+    // a withdrawal that skipped owner quiescence would carry a kick or
+    // reprogramming need instead.
+    let reprogrammed = HostedFlag()
+    XCTAssertEqual(
+      machine.remoteCall(on: [0], wait: true) { target in
+        guard target == 0 else { return }
+        let counter = machine.counter()
+        guard let time = fixture.clockStorage.pointee.read(counter: counter) else { return }
+        guard
+          case .programmed = HostedTestPlatform.programWake(
+            on: 0, schedulerWake: .atMonotonic(time.monotonic + 100_000_000), at: time)
+        else { return }
+        reprogrammed.set()
+      }, 1)
+    XCTAssertTrue(reprogrammed.isSet)
+    XCTAssertNotNil(lane.pointee.programmedComparator)
+
+    // The composition-level hotplug sequence carries that positive remote
+    // retirement into the center withdrawal. Running the controller on CPU1
+    // makes this the foreign form: CPU0's comparator has already been proven
+    // owner-quiesced, so the remote evidence must not ask for another kick.
+    let combined = try XCTUnwrap(machine.run(cpu: 1) {
+      composition.quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
+        0, evacuation: KernelSchedulerEvacuation())
+    })
+    guard case .withdrawn(let withdrawal) = combined else {
+      return XCTFail("positive quiescence must permit the center withdrawal")
+    }
+    guard case .remote(let remote) = withdrawal else {
+      return XCTFail("withdrawing CPU0 from CPU1 is the remote form")
+    }
+    XCTAssertTrue(remote.mutation)
+    XCTAssertEqual(remote.need?.action, DeepRemoteComparatorAction.none)
+    XCTAssertNil(fixture.timerLanes.schedulerBinding(on: 0))
+    let restored = try XCTUnwrap(machine.run(cpu: 1) {
+      composition.restoreOfflineDeepDeadline(0)
+    })
+    XCTAssertEqual(fixture.timerLanes.schedulerBinding(on: 0), restored)
   }
 
   /// The hosted machine's frequency topology is fixed when the scheduler is

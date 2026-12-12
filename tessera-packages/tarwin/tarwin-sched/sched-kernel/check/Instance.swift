@@ -28,6 +28,7 @@ struct CheckMachine: SchedulerMachine {
 @_extern(c, "check_deadline") func checkDeadline(_ set: Bool, _ deadline: UInt64) -> Bool
 @_extern(c, "check_switch") func checkSwitch(_ from: UInt64, _ to: UInt64, _ cpu: Int)
 @_extern(c, "check_reschedule") func checkReschedule(_ cpu: Int) -> Bool
+@_extern(c, "check_remote_call") func checkRemoteCall(_ cpu: Int) -> Bool
 @_extern(c, "check_pause") func checkPause()
 @_extern(c, "check_record") func checkRecord(_ thread: UInt64) -> UnsafeMutableRawPointer?
 @_extern(c, "check_reservation_validate") func checkReservationValidate(
@@ -50,6 +51,10 @@ enum CheckPlatform: KernelSchedulerPlatform {
   }
   static func switchThread(from: UInt64, to: UInt64, on cpu: Int) { checkSwitch(from, to, cpu) }
   static func sendReschedule(to cpu: Int) -> Bool { checkReschedule(cpu) }
+  static func sendRemoteCall(to cpu: Int) -> Bool { checkRemoteCall(cpu) }
+  static func quiesceDeepTimerComparatorOnOwner(_ cpu: Int) {
+    _ = checkDeadline(false, 0)
+  }
   static func spinHint() { checkPause() }
   static func waitForInterrupt() { checkPause() }
   // Invariant: The external boundary returns the address of the thread's
@@ -147,6 +152,38 @@ public func checkDeepSchedulerInterruptInstance(
   case .programmingRefused:
     seen &+= 16
   }
+  return seen
+}
+
+// Instantiate the pinned per-CPU remote-call queues a hotplug composition
+// uses for owner-local deep-comparator quiescence. The external send and
+// disarm hooks are compile-only stand-ins; what matters is that posting,
+// transport, retirement polling and owner interrupt dispatch are all
+// allocation-free freestanding code on every target.
+public func checkDeepTimerRemoteCallInstance(
+  _ queueMemory: UnsafeMutablePointer<KernelRemoteCallQueue>,
+  _ callMemory: UnsafeMutablePointer<KernelRemoteCall>, _ cpuCount: Int
+) -> UInt64 {
+  let queues = unsafe UnsafeMutableBufferPointer(start: queueMemory, count: cpuCount)
+  let calls = unsafe UnsafeMutableBufferPointer(start: callMemory, count: cpuCount)
+  guard cpuCount > 0,
+    let remoteCalls = unsafe KernelSchedulerDeepTimerRemoteCalls<CheckPlatform>(
+      initializingQueues: queues, quiesceCalls: calls)
+  else { return 0 }
+  var seen = UInt64(remoteCalls.cpuCount)
+  if remoteCalls.hasPendingCalls(on: 0) == false { seen &+= 1 }
+  if remoteCalls.postQuiescence(on: -1) == .unavailable { seen &+= 2 }
+  switch remoteCalls.postQuiescence(on: 0) {
+  case .queued(let interruptTarget):
+    seen &+= interruptTarget ? 4 : 8
+  case .busy:
+    seen &+= 16
+  case .unavailable:
+    seen &+= 32
+  }
+  if remoteCalls.sendQuiescenceInterrupt(on: 0) { seen &+= 64 }
+  if remoteCalls.quiesced(on: 0) { seen &+= 128 }
+  seen &+= UInt64(remoteCalls.interrupt(on: 0))
   return seen
 }
 

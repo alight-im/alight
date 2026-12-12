@@ -943,19 +943,18 @@ public final class MigrationNetworkDestinationConnection: @unchecked Sendable {
     }
   }
 
-#if os(Linux) && arch(x86_64)
-  /// Compose destination installation with the host's exact backing-object
-  /// set. This spelling keeps object dispatch, exact byte-count identity,
-  /// bounded whole-frame writes and zero coverage together rather than asking
-  /// every embedder to reconstruct those rules as closures. Memory and
-  /// stopped-state installation remain machine-specific because they must
+  /// Compose destination installation with the host-independent exact
+  /// backing-object set. This spelling keeps object dispatch, exact byte-count
+  /// identity, bounded whole-frame writes and zero coverage together rather
+  /// than asking every embedder to reconstruct those rules as closures. Memory
+  /// and stopped-state installation remain machine-specific because they must
   /// target the not-yet-run destination machine itself.
   public convenience init?(
     endpoint: MigrationConfidentialDestinationEndpoint,
     stream: MigrationNetworkStream,
     writeMemory: @escaping @Sendable (UInt64, [UInt8]) -> Bool,
     applyState: @escaping @Sendable (MigrationStateFrameContent) -> Bool,
-    storage: HostMigrationStorageSet,
+    storage: MigrationStorageBackingSet,
     outputCapacity: Int = migrationNetworkDefaultOutputCapacity
   ) {
     self.init(
@@ -971,7 +970,6 @@ public final class MigrationNetworkDestinationConnection: @unchecked Sendable {
       },
       outputCapacity: outputCapacity)
   }
-#endif
 
   deinit { close() }
 

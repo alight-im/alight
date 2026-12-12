@@ -24,7 +24,7 @@ private func nanoseconds() -> UInt64 {
 final class ServerVolumeCallTests: XCTestCase {
   private func create(
     _ c: inout Caller, _ directory: UInt64, _ name: String, directory isDirectory: Bool = false,
-    options: UInt64 = 0, rights: UInt64 = TarwinRights.same
+    options: UInt64 = 0, rights: UInt64 = KernelFileSpace.nodeMaximumRights
   ) -> Completion {
     let at = c.put(name, at: 0)
     return c.submit(
@@ -342,7 +342,7 @@ final class ServerVolumeCallTests: XCTestCase {
     let before = server.seen.count
     let name = c.put("note", at: 0)
     XCTAssertEqual(
-      refusal(&c, TarwinCall.nodeCreate, [narrow.result0, name, 4, 0, 0, TarwinRights.same]),
+      refusal(&c, TarwinCall.nodeCreate, [narrow.result0, name, 4, 0, 0, KernelFileSpace.nodeMaximumRights]),
       denied, "no Create")
     XCTAssertEqual(
       refusal(&c, TarwinCall.nodeDelete, [narrow.result0, name, 4, 0]), denied, "no Delete")
@@ -599,11 +599,11 @@ final class ServerVolumeCallTests: XCTestCase {
     // refused with the out-of-range bits.
     let bad = c.put("bad", at: 0)
     XCTAssertEqual(
-      refusal(&c, TarwinCall.nodeCreate, [root, bad, 3, 2, 0, TarwinRights.same]), syscallStatus(1, 1))
+      refusal(&c, TarwinCall.nodeCreate, [root, bad, 3, 2, 0, KernelFileSpace.nodeMaximumRights]), syscallStatus(1, 1))
     XCTAssertEqual(
-      refusal(&c, TarwinCall.nodeCreate, [root, bad, 3, 0, 4, TarwinRights.same]), syscallStatus(1, 1))
+      refusal(&c, TarwinCall.nodeCreate, [root, bad, 3, 0, 4, KernelFileSpace.nodeMaximumRights]), syscallStatus(1, 1))
     XCTAssertEqual(
-      refusal(&c, TarwinCall.nodeCreate, [root, bad, 3, 0, 3, TarwinRights.same]), syscallStatus(1, 1))
+      refusal(&c, TarwinCall.nodeCreate, [root, bad, 3, 0, 3, KernelFileSpace.nodeMaximumRights]), syscallStatus(1, 1))
     XCTAssertNil(server.node("bad"))
     let at = c.put("note", at: 0)
     XCTAssertEqual(refusal(&c, TarwinCall.nodeDelete, [root, at, 4, 4]), syscallStatus(1, 1))

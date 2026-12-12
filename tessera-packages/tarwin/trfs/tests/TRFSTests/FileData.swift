@@ -263,6 +263,69 @@ final class FileDataTests: XCTestCase {
       volume: &v, file: file, offset: 0, length: 0, options: 0, mergePage: merge))
   }
 
+  /// `allocated` is exact sparse backing evidence: whole sectors behind live
+  /// mappings, never the logical length merely rounded up. The indexed and
+  /// chain forms of one history agree across overwrite, truncation,
+  /// preallocation beyond EOF and clone sharing.
+  func testAllocatedBytesCountOnlyLiveSparseBackingInIndexAndChain() throws {
+    for chain in [false, true] {
+      let disk = DataDisk()
+      var v = volume(disk)
+      v.chainOnly = chain
+      let file = try XCTUnwrap(v.create(1, name: [112], kind: .file))
+      XCTAssertEqual(v.allocatedBytes(of: file, in: try XCTUnwrap(v.snapshot)), 0)
+
+      XCTAssertTrue(Data(repeating: 1, count: 100).withUnsafeBytes {
+        TrfsFileData.write(volume: &v, file: file, offset: 0, bytes: $0, mergePage: merge) == 100
+      })
+      XCTAssertEqual(v.allocatedBytes(of: file, in: try XCTUnwrap(v.snapshot)), 4096)
+      XCTAssertTrue(Data(repeating: 3, count: 20).withUnsafeBytes {
+        TrfsFileData.write(volume: &v, file: file, offset: 8192, bytes: $0, mergePage: merge) == 20
+      })
+      XCTAssertEqual(v.allocatedBytes(of: file, in: try XCTUnwrap(v.snapshot)), 8192)
+      XCTAssertTrue(Data(repeating: 2, count: 4096).withUnsafeBytes {
+        TrfsFileData.write(volume: &v, file: file, offset: 0, bytes: $0, mergePage: merge) == 4096
+      })
+      XCTAssertEqual(
+        v.allocatedBytes(of: file, in: try XCTUnwrap(v.snapshot)), 8192,
+        "overwriting a page replaces rather than adds live backing")
+
+      switch v.resize(file, to: 5000, limit: 5000, isUnmapped: { _ in true }) {
+      case .ok: break
+      default: return XCTFail("truncate failed")
+      }
+      XCTAssertEqual(v.allocatedBytes(of: file, in: try XCTUnwrap(v.snapshot)), 4096)
+      switch v.resize(file, to: 8192, limit: 8192, isUnmapped: { _ in true }) {
+      case .ok: break
+      default: return XCTFail("regrow failed")
+      }
+      XCTAssertEqual(
+        v.allocatedBytes(of: file, in: try XCTUnwrap(v.snapshot)), 4096,
+        "a truncate barrier does not regain the mapping it removed")
+
+      XCTAssertTrue(TrfsFileData.allocate(
+        volume: &v, file: file, offset: 4096, length: 8192, options: 0, mergePage: merge))
+      XCTAssertEqual(
+        v.allocatedBytes(of: file, in: try XCTUnwrap(v.snapshot)), 12_288,
+        "preallocated holes have canonical zero backing even beyond EOF")
+      XCTAssertEqual(v.length(file, in: try XCTUnwrap(v.snapshot)), 8192)
+
+      let destination = try XCTUnwrap(v.create(1, name: [113], kind: .file))
+      XCTAssertTrue(v.cloneFile(destination, from: file))
+      XCTAssertEqual(
+        v.allocatedBytes(of: destination, in: try XCTUnwrap(v.snapshot)), 12_288,
+        "a clone names the same live page backing")
+      XCTAssertNotNil(v.reserveExtent(destination, sectors: 2))
+      XCTAssertEqual(
+        v.allocatedBytes(of: destination, in: try XCTUnwrap(v.snapshot)), 20_480,
+        "a reserved extent belongs to its file even though its bytes are outside snapshots")
+      XCTAssertEqual(
+        v.allocatedBytes(of: file, in: try XCTUnwrap(v.snapshot)), 12_288,
+        "the reservation is not shared back to the clone source")
+      XCTAssertEqual(v.allocatedBytes(of: 1, in: try XCTUnwrap(v.snapshot)), nil)
+    }
+  }
+
   func testPreallocatePublishesZeroPagesWithoutMovingEndOfFile() throws {
     let disk = DataDisk()
     var v = volume(disk)
@@ -389,6 +452,9 @@ final class FileDataTests: XCTestCase {
     })
     let published = try XCTUnwrap(v.snapshot)
     XCTAssertEqual(v.length(file, in: published), UInt64.max)
+    XCTAssertEqual(
+      v.allocatedBytes(of: file, in: published), 4096,
+      "the maximum-size sparse file still has only its one live partial-page backing")
 
     var output = Data(repeating: 0xaa, count: 4095)
     XCTAssertTrue(output.withUnsafeMutableBytes {

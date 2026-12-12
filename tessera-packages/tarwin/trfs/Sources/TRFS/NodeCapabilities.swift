@@ -761,7 +761,10 @@ public struct TrfsNamespace {
           return true
         })
     else { return .failure(inputFailed ? .invalidArgument : mutationError(volumeIO)) }
-    if file.mode & TrfsOpenMode.sync != 0, !volumeIO.flush() { return .failure(.operationFailed) }
+    // OpenMode.Sync is already satisfied: TRFS acknowledges the transaction
+    // only after the pre-anchor flush and durable anchor publication. A
+    // second media flush cannot make the write more durable, and its failure
+    // must not falsely contradict the committed write.
     return .success(count)
   }
 

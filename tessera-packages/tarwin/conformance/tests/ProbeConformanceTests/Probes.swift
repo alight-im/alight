@@ -403,3 +403,85 @@ private func probeHitIs(_ actual: ProbeHitResult, _ expected: ProbeHitResult) ->
   #expect(imageAfterFailure == 0)
   #expect(mapCountAfterFailure == 0)
 }
+
+@Test func probePacketDecisionConversionIsExactAndFailsClosed() {
+  // Section 27.3: the packet filter's verdict is the whole of what the hook
+  // may do to the packet, and PR-093 makes one canonical conversion shared
+  // by every metered and unmetered site. An unarmed filter passes: the
+  // hook's absence is not a verdict.
+  #expect(probePacketDecision(forHit: .inactive) == .pass)
+  // An accepted verdict is exactly its named effect, operand included.
+  #expect(probePacketDecision(forHit: .completed(.pass)) == .pass)
+  #expect(probePacketDecision(forHit: .completed(.drop)) == .drop)
+  #expect(probePacketDecision(forHit: .completed(.redirect(77))) == .redirect(77))
+  #expect(probePacketDecision(forHit: .completed(.mark(9))) == .mark(9))
+  // Every failed hit is a drop, never a pass: wrong hook, malformed or
+  // hook-illegal verdict, over-cost execution and a verdict-less completion
+  // are all untrusted input at the filter boundary.
+  #expect(probePacketDecision(forHit: .wrongHook) == .drop)
+  #expect(probePacketDecision(forHit: .invalidVerdict) == .drop)
+  #expect(probePacketDecision(forHit: .budgetExceeded) == .drop)
+  #expect(probePacketDecision(forHit: .completed(.none)) == .drop)
+}
+
+@Test func probeEndpointDeliveryConversionDeliversOnlyPassAndFailsClosed() {
+  // The endpoint filter passes or drops (section 27.3): no other verdict is
+  // a delivery, and no failed hit delivers either.
+  #expect(probeEndpointDelivery(forHit: .inactive))
+  #expect(probeEndpointDelivery(forHit: .completed(.pass)))
+  #expect(!probeEndpointDelivery(forHit: .completed(.drop)))
+  #expect(!probeEndpointDelivery(forHit: .completed(.none)))
+  #expect(!probeEndpointDelivery(forHit: .completed(.redirect(3))))
+  #expect(!probeEndpointDelivery(forHit: .completed(.mark(1))))
+  #expect(!probeEndpointDelivery(forHit: .wrongHook))
+  #expect(!probeEndpointDelivery(forHit: .invalidVerdict))
+  #expect(!probeEndpointDelivery(forHit: .budgetExceeded))
+}
+
+@Test func probeNativeVerdictWireEncodingIsExact() {
+  // The compiled probe answers one machine word: the verdict kind in bits
+  // 0-7 and its operand in bits 8-63. `none`, `pass` and `drop` carry no
+  // operand, so a nonzero payload with their kind is not a verdict at all.
+  #expect(ProbeNativeVerdict.decode(0) != nil)
+  #expect(ProbeNativeVerdict.decode(1) != nil)
+  #expect(ProbeNativeVerdict.decode(2) != nil)
+  #expect(ProbeNativeVerdict.decode(0 | (1 << 8)) == nil)
+  #expect(ProbeNativeVerdict.decode(1 | (1 << 8)) == nil)
+  #expect(ProbeNativeVerdict.decode(2 | (5 << 8)) == nil)
+  // Unknown kind bytes are never a verdict, however small.
+  #expect(ProbeNativeVerdict.decode(5) == nil)
+  #expect(ProbeNativeVerdict.decode(255) == nil)
+  // Redirect and mark operands occupy the full 56 payload bits exactly.
+  #expect(ProbeNativeVerdict.decode((77 << 8) | 3) != nil)
+  #expect(ProbeNativeVerdict.decode((9 << 8) | 4) != nil)
+  if case .redirect(let endpoint)? = ProbeNativeVerdict.decode((77 << 8) | 3) {
+    #expect(endpoint == 77)
+  } else {
+    #expect(Bool(false), "redirect operand did not survive decoding")
+  }
+  if case .mark(let mark)? = ProbeNativeVerdict.decode((9 << 8) | 4) {
+    #expect(mark == 9)
+  } else {
+    #expect(Bool(false), "mark operand did not survive decoding")
+  }
+  // Encoding round-trips every representable verdict, and an operand at or
+  // beyond the 56-bit limit is unencodable rather than truncated.
+  #expect(ProbeNativeVerdict.encode(.none) == 0)
+  #expect(ProbeNativeVerdict.encode(.pass) == 1)
+  #expect(ProbeNativeVerdict.encode(.drop) == 2)
+  #expect(ProbeNativeVerdict.encode(.redirect(ProbeNativeVerdict.operandLimit - 1)) != nil)
+  #expect(ProbeNativeVerdict.encode(.redirect(ProbeNativeVerdict.operandLimit)) == nil)
+  #expect(ProbeNativeVerdict.encode(.mark(ProbeNativeVerdict.operandLimit)) == nil)
+  if let word = ProbeNativeVerdict.encode(.redirect(12345)),
+    case .redirect(let endpoint)? = ProbeNativeVerdict.decode(word) {
+    #expect(endpoint == 12345)
+  } else {
+    #expect(Bool(false), "redirect encoding did not round-trip")
+  }
+  if let word = ProbeNativeVerdict.encode(.mark(54321)),
+    case .mark(let mark)? = ProbeNativeVerdict.decode(word) {
+    #expect(mark == 54321)
+  } else {
+    #expect(Bool(false), "mark encoding did not round-trip")
+  }
+}

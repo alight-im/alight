@@ -1,3 +1,4 @@
+import KCore
 import TarwinArchHostedMachine
 import TarwinSched
 import TarwinSchedKernel
@@ -8,6 +9,21 @@ import TarwinTime
 /// operation: only the lane owner may write its architectural comparator,
 /// while a foreign CPU receives exact owner-kick evidence.
 public typealias HostedKernelSchedulerDeepWithdrawal = KernelSchedulerDeepDeadlineWithdrawal
+
+/// The exact gate at which a quiesce-then-withdraw hotplug sequence stopped.
+/// `.evacuationIncomplete` means the caller's proof still names residents,
+/// timers or an incomplete scan, so the owner comparator was not touched.
+/// `.quiescenceRefused` means there is no positive owner-local comparator
+/// retirement evidence, so withdrawal was not attempted. `.withdrawalUnavailable`
+/// means quiescence retired but the CPU, registration identity or lane evidence
+/// refused the center mutation. Only `.withdrawn` carries center withdrawal
+/// evidence.
+public enum HostedKernelEvacuatedDeepWithdrawalOutcome {
+  case evacuationIncomplete
+  case quiescenceRefused
+  case withdrawalUnavailable
+  case withdrawn(HostedKernelSchedulerDeepWithdrawal)
+}
 
 /// The pinned bytes of one composed scheduler. This non-generic owner is
 /// what an idle CPU closure retains: the composition's generic owner type is
@@ -39,6 +55,81 @@ private final class PinnedEvacuationScanStorage: @unchecked Sendable {
   deinit {
     threads.baseAddress?.deinitialize(count: threads.count)
     threads.deallocate()
+  }
+}
+
+/// The pinned queue, call and dispatcher storage of the scheduler's
+/// deep-comparator remote quiescence mechanism. Unlike the probe and target
+/// boot compositions, hosted construction uses the host allocator; the
+/// ownership contract is unchanged. Every object is initialized exactly once
+/// before a CPU can post through it, and this owner releases it only when no
+/// virtual CPU can use the composition again.
+private final class PinnedDeepTimerRemoteCallStorage: @unchecked Sendable {
+  private let queues: UnsafeMutableBufferPointer<KernelRemoteCallQueue>
+  private let quiesceCalls: UnsafeMutableBufferPointer<KernelRemoteCall>
+  private let postQuiescenceBody: (Int) -> KernelSchedulerDeepTimerQuiescencePost
+  private let hasPendingCallsBody: (Int) -> Bool?
+  private let quiescedBody: (Int) -> Bool
+  private let interruptBody: (Int) -> Void
+  private let deinitializeBody: () -> Void
+
+  init?<Platform: KernelSchedulerPlatform>(cpuCount: Int, platform: Platform.Type) {
+    guard cpuCount > 0 else { return nil }
+    let queues = UnsafeMutableBufferPointer<KernelRemoteCallQueue>.allocate(capacity: cpuCount)
+    let quiesceCalls = UnsafeMutableBufferPointer<KernelRemoteCall>.allocate(capacity: cpuCount)
+    let remoteCalls = UnsafeMutablePointer<KernelSchedulerDeepTimerRemoteCalls<Platform>>.allocate(
+      capacity: 1)
+    guard
+      let composed = unsafe KernelSchedulerDeepTimerRemoteCalls<Platform>(
+        initializingQueues: queues, quiesceCalls: quiesceCalls)
+    else {
+      queues.deallocate()
+      quiesceCalls.deallocate()
+      remoteCalls.deallocate()
+      return nil
+    }
+    unsafe remoteCalls.initialize(to: consume composed)
+    self.queues = queues
+    self.quiesceCalls = quiesceCalls
+    // These closures intentionally capture the typed storage pointer rather
+    // than `self`: the non-generic owner is what crosses the hosted remote
+    // closure boundary, while the typed object remains pinned exactly as the
+    // kernel remote-call contract requires.
+    self.postQuiescenceBody = { cpu in
+      unsafe remoteCalls.pointee.postQuiescence(on: cpu)
+    }
+    self.hasPendingCallsBody = { cpu in
+      unsafe remoteCalls.pointee.hasPendingCalls(on: cpu)
+    }
+    self.quiescedBody = { cpu in
+      unsafe remoteCalls.pointee.quiesced(on: cpu)
+    }
+    self.interruptBody = { cpu in
+      _ = unsafe remoteCalls.pointee.interrupt(on: cpu)
+    }
+    self.deinitializeBody = {
+      unsafe remoteCalls.deinitialize(count: 1)
+      unsafe remoteCalls.deallocate()
+    }
+  }
+
+  func postQuiescence(on cpu: Int) -> KernelSchedulerDeepTimerQuiescencePost {
+    postQuiescenceBody(cpu)
+  }
+
+  func hasPendingCalls(on cpu: Int) -> Bool? { hasPendingCallsBody(cpu) }
+
+  func quiesced(on cpu: Int) -> Bool { quiescedBody(cpu) }
+
+  /// Drain the pinned object on the machine-selected owner CPU.
+  func interrupt(on cpu: Int) { interruptBody(cpu) }
+
+  deinit {
+    deinitializeBody()
+    queues.deinitialize()
+    queues.deallocate()
+    quiesceCalls.deinitialize()
+    quiesceCalls.deallocate()
   }
 }
 
@@ -115,6 +206,9 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   private let storage: PinnedKernelSchedulerStorage
   /// The pinned scan memory backing `evacuateOffline`.
   private let evacuationScanStorage: PinnedEvacuationScanStorage
+  /// The pinned deep-comparator quiescence queues backing
+  /// `quiesceDeepTimerComparator(on:)`.
+  private let deepTimerRemoteCalls: PinnedDeepTimerRemoteCallStorage
 
   /// The entry address secondary CPUs are started at. It names the
   /// composition's pinned kernel memory, as the trampoline's physical
@@ -174,7 +268,9 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     }
     guard let scheduler = composed,
       let perCPUBlocks = HostedKernelPerCPUBlocks(cpuCount: machine.cpuCount),
-      let entryKeys = HostedKernelEntryKeySource(machine: machine)
+      let entryKeys = HostedKernelEntryKeySource(machine: machine),
+      let deepTimerRemoteCalls = PinnedDeepTimerRemoteCallStorage(
+        cpuCount: machine.cpuCount, platform: Platform.self)
     else { return nil }
     let entryRunner = HostedKernelEntryRunner(blocks: perCPUBlocks, keys: entryKeys)
     let idleContext = HostedKernelIdleContext(scheduler: scheduler, storage: storage)
@@ -219,6 +315,7 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     idleWakeAlarm = HostedKernelIdleWakeAlarm(machine: machine)
     self.storage = storage
     self.evacuationScanStorage = PinnedEvacuationScanStorage(count: evacuationThreadsPerPass)
+    self.deepTimerRemoteCalls = deepTimerRemoteCalls
     self.secondaryEntryAddress = entry
     self.rendezvous = rendezvous
     self.perCPUBlocks = perCPUBlocks
@@ -263,13 +360,96 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     scheduler.evacuateOffline(cpu, threads: evacuationScanStorage.threads)
   }
 
+  /// Ask an evacuated processor to disarm its own deep deadline comparator
+  /// and return only with exact retirement evidence. The pinned remote call
+  /// preserves section 18.3 ownership even though the hosted machine's
+  /// transport is a closure-bearing remote call: posting allocates nothing,
+  /// the target drains the pinned queue on itself, and its release/retire
+  /// edge publishes both the architectural disarm and the lane comparator
+  /// belief before this operation answers. False means the CPU is absent,
+  /// the machine skipped the target, or an already in-flight operation did
+  /// not retire inside a bounded twenty-millisecond machine-counter wait;
+  /// the hotplug controller must not withdraw the center registration on any
+  /// of those outcomes.
+  ///
+  /// Repeating the operation is idempotent. A `.busy` post is not failure by
+  /// itself: when the pinned call is still queued this operation sends the
+  /// drain the earlier poster owes, and when it has already been detached
+  /// the bounded wait is the exact completion wait the remote-call contract
+  /// requires.
+  public func quiesceDeepTimerComparator(on cpu: Int) -> Bool {
+    guard cpu >= 0, cpu < scheduler.cpuCount else { return false }
+    let posted = deepTimerRemoteCalls.postQuiescence(on: cpu)
+    let sendDrain: Bool
+    switch posted {
+    case .unavailable:
+      return false
+    case .queued:
+      // The hosted machine has no raw remote-call vector operation below its
+      // closure transport. Send that transport for every accepted queue post;
+      // a post that joined behind another caller may otherwise depend on a
+      // sender whose machine delivery already failed. A redundant drain of
+      // the same dedicated queue is empty and harmless, while a missing drain
+      // is lost hotplug evidence.
+      sendDrain = true
+    case .busy:
+      sendDrain = deepTimerRemoteCalls.hasPendingCalls(on: cpu) == true
+    }
+
+    let machine = Owner.machine
+    let pinnedRemoteCalls = deepTimerRemoteCalls
+    if sendDrain {
+      let accepted = machine.remoteCall(on: [cpu], wait: true) { target in
+        pinnedRemoteCalls.interrupt(on: target)
+      }
+      guard accepted == 1 else { return false }
+    }
+    if deepTimerRemoteCalls.quiesced(on: cpu) { return true }
+
+    // `.busy` with an already detached queue means the owner is executing
+    // the bounded disarm now. Wait for its retirement rather than posting a
+    // duplicate. The machine counter is the same clock the hotplug path uses
+    // for its other bounded waits; twenty milliseconds is hotplug policy,
+    // never timer semantics.
+    let start = machine.counter()
+    let budget = max(machine.counterFrequency / 50, 1)
+    while !deepTimerRemoteCalls.quiesced(on: cpu) {
+      guard machine.counter() &- start < budget else { return false }
+      hostedSpinPause()
+    }
+    return true
+  }
+
+  /// Run the complete owner-quiescence and center-withdrawal ordering for a
+  /// processor whose evacuation report is already empty. This is the hotplug
+  /// sequence section 17.2 requires when the controller is not the outgoing
+  /// owner: positive owner-local comparator retirement first, deadline-center
+  /// withdrawal second. The two operations remain separate underneath so the
+  /// scheduler lock is never held across the remote wait; this method is the
+  /// composition's evidence-preserving ordering, not a larger critical
+  /// section.
+  public func quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation
+  ) -> HostedKernelEvacuatedDeepWithdrawalOutcome {
+    guard kernelSchedulerEvacuationEmptiedProcessor(evacuation) else {
+      return .evacuationIncomplete
+    }
+    guard quiesceDeepTimerComparator(on: cpu) else { return .quiescenceRefused }
+    guard let withdrawal = withdrawEvacuatedOfflineDeepDeadline(cpu, evacuation: evacuation)
+    else { return .withdrawalUnavailable }
+    return .withdrawn(withdrawal)
+  }
+
   /// Withdraw the deep scheduler registration of a processor after a bounded
   /// evacuation pass has proved it empty. When this operation executes on the
   /// outgoing processor itself the owner form repairs that processor's
   /// comparator before returning; otherwise the foreign form cannot touch the
   /// absent owner's hardware and instead carries the exact kick evidence
   /// sampled with the removal. Nil means the owner has no deep lane
-  /// composition or the CPU or key identity is invalid.
+  /// composition or the CPU or key identity is invalid. This is the primitive
+  /// withdrawal for a caller that already carries positive owner-quiescence
+  /// evidence; the ordinary foreign hotplug sequence is
+  /// `quiesceAndWithdrawEvacuatedOfflineDeepDeadline`.
   public func withdrawEvacuatedOfflineDeepDeadline(
     _ cpu: Int, evacuation: KernelSchedulerEvacuation
   ) -> HostedKernelSchedulerDeepWithdrawal? {

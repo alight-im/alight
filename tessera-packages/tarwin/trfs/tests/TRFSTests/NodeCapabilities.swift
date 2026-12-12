@@ -243,10 +243,14 @@ final class NodeCapabilityTests: XCTestCase {
       in: &volume, node: node, mode: TrfsOpenMode.read | TrfsOpenMode.write | TrfsOpenMode.sync
     ) { _ in true }.get()
     let payload = Array("abcdef".utf8)
+    let flushesBeforeWrite = disk.flushCount
     let written = payload.withUnsafeBytes {
       try! namespace.writeFile(in: &volume, file: file, offset: 0, bytes: $0, mergePage: merge, limit: .max).get()
     }
     XCTAssertEqual(written, payload.count)
+    XCTAssertEqual(
+      disk.flushCount, flushesBeforeWrite + 2,
+      "Sync adds no third flush to the transaction flush plus this media's durable-write flush")
     XCTAssertNil(namespace.delete(in: &volume, directory: base, name: bytes("data")))
     XCTAssertEqual(
       namespace.lookup(in: volume, base: base, path: bytes("data"), storage: walk, rights: .max),

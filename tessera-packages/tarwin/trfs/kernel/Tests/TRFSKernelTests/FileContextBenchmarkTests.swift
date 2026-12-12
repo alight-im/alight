@@ -23,12 +23,12 @@ final class FileContextBenchmarkTests: XCTestCase {
     for index in 0..<others {
       let name = c.put("other-\(index)", at: 0)
       let made = c.submit(
-        TarwinCall.nodeCreate, [root, name, UInt64("other-\(index)".utf8.count), 0, 0, .max])
+        TarwinCall.nodeCreate, [root, name, UInt64("other-\(index)".utf8.count), 0, 0, KernelFileSpace.nodeMaximumRights])
       XCTAssertEqual(made.error, 0)
       XCTAssertEqual(c.submit(TarwinCall.fileOpen, [made.result0, 3]).error, 0)
     }
     let name = c.put("target", at: 0)
-    XCTAssertEqual(c.submit(TarwinCall.nodeCreate, [root, name, 6, 0, 0, .max]).error, 0)
+    XCTAssertEqual(c.submit(TarwinCall.nodeCreate, [root, name, 6, 0, 0, KernelFileSpace.nodeMaximumRights]).error, 0)
     let list = c.put(words([c.address(4096), 4096]), at: 2048)
     var failures = 0
     var start = Date()

@@ -51,6 +51,23 @@ private func allowed(
     targetRole: { _, _ in role }, format: format)
 }
 
+/// The exact final-level aarch64 GCS leaf constructors of the guarded
+/// permission-indirection layout. In the 52-bit descriptor format the high
+/// output bits occupy descriptor bits [9:8]; in the 48-bit format those
+/// positions are the fixed inner-shareable encoding.
+private func armGCS(address: UInt64, user: Bool, lpa2: Bool = false) -> UInt64 {
+  let output: UInt64
+  if lpa2 {
+    output = (address & ((UInt64(1) << 50) - 1)) | ((address >> 50) << 8)
+  } else {
+    output = address | (UInt64(3) << 8)
+  }
+  return output | 3 | (UInt64(1) << 10) | (UInt64(1) << 54)
+    | (user
+      ? (UInt64(1) << 11) | (UInt64(1) << 51) | (UInt64(1) << 53)
+      : UInt64(1) << 6)
+}
+
 /// The 52-bit aarch64 descriptor form of the test entry builder: output bits
 /// [49:14] remain in place and output bits [51:50] occupy descriptor bits
 /// [9:8]. These tests use small attribute encodings, so moving the high output
@@ -101,6 +118,56 @@ final class PageTableEntryValidationTests: XCTestCase {
       XCTAssertTrue(allowed(0, architecture, space: .user, role: nil))
       XCTAssertTrue(allowed(0, architecture, depth: 2, space: .kernel, role: nil))
     }
+  }
+
+  func testNotPresentPublicationIsExactlyZeroOnEveryArchitecture() {
+    // Zero is the one removal word. Hardware may architecturally ignore other
+    // bits while the present/valid bit is clear, but no Tarwin constructor or
+    // break-before-make step publishes them: backing ownership lives in memory
+    // metadata, not as unvalidated noise in protected page-table storage.
+    let aarch64NonzeroInvalid = UInt64(1) << 10
+    let x64NonzeroInvalid = UInt64(1) << 63
+    let rv64NonzeroInvalid = UInt64(1) << 8
+    let rv64ExtendedInvalid = UInt64(1) << 59
+    let rv64Extended = ProtectedPageTableFormat.rv64(sv57: false, extendedSoftwareBits: true)
+
+    for depth in UInt8(0)...UInt8(3) {
+      XCTAssertTrue(allowed(0, .aarch64, depth: depth, space: .user, role: nil))
+      XCTAssertFalse(
+        allowed(aarch64NonzeroInvalid, .aarch64, depth: depth, space: .user, role: nil))
+      XCTAssertTrue(allowed(0, .x64, depth: depth, space: .kernel, role: nil))
+      XCTAssertFalse(
+        allowed(x64NonzeroInvalid, .x64, depth: depth, space: .kernel, role: nil))
+      XCTAssertTrue(allowed(0, .rv64, depth: depth, space: .user, role: nil))
+      XCTAssertFalse(
+        allowed(rv64NonzeroInvalid, .rv64, depth: depth, space: .user, role: nil))
+      XCTAssertFalse(
+        allowed(
+          rv64NonzeroInvalid, .rv64, depth: depth, space: .user, role: nil,
+          format: rv64Extended))
+      XCTAssertFalse(
+        allowed(
+          rv64ExtendedInvalid, .rv64, depth: depth, space: .user, role: nil,
+          format: rv64Extended))
+    }
+
+    XCTAssertEqual(
+      decodePageTableEntry(0, architecture: .aarch64, depthFromLeaf: 0, space: .user),
+      .notPresent)
+    XCTAssertNil(
+      decodePageTableEntry(
+        aarch64NonzeroInvalid, architecture: .aarch64, depthFromLeaf: 0, space: .user))
+    XCTAssertEqual(
+      decodePageTableEntry(0, architecture: .x64, depthFromLeaf: 0, space: .kernel),
+      .notPresent)
+    XCTAssertNil(
+      decodePageTableEntry(
+        x64NonzeroInvalid, architecture: .x64, depthFromLeaf: 0, space: .kernel))
+    XCTAssertEqual(
+      decodePageTableEntry(0, architecture: .rv64, depthFromLeaf: 0),
+      .notPresent)
+    XCTAssertNil(
+      decodePageTableEntry(rv64NonzeroInvalid, architecture: .rv64, depthFromLeaf: 0))
   }
 
   func testWritableExecutableIsRefusedWhateverTheRole() {
@@ -789,14 +856,28 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertTrue(allowed(writableClean, .aarch64, space: .user, role: .anonymous))
     XCTAssertFalse(allowed(writableClean, .aarch64, space: .user, role: .signedImageCode))
 
-    // The same scattered bits are a permission index under Tarwin's guarded
-    // layout. Here a direct read-only data shape is index 13, user read-write.
+    // Under the guarded layout bit 7 is outside the permission index but
+    // remains exact software ownership rather than noise.
+    // The scattered index bits of a direct read-only data shape decode as
+    // index 13, but that publication is valid only once the read-only marker
+    // is removed; with the marker it is foreign writable state, while adding
+    // DBM and keeping the marker is the exact sealed index-15 shape.
     let directReadOnly = arm(address: page, userAccess: true, readOnly: true)
+    let guardedReadWrite = directReadOnly & ~(UInt64(1) << 7)
+    let guardedReadOnly = directReadOnly | (UInt64(1) << 51)
     XCTAssertTrue(allowed(directReadOnly, .aarch64, space: .user, role: .signedImageCode))
-    XCTAssertTrue(
-      allowed(directReadOnly, .aarch64, space: .user, role: .anonymous, format: guarded))
     XCTAssertFalse(
-      allowed(directReadOnly, .aarch64, space: .user, role: .signedImageCode, format: guarded))
+      allowed(directReadOnly, .aarch64, space: .user, role: .anonymous, format: guarded))
+    XCTAssertTrue(
+      allowed(guardedReadWrite, .aarch64, space: .user, role: .anonymous, format: guarded))
+    XCTAssertFalse(
+      allowed(guardedReadWrite, .aarch64, space: .user, role: .signedImageCode, format: guarded))
+    XCTAssertTrue(
+      allowed(guardedReadOnly, .aarch64, space: .user, role: .signedImageCode, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        guardedReadOnly & ~(UInt64(1) << 7), .aarch64, space: .user,
+        role: .signedImageCode, format: guarded))
 
     // Index 14 is a user guarded-control-stack leaf: control-flow write
     // authority, no execution. Index 9 is the same authority in the kernel
@@ -811,6 +892,21 @@ final class PageTableEntryValidationTests: XCTestCase {
       allowed(kernelGCS, .aarch64, space: .kernel, role: .kernelData, format: guarded))
     XCTAssertFalse(
       allowed(kernelGCS, .aarch64, space: .kernel, role: .signedImageCode, format: guarded))
+
+    // Kernel indices have the same marker split: read-only index 10 carries
+    // the constructor/sealing bit, while writable index 12 does not.
+    let kernelReadOnly =
+      (arm(address: page, readOnly: true) & ~(UInt64(1) << 53)) | (UInt64(1) << 51)
+    XCTAssertTrue(
+      allowed(kernelReadOnly, .aarch64, space: .kernel, role: .kernelData, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        kernelReadOnly & ~(UInt64(1) << 7), .aarch64, space: .kernel,
+        role: .kernelData, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        arm(address: page) | (UInt64(1) << 7), .aarch64, space: .kernel,
+        role: .kernelData, format: guarded))
   }
 
   func testAarch64DirectDirtyTrackingIsExactUserDataOwnership() {
@@ -993,6 +1089,133 @@ final class PageTableEntryValidationTests: XCTestCase {
       allowed(
         rvKernelShadow | (UInt64(1) << 59), .rv64, space: .kernel,
         role: .kernelData, format: extended))
+
+    // Control-flow backing ownership is exact on every architecture. The
+    // architectural encoding alone cannot turn guest RAM, immutable code or
+    // the wrong privilege owner's memory into mutable return state.
+    XCTAssertFalse(allowed(x64Shadow, .x64, space: .kernel, role: .guestRam))
+    XCTAssertFalse(allowed(x64UserShadow, .x64, space: .user, role: .kernelData))
+    XCTAssertFalse(allowed(rvKernelShadow, .rv64, space: .kernel, role: .guestRam))
+    XCTAssertFalse(
+      allowed(rv(address: page, w: true, user: true), .rv64, space: .user, role: .guestRam))
+
+    // Decoding distinguishes control-flow-only mutation from ordinary
+    // writable data in both fixed encodings. Ordinary writability still counts
+    // as write authority but is not control-flow memory.
+    guard case .leaf(let decodedX64Shadow) = decodePageTableEntry(
+      x64Shadow, architecture: .x64, depthFromLeaf: 0, space: .kernel)
+    else {
+      return XCTFail("the exact x64 shadow-stack leaf did not decode")
+    }
+    XCTAssertTrue(decodedX64Shadow.writable)
+    XCTAssertTrue(decodedX64Shadow.controlFlowWritable)
+    guard case .leaf(let decodedX64Ordinary) = decodePageTableEntry(
+      x64(address: page, writable: true) | (UInt64(1) << 5) | (UInt64(1) << 6),
+      architecture: .x64, depthFromLeaf: 0, space: .kernel)
+    else {
+      return XCTFail("the ordinary x64 writable leaf did not decode")
+    }
+    XCTAssertTrue(decodedX64Ordinary.writable)
+    XCTAssertFalse(decodedX64Ordinary.controlFlowWritable)
+    guard case .leaf(let decodedRVShadow) = decodePageTableEntry(
+      rvKernelShadow, architecture: .rv64, depthFromLeaf: 0)
+    else {
+      return XCTFail("the exact rv64 shadow-stack leaf did not decode")
+    }
+    XCTAssertTrue(decodedRVShadow.controlFlowWritable)
+    guard case .leaf(let decodedRVOrdinary) = decodePageTableEntry(
+      rv(address: page, r: true, w: true) | 0xc0,
+      architecture: .rv64, depthFromLeaf: 0)
+    else {
+      return XCTFail("the ordinary rv64 writable leaf did not decode")
+    }
+    XCTAssertTrue(decodedRVOrdinary.writable)
+    XCTAssertFalse(decodedRVOrdinary.controlFlowWritable)
+
+    // AArch64 FEAT_GCS exists in Tarwin only in the guarded permission-
+    // indirection layout. User index 14 and kernel index 9 are control-flow
+    // write authority, not ordinary read-write memory, and their constructors
+    // publish only final-level 16 KiB normal-write-back pages.
+    let guarded = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: true)
+    let guarded52 = ProtectedPageTableFormat.aarch64(
+      lpa2: true, permissionIndirection: true)
+    let armUserShadow = armGCS(address: page, user: true)
+    let armKernelShadow = armGCS(address: page, user: false)
+    XCTAssertTrue(
+      allowed(armUserShadow, .aarch64, space: .user, role: .anonymous, format: guarded))
+    XCTAssertTrue(
+      allowed(armKernelShadow, .aarch64, space: .kernel, role: .kernelData, format: guarded))
+    XCTAssertTrue(
+      allowed(
+        armGCS(address: page, user: true, lpa2: true), .aarch64, space: .user,
+        role: .anonymous, format: guarded52))
+    XCTAssertTrue(
+      allowed(
+        armGCS(address: page, user: false, lpa2: true), .aarch64, space: .kernel,
+        role: .kernelData, format: guarded52))
+    XCTAssertFalse(
+      allowed(armUserShadow, .aarch64, space: .user, role: .kernelData, format: guarded))
+    XCTAssertFalse(
+      allowed(armUserShadow, .aarch64, space: .user, role: .guestRam, format: guarded))
+    XCTAssertFalse(
+      allowed(armKernelShadow, .aarch64, space: .kernel, role: .anonymous, format: guarded))
+    XCTAssertFalse(
+      allowed(armKernelShadow, .aarch64, space: .kernel, role: .guestRam, format: guarded))
+
+    guard case .leaf(let decodedUserShadow) = decodePageTableEntry(
+      armUserShadow, architecture: .aarch64, depthFromLeaf: 0, space: .user,
+      format: guarded)
+    else {
+      return XCTFail("the exact user GCS leaf did not decode")
+    }
+    XCTAssertTrue(decodedUserShadow.writable)
+    XCTAssertTrue(decodedUserShadow.controlFlowWritable)
+    XCTAssertFalse(decodedUserShadow.global)
+    XCTAssertEqual(decodedUserShadow.byteCount, 16_384)
+    guard case .leaf(let decodedKernelShadow) = decodePageTableEntry(
+      armKernelShadow, architecture: .aarch64, depthFromLeaf: 0, space: .kernel,
+      format: guarded)
+    else {
+      return XCTFail("the exact kernel GCS leaf did not decode")
+    }
+    XCTAssertTrue(decodedKernelShadow.controlFlowWritable)
+    XCTAssertTrue(decodedKernelShadow.global)
+
+    // Neither constructor has a block, cache-policy, contiguous-hint or
+    // opposite address-space-lifetime form. In the 48-bit format the fixed
+    // inner-shareable bits are part of the exact leaf; in the 52-bit format
+    // those positions are output bits, so the same constructor spelling is
+    // validated against its own format rather than a shared bit pattern.
+    let armLargeShadow = (armUserShadow & ~UInt64(2))
+    XCTAssertFalse(
+      allowed(
+        armLargeShadow, .aarch64, depth: 1, space: .user,
+        role: .anonymous, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        armUserShadow | (UInt64(1) << 2), .aarch64, space: .user,
+        role: .anonymous, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        armUserShadow | (UInt64(1) << 52), .aarch64, space: .user,
+        role: .anonymous, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        armUserShadow | (UInt64(1) << 7), .aarch64, space: .user,
+        role: .anonymous, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        armKernelShadow | (UInt64(1) << 7), .aarch64, space: .kernel,
+        role: .kernelData, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        armUserShadow & ~(UInt64(1) << 11), .aarch64, space: .user,
+        role: .anonymous, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        armKernelShadow | (UInt64(1) << 11), .aarch64, space: .kernel,
+        role: .kernelData, format: guarded))
   }
 
   func testMemoryAttributeSelectorsAreExactMachineEncodings() throws {
@@ -1144,6 +1367,10 @@ final class PageTableEntryValidationTests: XCTestCase {
       allowed(
         userCode & ~guardBit, .aarch64, space: .user, role: .signedImageCode,
         format: guarded))
+    XCTAssertFalse(
+      allowed(
+        userCode & ~(UInt64(1) << 7), .aarch64, space: .user,
+        role: .signedImageCode, format: guarded))
   }
 
   func testUserTranslationsAreNeverGlobal() throws {
