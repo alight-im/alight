@@ -1435,6 +1435,48 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     return pinned ?? false
   }
 
+  /// The frame a translation of `page` of `object` would publish now
+  /// (section 13.5), as one serialized memory-owner snapshot. A `.frame`
+  /// location is an object-space frame index whose physical base belongs to
+  /// the memory composition's platform owner; a `.lease` location is already
+  /// the cache frame's physical byte address. The answer does not pin
+  /// anything: without a pin through `pinObject`, a later fault or reclaim
+  /// operation can retire it. Nil when the object or page is
+  /// stale, backing is not resident, the caller is not a thread that may
+  /// sleep, or the frame was retired after an uncorrectable memory error.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func objectTranslationFrame(
+    _ object: MemoryObjectHandle, page: Int
+  ) -> TranslationFrame? {
+    let frame: TranslationFrame?? = serialized {
+      unsafe composition.pointee.objects.translationFrame(object, page: page)  // Invariant: composition is the pinned kernel memory composition, alive for the kernel lifetime, and the access is of its own live state.
+    }
+    return frame ?? nil
+  }
+
+  /// Release the device-access pins of exactly `pageRange` of `object`
+  /// (section 13.3). Release is atomic over the range: if any page is not
+  /// pinned, the object is stale or the range is malformed, false answers
+  /// before one pin count changes. Success does not move backing, restore a
+  /// translation withdrawn for the pin or make the bytes inaccessible; it
+  /// only returns the resident frames or file leases to ordinary reclamation
+  /// eligibility. The device owner calls this only after its writes are
+  /// drained and its device or IOMMU translations of the frames are gone;
+  /// those device-ordering operations belong to the device layer, not to
+  /// memory ownership. False also when the caller is not a thread that may
+  /// sleep.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func unpinObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
+    let unpinned: Bool? = serialized {
+      unsafe composition.pointee.objects.unpin(object, pageRange: pageRange)  // Invariant: composition is the pinned kernel memory composition, alive for the kernel lifetime, and the access is of its own live state.
+    }
+    return unpinned ?? false
+  }
+
   // MARK: Shared virtual addressing (section 13.12)
 
   /// The exact epoch a device layer stamps on the PRI or ATS requests it
