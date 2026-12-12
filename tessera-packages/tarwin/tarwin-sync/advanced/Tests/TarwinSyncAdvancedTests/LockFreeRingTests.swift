@@ -477,6 +477,163 @@ final class LockFreeRingTests: XCTestCase {
       "every published generation must remain consumable exactly once; final drain=\(drained)")
   }
 
+  /// Multi-producer batches consume the exact free contiguous prefix at a
+  /// capacity edge and publish that prefix in position order. The first live
+  /// cell limits the batch without destroying input ownership: the residual
+  /// words can be published after drainage and must follow the earlier prefix
+  /// exactly.
+  func testMpscEnqueueBatchConsumesExactFreePrefixAndPublishesFifo() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 4))
+    XCTAssertEqual(fixture.ring.enqueue(10), .enqueued)
+
+    let input: [UInt64] = [11, 12, 13, 14]
+    XCTAssertEqual(
+      input.withUnsafeBufferPointer { fixture.ring.enqueueBatch($0) },
+      KernelRingEnqueueBatchReport(accepted: 3, stop: .full))
+    XCTAssertEqual(fixture.ring.positions().outstanding, 4)
+    XCTAssertEqual(fixture.ring.enqueue(99), .full)
+
+    for value in UInt64(10)..<UInt64(14) {
+      XCTAssertEqual(fixture.ring.dequeue(), .value(value))
+    }
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+
+    XCTAssertEqual(
+      input.withUnsafeBufferPointer {
+        fixture.ring.enqueueBatch(UnsafeBufferPointer(
+          start: $0.baseAddress?.advanced(by: 3), count: 1))
+      },
+      KernelRingEnqueueBatchReport(accepted: 1, stop: .complete))
+    XCTAssertEqual(fixture.ring.dequeue(), .value(14))
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+  }
+
+  /// Empty input is trivially complete and a full ring is non-destructive.
+  /// Both edges matter to drain loops: neither may consume a position, invoke
+  /// contention shaping or mutate input ownership evidence.
+  func testMpscEnqueueBatchEmptyInputAndFullRingAreNonDestructive() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 2))
+    var pauses = 0
+    let empty = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+    XCTAssertEqual(
+      fixture.ring.enqueueBatch(empty, pause: { _ in pauses += 1 }),
+      KernelRingEnqueueBatchReport(accepted: 0, stop: .complete))
+    XCTAssertEqual(fixture.ring.enqueue(1), .enqueued)
+    XCTAssertEqual(fixture.ring.enqueue(2), .enqueued)
+    let input: [UInt64] = [3]
+    XCTAssertEqual(
+      input.withUnsafeBufferPointer {
+        fixture.ring.enqueueBatch($0, pause: { _ in pauses += 1 })
+      },
+      KernelRingEnqueueBatchReport(accepted: 0, stop: .full))
+    XCTAssertEqual(pauses, 0)
+    XCTAssertEqual(fixture.ring.positions().producer, 2)
+    XCTAssertEqual(fixture.ring.positions().consumer, 0)
+  }
+
+  /// Batched producers race one another while the singular consumer drains
+  /// with a different batch width. Range claiming must not duplicate or lose
+  /// positions, reverse sequence publication must not expose torn payload
+  /// ownership, and full-edge partial reports must retain exact input order.
+  func testMpscConcurrentProducerBatchesDeliverEveryWordExactlyOnceAtScale() throws {
+    let producers = 4
+    let perProducer = 4_096
+    let operations = producers * perProducer
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 64))
+    let recorder = WordRecorder(expectedValues: operations)
+
+    DispatchQueue.concurrentPerform(iterations: producers + 1) { index in
+      if index < producers {
+        let base = index * perProducer
+        var local = 0
+        while local < perProducer {
+          let width = min(7, perProducer - local)
+          let input = (0..<width).map { UInt64(base + local + $0) }
+          let accepted = input.withUnsafeBufferPointer {
+            fixture.ring.enqueueBatch($0).accepted
+          }
+          local += accepted
+        }
+      } else {
+        var output = [UInt64](repeating: 0, count: 19)
+        while recorder.observedCount < operations {
+          let report = output.withUnsafeMutableBufferPointer {
+            fixture.ring.dequeueBatch(into: $0)
+          }
+          for value in output.prefix(report.dequeued) { recorder.record(value) }
+        }
+      }
+    }
+
+    XCTAssertEqual(recorder.observedCount, operations)
+    XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+  }
+
+  /// Quiescent producer and consumer batches are indistinguishable from a
+  /// bounded FIFO reference through a deterministic mixture of single-word
+  /// and batch operations. This pins capacity arithmetic, residual-input
+  /// order, output prefixes and stop evidence independently of concurrency.
+  func testMpscProducerAndConsumerBatchesAgreeWithBoundedFifoReferenceModel() throws {
+    let capacity = 8
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: capacity))
+    var model = [UInt64]()
+    var lcg = UInt64(0x9E3779B97F4A7C15)
+    func random(_ bound: UInt64) -> UInt64 {
+      lcg = lcg &* 6364136223846793005 &+ 1442695040888963407
+      return (lcg >> 33) % bound
+    }
+    var nextValue = UInt64(0)
+    var output = [UInt64](repeating: .max, count: 12)
+
+    for step in 0..<20_000 {
+      switch random(4) {
+      case 0:
+        let result = fixture.ring.enqueue(nextValue)
+        if model.count == capacity {
+          XCTAssertEqual(result, .full, "step \(step): full edge must agree")
+        } else {
+          XCTAssertEqual(result, .enqueued, "step \(step): enqueue must agree")
+          model.append(nextValue)
+          nextValue &+= 1
+        }
+      case 1:
+        let width = Int(random(13))
+        let input = (0..<width).map { nextValue &+ UInt64($0) }
+        let report = input.withUnsafeBufferPointer { fixture.ring.enqueueBatch($0) }
+        let expectedAccepted = min(width, capacity - model.count)
+        XCTAssertEqual(report.accepted, expectedAccepted, "step \(step): accepted prefix")
+        XCTAssertEqual(
+          report.accepted == width ? KernelRingBatchStop.complete : .full,
+          report.stop, "step \(step): publication stop evidence")
+        for index in 0..<expectedAccepted { model.append(input[index]) }
+        nextValue &+= UInt64(expectedAccepted)
+      case 2:
+        let result = fixture.ring.dequeue()
+        if let expected = model.first {
+          XCTAssertEqual(result, .value(expected), "step \(step): FIFO value")
+          model.removeFirst()
+        } else {
+          XCTAssertEqual(result, .empty, "step \(step): empty edge")
+        }
+      default:
+        let width = Int(random(13))
+        let report = output.withUnsafeMutableBufferPointer {
+          fixture.ring.dequeueBatch(into: UnsafeMutableBufferPointer(
+            start: $0.baseAddress, count: width))
+        }
+        let expectedCount = min(width, model.count)
+        XCTAssertEqual(report.dequeued, expectedCount, "step \(step): dequeued prefix")
+        for index in 0..<expectedCount {
+          XCTAssertEqual(output[index], model[index], "step \(step): FIFO batch order")
+        }
+        XCTAssertEqual(
+          report.dequeued == width ? KernelRingBatchStop.complete : .empty,
+          report.stop, "step \(step): consumption stop evidence")
+        model.removeFirst(expectedCount)
+      }
+    }
+  }
+
   /// Quiescent batch drainage copies the exact published prefix in position
   /// order across wraparound. Output larger than the visible prefix stops
   /// with `.empty` and leaves the remainder unwritten; output exactly tiled
@@ -785,6 +942,183 @@ final class LockFreeRingTests: XCTestCase {
 
     XCTAssertTrue(observedContention, "the contended ring runs never entered a retry")
     XCTAssertEqual(pauses.malformedCount, 0)
+  }
+
+  /// General-ring batches consume exact free and published prefixes in
+  /// position order across wraparound. Quiescent behavior must be the bounded
+  /// FIFO reference even though both positions are claimed by compare
+  /// exchange in the concurrent form.
+  func testMpmcBatchesAgreeWithBoundedFifoReferenceModel() throws {
+    let capacity = 8
+    let fixture = try XCTUnwrap(MpmcRingFixture(capacity: capacity))
+    var model = [UInt64]()
+    var lcg = UInt64(0xD1B54A32D192ED03)
+    func random(_ bound: UInt64) -> UInt64 {
+      lcg = lcg &* 6364136223846793005 &+ 1442695040888963407
+      return (lcg >> 33) % bound
+    }
+    var nextValue = UInt64(0)
+    var input = [UInt64](repeating: 0, count: 12)
+    var output = [UInt64](repeating: .max, count: 12)
+
+    for step in 0..<20_000 {
+      switch random(4) {
+      case 0:
+        let result = fixture.ring.enqueue(nextValue)
+        if model.count == capacity {
+          XCTAssertEqual(result, .full, "step \(step): full edge must agree")
+        } else {
+          XCTAssertEqual(result, .enqueued, "step \(step): enqueue must agree")
+          model.append(nextValue)
+          nextValue &+= 1
+        }
+      case 1:
+        let width = Int(random(13))
+        for index in 0..<width { input[index] = nextValue &+ UInt64(index) }
+        let report = input.withUnsafeBufferPointer {
+          fixture.ring.enqueueBatch(UnsafeBufferPointer(
+            start: $0.baseAddress, count: width))
+        }
+        let expectedAccepted = min(width, capacity - model.count)
+        XCTAssertEqual(report.accepted, expectedAccepted, "step \(step): accepted prefix")
+        XCTAssertEqual(
+          report.accepted == width ? KernelRingBatchStop.complete : .full,
+          report.stop, "step \(step): publication stop evidence")
+        for index in 0..<expectedAccepted { model.append(input[index]) }
+        nextValue &+= UInt64(expectedAccepted)
+      case 2:
+        let result = fixture.ring.dequeue()
+        if let expected = model.first {
+          XCTAssertEqual(result, .value(expected), "step \(step): FIFO value")
+          model.removeFirst()
+        } else {
+          XCTAssertEqual(result, .empty, "step \(step): empty edge")
+        }
+      default:
+        let width = Int(random(13))
+        let report = output.withUnsafeMutableBufferPointer {
+          fixture.ring.dequeueBatch(into: UnsafeMutableBufferPointer(
+            start: $0.baseAddress, count: width))
+        }
+        let expectedCount = min(width, model.count)
+        XCTAssertEqual(report.dequeued, expectedCount, "step \(step): dequeued prefix")
+        for index in 0..<expectedCount {
+          XCTAssertEqual(output[index], model[index], "step \(step): FIFO batch order")
+        }
+        XCTAssertEqual(
+          report.dequeued == width ? KernelRingBatchStop.complete : .empty,
+          report.stop, "step \(step): consumption stop evidence")
+        model.removeFirst(expectedCount)
+      }
+    }
+    XCTAssertEqual(
+      fixture.ring.positions().producer &- fixture.ring.positions().consumer,
+      UInt64(model.count))
+  }
+
+  /// Full-ring and empty-ring batch answers are exact non-destructive edges
+  /// for the general ring as well. Zero-width input and output are trivially
+  /// complete and never move either position.
+  func testMpmcBatchFullEmptyAndZeroWidthEdgesAreNonDestructive() throws {
+    let fixture = try XCTUnwrap(MpmcRingFixture(capacity: 2))
+    var output = [UInt64](repeating: .max, count: 3)
+    XCTAssertEqual(
+      output.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) },
+      KernelRingDequeueBatchReport(dequeued: 0, stop: .empty))
+    XCTAssertEqual(output, [UInt64](repeating: .max, count: 3))
+
+    let input: [UInt64] = [41, 42, 43]
+    XCTAssertEqual(
+      input.withUnsafeBufferPointer { fixture.ring.enqueueBatch($0) },
+      KernelRingEnqueueBatchReport(accepted: 2, stop: .full))
+    XCTAssertEqual(
+      input.withUnsafeBufferPointer { fixture.ring.enqueueBatch($0) },
+      KernelRingEnqueueBatchReport(accepted: 0, stop: .full))
+    XCTAssertEqual(fixture.ring.positions().outstanding, 2)
+
+    var wide = [UInt64](repeating: .max, count: 3)
+    XCTAssertEqual(
+      wide.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) },
+      KernelRingDequeueBatchReport(dequeued: 2, stop: .empty))
+    XCTAssertEqual(Array(wide.prefix(2)), [41, 42])
+    XCTAssertEqual(wide[2], .max)
+
+    let emptyInput = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+    XCTAssertEqual(
+      fixture.ring.enqueueBatch(emptyInput),
+      KernelRingEnqueueBatchReport(accepted: 0, stop: .complete))
+    var emptyOutput = [UInt64]()
+    XCTAssertEqual(
+      emptyOutput.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) },
+      KernelRingDequeueBatchReport(dequeued: 0, stop: .complete))
+    XCTAssertEqual(fixture.ring.positions().producer, fixture.ring.positions().consumer)
+  }
+
+  /// Batched producers and batched consumers race in the general ring. The
+  /// range compare exchanges must preserve exactly-once generation ownership
+  /// without depending on thread FIFO service; the population recorder is the
+  /// authoritative evidence because position order under contention is not a
+  /// producer-thread ordering promise.
+  func testMpmcConcurrentBatchesDeliverEveryWordExactlyOnceAtScale() throws {
+    let producers = 4
+    let consumers = 4
+    let perProducer = 2_048
+    let operations = producers * perProducer
+    let fixture = try XCTUnwrap(MpmcRingFixture(capacity: 64))
+    let recorder = WordRecorder(expectedValues: operations)
+
+    DispatchQueue.concurrentPerform(iterations: producers + consumers) { index in
+      if index < producers {
+        let base = index * perProducer
+        var local = 0
+        while local < perProducer {
+          let width = min(5, perProducer - local)
+          let values = (0..<width).map { UInt64(base + local + $0) }
+          let accepted = values.withUnsafeBufferPointer {
+            fixture.ring.enqueueBatch($0).accepted
+          }
+          local += accepted
+        }
+      } else {
+        var output = [UInt64](repeating: 0, count: 11)
+        while recorder.observedCount < operations {
+          let report = output.withUnsafeMutableBufferPointer {
+            fixture.ring.dequeueBatch(into: $0)
+          }
+          for value in output.prefix(report.dequeued) { recorder.record(value) }
+        }
+      }
+    }
+
+    XCTAssertEqual(recorder.observedCount, operations)
+    XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+  }
+
+  /// Shaped batch forms keep fast terminal edges silent: empty output,
+  /// non-retried empty evidence and non-retried full evidence are not
+  /// contention. The invocation contract is the same one-based retry evidence
+  /// as the single-word forms when racing claims do occur.
+  func testMpmcBatchContentionPausesAreSilentWithoutRetriedContention() throws {
+    let fixture = try XCTUnwrap(MpmcRingFixture(capacity: 2))
+    var pauses: [UInt32] = []
+    var output = [UInt64](repeating: 0, count: 2)
+    XCTAssertEqual(
+      output.withUnsafeMutableBufferPointer {
+        fixture.ring.dequeueBatch(into: $0, pause: { pauses.append($0) })
+      },
+      KernelRingDequeueBatchReport(dequeued: 0, stop: .empty))
+    let input: [UInt64] = [51, 52, 53]
+    XCTAssertEqual(
+      input.withUnsafeBufferPointer {
+        fixture.ring.enqueueBatch($0, pause: { pauses.append($0) })
+      },
+      KernelRingEnqueueBatchReport(accepted: 2, stop: .full))
+    XCTAssertEqual(
+      input.withUnsafeBufferPointer {
+        fixture.ring.enqueueBatch($0, pause: { pauses.append($0) })
+      },
+      KernelRingEnqueueBatchReport(accepted: 0, stop: .full))
+    XCTAssertTrue(pauses.isEmpty)
   }
 
   /// The singular-role ring must remain two word writes/reads around a slot

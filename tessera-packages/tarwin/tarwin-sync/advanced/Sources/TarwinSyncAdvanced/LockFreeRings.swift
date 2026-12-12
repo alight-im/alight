@@ -401,6 +401,103 @@ public struct KernelMpscWordRing: ~Copyable, Sendable {
     }
   }
 
+  /// Publish a caller-selected input prefix as one contiguous position batch.
+  ///
+  /// The batch validates the free generation of every position it can use,
+  /// then claims exactly that prefix with one producer-position compare
+  /// exchange. A competing claim makes the compare exchange fail and therefore
+  /// cannot make the prevalidated cells ambiguous; the operation retries at
+  /// the new producer position. If a live generation stops the prefix,
+  /// positions before it are still an exact batch: they are the longest
+  /// contiguous free prefix at that admission attempt.
+  ///
+  /// Payloads are all written before any occupied sequence is released, and
+  /// sequence publication runs in reverse position order so the first position
+  /// is the last one made visible. Because consumption is in position order,
+  /// the batch has one ordered visibility edge: before that edge none of it is
+  /// consumable, and after it every position in the batch is already
+  /// published. `.full` means the first position was live; a partial report
+  /// means input from `accepted` onward remains unpublished even if later
+  /// consumption frees capacity. The input storage must be initialized and
+  /// pinned for the call and must not alias the ring's cells.
+  @_semantics("tarwin.context.any")
+  public borrowing func enqueueBatch(
+    _ input: UnsafeBufferPointer<UInt64>
+  ) -> KernelRingEnqueueBatchReport {
+    unsafe enqueueBatch(input, pause: { _ in })
+  }
+
+  /// Publish a contiguous input prefix with the caller's architecture
+  /// relaxation hint shaping position-claim retries. The hint runs only after
+  /// a range compare-exchange failure or an obsolete position sample, never
+  /// before the first admission attempt and never for terminal `.full`
+  /// evidence. It has the same bounded non-sleeping fixed-work contract as the
+  /// single-word producer hint.
+  @_semantics("tarwin.context.any")
+  public borrowing func enqueueBatch(
+    _ input: UnsafeBufferPointer<UInt64>, pause: (UInt32) -> Void
+  ) -> KernelRingEnqueueBatchReport {
+    guard input.count != 0 else {
+      return KernelRingEnqueueBatchReport(accepted: 0, stop: .complete)
+    }
+    var retries = UInt32(0)
+    while true {
+      let position = producerPosition.load(ordering: .relaxed)
+      let maximum = min(input.count, cells.count)
+      var accepted = 0
+      var full = false
+      var obsolete = false
+      while accepted < maximum {
+        let claimed = position &+ UInt64(accepted)
+        let index = Int(claimed & mask)
+        let sequence = cells[index].sequence.load(ordering: .acquiring)
+        let difference = Int64(bitPattern: sequence) &- Int64(bitPattern: claimed)
+        if difference == 0 {
+          accepted += 1
+        } else if difference < 0 {
+          full = true
+          break
+        } else {
+          obsolete = true
+          break
+        }
+      }
+      if obsolete {
+        pause(nextRingContentionInvocation(&retries))
+        continue
+      }
+      if accepted == 0 {
+        if full {
+          return KernelRingEnqueueBatchReport(accepted: 0, stop: .full)
+        }
+        // A nonzero maximum whose first cell is neither free nor full is an
+        // obsolete future generation, handled above. This branch is therefore
+        // unreachable protocol evidence; retrying is the fail-closed shape.
+        pause(nextRingContentionInvocation(&retries))
+        continue
+      }
+      if producerPosition.compareExchange(
+        expected: position, desired: position &+ UInt64(accepted), ordering: .relaxed
+      ).exchanged {
+        for offset in 0..<accepted {
+          let claimed = position &+ UInt64(offset)
+          cells[Int(claimed & mask)].value = unsafe input[offset]
+        }
+        var publication = accepted
+        while publication != 0 {
+          publication -= 1
+          let claimed = position &+ UInt64(publication)
+          let index = Int(claimed & mask)
+          cells[index].sequence.store(claimed &+ 1, ordering: .releasing)
+        }
+        return KernelRingEnqueueBatchReport(
+          accepted: accepted,
+          stop: accepted == input.count ? .complete : .full)
+      }
+      pause(nextRingContentionInvocation(&retries))
+    }
+  }
+
   /// Attempt to consume one word. The caller must be the ring's one consumer.
   /// The position is not compare-exchanged: no other consumer can claim it.
   /// The payload copy precedes the free-sequence publication, so a producer
@@ -434,12 +531,15 @@ public struct KernelMpscWordRing: ~Copyable, Sendable {
   /// assignable memory pinned for the call and must not alias the ring's
   /// cells.
   ///
-  /// No producer batch exists for this ring. Positions are claimed one at a
-  /// time because a lock-free producer cannot validate the free generation of
-  /// several cells before claiming them, so multi-position contiguity is not
-  /// a lock-free property this ring can offer. Consumer batching is sound
-  /// precisely because the consumer position has one writer and consumption
-  /// is ordered after publication rather than before it.
+  /// Producer batching uses the same cell-generation validation but claims
+  /// the whole contiguous prefix in one producer-position compare exchange.
+  /// Validation followed by that exact compare exchange is sound because any
+  /// competing claim advances the position and makes the batch claim fail;
+  /// it cannot claim the prevalidated positions underneath the batch.
+  /// Reverse sequence publication gives the admitted prefix one ordered
+  /// visibility edge for the contiguous consumer. Consumer batching remains
+  /// sound precisely because the consumer position has one writer and
+  /// consumption is ordered after publication rather than before it.
   @_semantics("tarwin.context.any")
   public borrowing func dequeueBatch(
     into output: UnsafeMutableBufferPointer<UInt64>
@@ -495,9 +595,11 @@ public struct KernelMpscWordRing: ~Copyable, Sendable {
 /// producer or consumer can retry when another claims a position first, but a
 /// claimed cell always becomes usable independently of the claimant's later
 /// scheduling because the payload/sequence edge belongs to the cell. No
-/// operation scans capacity, allocates, blocks or takes a gate. It is
-/// therefore safe to call from interrupt context without an interrupt-masked
-/// form. Full and empty are exact non-destructive admission outcomes, but a
+/// single-word operation scans capacity; a caller-selected batch costs in
+/// proportion to its own width, never unrelated ring state. No operation
+/// allocates, blocks or takes a gate. The ring is therefore safe to call from
+/// interrupt context without an interrupt-masked form. Full and empty are
+/// exact non-destructive admission outcomes, but a
 /// contending operation is not promised FIFO service: the ring's ordering
 /// guarantee is linearizable position order, not thread-fairness. Callers
 /// needing exact thread FIFO or priority inheritance compose sleeping queues
@@ -585,6 +687,97 @@ public struct KernelMpmcWordRing: ~Copyable, Sendable {
     }
   }
 
+  /// Publish a caller-selected input prefix as one contiguous position batch.
+  ///
+  /// The batch validates the free generation of every position it can use,
+  /// then claims exactly that prefix with one producer-position compare
+  /// exchange. A competing claim makes the compare exchange fail and therefore
+  /// cannot make the prevalidated cells ambiguous; the operation retries at
+  /// the new producer position. Payloads are all written before any occupied
+  /// sequence is released, and sequence publication runs in reverse position
+  /// order so the first position is the last one made visible. Ordered
+  /// consumers therefore cannot observe a middle generation of the batch
+  /// before its first position: either the first is still unpublished, or the
+  /// complete admitted batch was already published.
+  ///
+  /// `.full` means the first position was live; a partial report means input
+  /// from `accepted` onward remains unpublished even if later consumption
+  /// frees capacity. The input storage must be initialized and pinned for the
+  /// call and must not alias the ring's cells. Batch admission is lock-free
+  /// rather than FIFO or wait-free, exactly like single-word admission.
+  @_semantics("tarwin.context.any")
+  public borrowing func enqueueBatch(
+    _ input: UnsafeBufferPointer<UInt64>
+  ) -> KernelRingEnqueueBatchReport {
+    unsafe enqueueBatch(input, pause: { _ in })
+  }
+
+  /// Publish a contiguous input prefix with the caller's architecture
+  /// relaxation hint shaping range-claim retries. The hint runs only after a
+  /// compare-exchange failure or an obsolete position sample, never before
+  /// the first admission attempt and never for terminal `.full` evidence.
+  @_semantics("tarwin.context.any")
+  public borrowing func enqueueBatch(
+    _ input: UnsafeBufferPointer<UInt64>, pause: (UInt32) -> Void
+  ) -> KernelRingEnqueueBatchReport {
+    guard input.count != 0 else {
+      return KernelRingEnqueueBatchReport(accepted: 0, stop: .complete)
+    }
+    var retries = UInt32(0)
+    while true {
+      let position = producerPosition.load(ordering: .relaxed)
+      let maximum = min(input.count, cells.count)
+      var accepted = 0
+      var full = false
+      var obsolete = false
+      while accepted < maximum {
+        let claimed = position &+ UInt64(accepted)
+        let index = Int(claimed & mask)
+        let sequence = cells[index].sequence.load(ordering: .acquiring)
+        let difference = Int64(bitPattern: sequence) &- Int64(bitPattern: claimed)
+        if difference == 0 {
+          accepted += 1
+        } else if difference < 0 {
+          full = true
+          break
+        } else {
+          obsolete = true
+          break
+        }
+      }
+      if obsolete {
+        pause(nextRingContentionInvocation(&retries))
+        continue
+      }
+      if accepted == 0 {
+        if full {
+          return KernelRingEnqueueBatchReport(accepted: 0, stop: .full)
+        }
+        pause(nextRingContentionInvocation(&retries))
+        continue
+      }
+      if producerPosition.compareExchange(
+        expected: position, desired: position &+ UInt64(accepted), ordering: .relaxed
+      ).exchanged {
+        for offset in 0..<accepted {
+          let claimed = position &+ UInt64(offset)
+          cells[Int(claimed & mask)].value = unsafe input[offset]
+        }
+        var publication = accepted
+        while publication != 0 {
+          publication -= 1
+          let claimed = position &+ UInt64(publication)
+          let index = Int(claimed & mask)
+          cells[index].sequence.store(claimed &+ 1, ordering: .releasing)
+        }
+        return KernelRingEnqueueBatchReport(
+          accepted: accepted,
+          stop: accepted == input.count ? .complete : .full)
+      }
+      pause(nextRingContentionInvocation(&retries))
+    }
+  }
+
   /// Attempt to consume one word. `.empty` means the consumer observed a cell
   /// whose generation was not yet published. `.value` means this operation
   /// claimed the position, copied the word and released the cell for reuse;
@@ -622,6 +815,94 @@ public struct KernelMpmcWordRing: ~Copyable, Sendable {
         }
       } else if difference < 0 {
         return .empty
+      }
+      pause(nextRingContentionInvocation(&retries))
+    }
+  }
+
+  /// Drain a caller-selected output prefix as one contiguous position batch.
+  ///
+  /// The batch validates the occupied generation of the contiguous prefix it
+  /// can use, then claims exactly that prefix with one consumer-position
+  /// compare exchange. Competing consumers cannot take the prevalidated
+  /// positions without advancing the position and making this claim fail.
+  /// Once claimed, every payload is copied before any cell's free sequence is
+  /// released, so no producer can overwrite a value that belongs to the
+  /// batch. The batch stops at the first unpublished generation and never
+  /// skips a producer that has claimed but not yet published that position.
+  /// `.complete` means the output capacity was filled; `.empty` means the
+  /// contiguous published prefix was shorter than the output, including the
+  /// zero-length case. Batch claiming is lock-free contention admission, not
+  /// FIFO service among consumers.
+  @_semantics("tarwin.context.any")
+  public borrowing func dequeueBatch(
+    into output: UnsafeMutableBufferPointer<UInt64>
+  ) -> KernelRingDequeueBatchReport {
+    unsafe dequeueBatch(into: output, pause: { _ in })
+  }
+
+  /// Drain a contiguous output prefix with the caller's architecture
+  /// relaxation hint shaping range-claim retries. The hint runs only after a
+  /// compare-exchange failure or an obsolete position sample, never before
+  /// the first consumption attempt and never for terminal `.empty` evidence.
+  @_semantics("tarwin.context.any")
+  public borrowing func dequeueBatch(
+    into output: UnsafeMutableBufferPointer<UInt64>, pause: (UInt32) -> Void
+  ) -> KernelRingDequeueBatchReport {
+    guard output.count != 0 else {
+      return KernelRingDequeueBatchReport(dequeued: 0, stop: .complete)
+    }
+    var retries = UInt32(0)
+    while true {
+      let position = consumerPosition.load(ordering: .relaxed)
+      let maximum = min(output.count, cells.count)
+      var dequeued = 0
+      var empty = false
+      var obsolete = false
+      while dequeued < maximum {
+        let claimed = position &+ UInt64(dequeued)
+        let index = Int(claimed & mask)
+        let sequence = cells[index].sequence.load(ordering: .acquiring)
+        let difference = Int64(bitPattern: sequence) &- Int64(bitPattern: claimed &+ 1)
+        if difference == 0 {
+          dequeued += 1
+        } else if difference < 0 {
+          empty = true
+          break
+        } else {
+          obsolete = true
+          break
+        }
+      }
+      if obsolete {
+        pause(nextRingContentionInvocation(&retries))
+        continue
+      }
+      if dequeued == 0 {
+        if empty {
+          return KernelRingDequeueBatchReport(dequeued: 0, stop: .empty)
+        }
+        pause(nextRingContentionInvocation(&retries))
+        continue
+      }
+      if consumerPosition.compareExchange(
+        expected: position, desired: position &+ UInt64(dequeued), ordering: .relaxed
+      ).exchanged {
+        for offset in 0..<dequeued {
+          let claimed = position &+ UInt64(offset)
+          unsafe output[offset] = cells[Int(claimed & mask)].value
+        }
+        var release = dequeued
+        while release != 0 {
+          release -= 1
+          let claimed = position &+ UInt64(release)
+          let index = Int(claimed & mask)
+          cells[index].sequence.store(
+            claimed &+ UInt64(cells.count), ordering: .releasing)
+        }
+        return KernelRingDequeueBatchReport(
+          dequeued: dequeued,
+          stop: dequeued == output.count ? .complete : .empty)
       }
       pause(nextRingContentionInvocation(&retries))
     }
