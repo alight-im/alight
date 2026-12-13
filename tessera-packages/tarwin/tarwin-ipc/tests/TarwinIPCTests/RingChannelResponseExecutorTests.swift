@@ -338,6 +338,10 @@ final class RingChannelResponseExecutorTests: XCTestCase {
     XCTAssertEqual(completion.subsystem, 1)
     XCTAssertEqual(completion.detail, 32)
     XCTAssertEqual(completion.result0, 0)
+    XCTAssertEqual(completion.result1, 1)
+    XCTAssertEqual(
+      validateChannelCallCompletion(completion),
+      .failure(ServiceWireError(code: 7, subsystem: 1, flags: 0, detail: 32), neededHandles: 1))
     XCTAssertEqual(executor.events.invalidated, [object])
     XCTAssertTrue(fixture.serverTable.close(endA) { _ in })
     XCTAssertTrue(fixture.serverTable.close(endB) { _ in })

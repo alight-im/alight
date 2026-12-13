@@ -11,8 +11,9 @@ import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
 
-/// The completion kind of an asynchronous `Channel.call` (Service).
-let callCompletionKind: UInt32 = 10
+/// The completion kind of an asynchronous `Channel.call` (Service), shared
+/// with client validation through the user-wire module.
+let callCompletionKind = channelCallCompletionKind
 
 /// What the fourth operand of a call's parked work says the work is. The
 /// low 32 bits are the response byte capacity and bits 32 to 39 the response

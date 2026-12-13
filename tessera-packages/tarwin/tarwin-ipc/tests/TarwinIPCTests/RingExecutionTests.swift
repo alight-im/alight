@@ -286,10 +286,14 @@ final class RingExecutionTests: XCTestCase {
       XCTAssertNil(queue.take())
     }
     ringCapture(record) { work, queue, table in
-      work.backend.callOutcome = .failure(25)
+      work.backend.callOutcome = .failure(24)
       XCTAssertTrue(work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue))
       guard let packet = queue.take() else { return XCTFail("call terminal completion missing") }
-      XCTAssertEqual([packet.key, UInt64(packet.kind), UInt64(packet.error)], [92, 10, 25])
+      XCTAssertEqual([packet.key, UInt64(packet.kind), UInt64(packet.error)], [92, 10, 24])
+      XCTAssertEqual([UInt64(packet.subsystem), UInt64(packet.errorFlags)], [1, 4])
+      XCTAssertEqual(
+        validateChannelCallCompletion(packet),
+        .failure(ServiceWireError(code: 24, subsystem: 1, flags: 4, detail: 0), neededHandles: 0))
     }
   }
 }

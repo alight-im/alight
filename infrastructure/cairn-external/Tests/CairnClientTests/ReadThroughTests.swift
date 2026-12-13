@@ -17,6 +17,9 @@ private actor MemoryBlobApi: WorkspaceApi {
   /// Sizes each pack request claims, by the sizes given to the prefetch.
   var claimedSizes: [String: Int] = [:]
   var packBytes: [Int] = []
+  /// Every id a pack answer was asked for, in request order. Overlapping
+  /// prefetches must not duplicate one immutable id across concurrent packs.
+  var packedIds: [String] = []
   var inFlightBytes = 0
   var peakInFlightBytes = 0
   var packDelay: Duration = .zero
@@ -67,6 +70,7 @@ private actor MemoryBlobApi: WorkspaceApi {
     }
     let bytes = ids.reduce(0) { $0 + (claimedSizes[$1] ?? 0) }
     packBytes.append(bytes)
+    packedIds.append(contentsOf: ids)
     inFlightBytes += bytes
     peakInFlightBytes = max(peakInFlightBytes, inFlightBytes)
     try await Task.sleep(for: packDelay)
@@ -238,6 +242,55 @@ struct ReadThroughTests {
     #expect(downloaded == 599)
     #expect(await api.packRequests == 3)
     #expect(await api.singleRequests == 1)
+  }
+
+  /// Two workspaces catching up at once join one immutable pack download.
+  /// The overlapping rows are never packed twice, while rows only the second
+  /// workspace needs still go into a pack of their own.
+  @Test func testOverlappingPrefetchesNeverPackTheSameBlobTwice() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-prefetch-\(UUID().uuidString)", isDirectory: true)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: scratch)
+      } catch {
+        Issue.record("remove scratch: \(error)")
+      }
+    }
+    let api = MemoryBlobApi()
+    var ids: [String] = []
+    for index in 0 ..< 400 {
+      ids.append(await api.put(Data("file \(index)".utf8)))
+    }
+    // Keep the first packs in flight long enough that the second prefetch
+    // certainly overlaps them rather than merely following them.
+    await api.claim(Dictionary(uniqueKeysWithValues: ids.map { ($0, 1) }), delay: .milliseconds(50))
+    let cache = BlobCache(directory: scratch)
+    let firstIds = Array(ids[..<300])
+    let firstTask = Task { @Sendable in
+      try await cache.prefetch(api: api, ids: firstIds)
+    }
+    var packStarted = false
+    for _ in 0 ..< 100 {
+      if await api.packRequests > 0 {
+        packStarted = true
+        break
+      }
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    #expect(packStarted)
+    let overlappingId = ids[150]
+    let reader = Task { @Sendable in
+      try await cache.get(api: api, id: overlappingId)
+    }
+    let second = try await cache.prefetch(api: api, ids: Array(ids[100...]))
+    let first = try await firstTask.value
+    #expect(try await reader.value == Data("file 150".utf8))
+    #expect(first == 300)
+    #expect(second == 300)
+    let packed = await api.packedIds
+    #expect(Set(packed).count == packed.count, "one immutable blob is never packed twice")
+    #expect(await api.singleRequests == 0)
   }
 
   /// Packs are cut by bytes as well as by count, and the bytes in flight

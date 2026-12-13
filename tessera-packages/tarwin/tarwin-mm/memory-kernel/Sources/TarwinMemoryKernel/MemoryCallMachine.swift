@@ -181,6 +181,6 @@ func firstTouchAllocationNode<M: MemoryCallMachine>(
 // protocol contract above.
 @_semantics("tarwin.context.sleepable")
 func sampleFreeMemoryPressure<M: MemoryCallMachine>(_ machine: M) {
-  guard let pressure = machine.memoryPressureForFreeMemoryObservation else { return }
+  guard let pressure = unsafe machine.memoryPressureForFreeMemoryObservation else { return }
   _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: pressure is the machine's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
 }

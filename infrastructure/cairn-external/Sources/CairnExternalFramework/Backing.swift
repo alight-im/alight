@@ -1546,7 +1546,9 @@ private actor ListingFetches {
     if let running = inFlight[dir] {
       return try await running.value
     }
-    let task: Task<[ViewEntry], any Error> = Task { try await body() }
+    // Detached: a network listing must not occupy this small coalescing
+    // actor, or every independent folder fill would serialize behind it.
+    let task: Task<[ViewEntry], any Error> = Task.detached { try await body() }
     inFlight[dir] = task
     do {
       let entries = try await task.value
@@ -1808,18 +1810,40 @@ public struct Backing: Sendable {
   public func fill(_ dir: String) async throws {
     let full = fullPath(dir)
     guard hasXattr(full, BackingAttributes.unfilled) else { return }
-    let entries = try await listings.fetch(dir) {
+    let treeMarker = getXattr(full, BackingAttributes.unfilled)
+    let treeId = treeMarker.flatMap { String(data: $0, encoding: .utf8) }
+    // A server too old to list by tree id falls back to the mutable path,
+    // so the shared fetch key must remain specific to this fill even when
+    // the marker names immutable content. The marker comparison below is
+    // what keeps a renamed-and-recreated path from receiving stale entries.
+    let listingKey: String
+    if let treeId, !treeId.isEmpty {
+      listingKey = "tree:\(treeId) at \(dir)"
+    } else {
+      listingKey = "path:\(dir)"
+    }
+    let entries = try await listings.fetch(listingKey) {
       try await self.mountNetwork(
         self.networkTimeouts.listing,
         timeout: FileSystemFailure(
           ETIMEDOUT, "list \(dir): the server did not answer in time")
       ) {
-        try await self.workspace.listing(dir)
+        if let treeId, !treeId.isEmpty,
+          let immutable = try await self.workspace.listing(treeId: treeId)
+        {
+          return immutable
+        }
+        return try await self.workspace.listing(dir)
       }
     }
     try await underLock(dir) {
-      guard hasXattr(full, BackingAttributes.unfilled) else { return }
-      try fillBackingDirectory(full, entries: entries)
+      // The fetch must still belong to this same immutable unfilled folder:
+      // a rename and recreation at the path during the network wait never
+      // receives the old folder's entries.
+      guard getXattr(full, BackingAttributes.unfilled) == treeMarker else { return }
+      try await WorkspaceScanBudget.shared.withBlockingPermit {
+        try fillBackingDirectory(full, entries: entries)
+      }
       await workspace.markPopulated(dir)
     }
   }
@@ -1903,9 +1927,10 @@ public struct Backing: Sendable {
     try await hydrate(file: location.full, lockKey: location.path ?? "orphan \(inode)")
   }
 
-  /// Everything under `path` on disk and downloaded, before it moves:
-  /// placeholders know their contents by where they are —
-  /// `backing.rs`'s `materialize`.
+  /// Everything under `path` on disk and downloaded — `backing.rs`'s
+  /// `materialize`. Renames no longer need this because a placeholder's
+  /// blob marker moves with it; the operation remains for a caller that
+  /// explicitly needs a fully local tree.
   public func materialize(_ path: String) async throws {
     let full = fullPath(path)
     guard let metadata = try FileStat.lookup(full) else {
@@ -2416,10 +2441,12 @@ public struct Backing: Sendable {
     }
   }
 
-  /// `backing.rs`'s `rename`: everything under `from` first materialized,
-  /// then one `rename`, then the inode map follows. A file it replaces
-  /// keeps its contents as `keeping` says — linked into the orphan folder
-  /// first, so the replacement itself stays one atomic `rename`.
+  /// `backing.rs`'s `rename`: one `rename`, then the inode map follows.
+  /// Placeholder markers move with their files, so a dataless tree costs
+  /// the rename itself rather than a download of everything under it. A
+  /// file it replaces keeps its contents as `keeping` says — linked into
+  /// the orphan folder first, so the replacement itself stays one atomic
+  /// `rename`.
   public func rename(
     _ parentInode: UInt64, name: String,
     toParent newParent: UInt64, name newName: String,
@@ -2427,7 +2454,6 @@ public struct Backing: Sendable {
   ) async throws {
     let from = try await child(parentInode, name: name)
     let to = try await child(newParent, name: newName)
-    try await materialize(from)
     let toFull = fullPath(to).path(percentEncoded: false)
     var orphanName: String?
     var orphanNumber: UInt64?
@@ -2749,12 +2775,16 @@ public struct BackingPlatform: WorkspacePlatform {
 
   /// `platform::create_placeholders`.
   public func createPlaceholders(in directory: URL, entries: [ViewEntry]) async throws {
-    try writePlaceholders(in: directory, entries: entries)
+    try await WorkspaceScanBudget.shared.withBlockingPermit {
+      try writePlaceholders(in: directory, entries: entries)
+    }
   }
 
   /// `platform::fill_dir`.
   public func fillDirectory(_ directory: URL, entries: [ViewEntry]) async throws {
-    try fillBackingDirectory(directory, entries: entries)
+    try await WorkspaceScanBudget.shared.withBlockingPermit {
+      try fillBackingDirectory(directory, entries: entries)
+    }
   }
 
   /// `platform::update_file`: rewrite the placeholder; the contents are

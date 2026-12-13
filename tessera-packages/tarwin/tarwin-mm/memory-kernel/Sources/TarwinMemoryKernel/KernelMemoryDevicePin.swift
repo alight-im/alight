@@ -160,7 +160,7 @@ extension KernelMemorySpace {
     // pin or frame proof refuses. Sampling every completed serialized attempt
     // keeps device-DMA admission on the same free-memory threshold baseline
     // as caller writes, faults and composition lifecycle operations.
-    if admitted != nil, let pressure {
+    if admitted != nil, let pressure = unsafe pressure {
       _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: `pressure` is the composition's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
     }
     return admitted ?? .unsleepable

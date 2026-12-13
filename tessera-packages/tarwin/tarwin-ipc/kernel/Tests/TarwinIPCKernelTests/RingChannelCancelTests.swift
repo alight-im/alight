@@ -89,7 +89,8 @@ final class RingChannelCancelTests: XCTestCase {
     XCTAssertEqual(
       user.completions(),
       [
-        RingCompletion(key: 1, error: cancelledError, result0: 0, result1: 0, detail: 0),
+        RingCompletion(
+          key: 1, error: cancelledError, result0: 0, result1: 0, detail: 0, subsystem: 1),
         RingCompletion(key: 2, error: 0, result0: 2, result1: 0, detail: 0),
       ])
     // Only the second message reached the channel.

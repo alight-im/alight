@@ -136,9 +136,12 @@ public struct KernelRingChannelWork<Backend: PortRingBackend & PortNotifications
   ) -> Bool {
     let end: UInt64
     switch table.reader.pinWithinEpoch(name, kind: TarwinKind.channel, need: TarwinRights.write) {
-    case .invalidHandle: return refuse(2, key: key, port: port, at: now, queue: &queue, kind: 10)
-    case .wrongType: return refuse(3, key: key, port: port, at: now, queue: &queue, kind: 10)
-    case .accessDenied: return refuse(4, key: key, port: port, at: now, queue: &queue, kind: 10)
+    case .invalidHandle:
+      return refuse(2, key: key, port: port, at: now, queue: &queue, kind: callCompletionKind)
+    case .wrongType:
+      return refuse(3, key: key, port: port, at: now, queue: &queue, kind: callCompletionKind)
+    case .accessDenied:
+      return refuse(4, key: key, port: port, at: now, queue: &queue, kind: callCompletionKind)
     case .found(let grant):
       unsafe end = grant.header.pointee.koid
       unsafe grant.drop { unsafe tableStillHolds($0) }
@@ -152,7 +155,9 @@ public struct KernelRingChannelWork<Backend: PortRingBackend & PortNotifications
       queue.parkWhenCancelled(operation)
       && queue.deferWork(operation, operands: (block, deadline, name), extra: callWorkSubmit)
     if !parked {
-      for _ in 0..<queue.finish(operation, at: now, result: { failed(90) }) {
+      for _ in 0..<queue.finish(
+        operation, at: now, result: { channelCallTerminalPacket(.transferFailed) })
+      {
         core.wakeOne(port: port)
       }
     }
@@ -165,6 +170,10 @@ public struct KernelRingChannelWork<Backend: PortRingBackend & PortNotifications
     kind: UInt32 = channelCompletionKind
   ) -> Bool {
     var packet = failed(error)
+    if kind == callCompletionKind {
+      packet.subsystem = channelCallCompletionKernelSubsystem
+      packet.errorFlags = channelCallTerminalImpliedErrorFlags(error)
+    }
     packet.key = key
     packet.kind = kind
     packet.timestamp = now

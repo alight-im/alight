@@ -93,14 +93,13 @@ public enum ServiceAsyncClient {
   /// Completion demultiplexing normally uses the caller-selected key first;
   /// validating the kind as well prevents a malformed transport edge from
   /// feeding another operation's packet to generated service decoding.
-  public static var completionKind: UInt32 { 10 }
+  public static var completionKind: UInt32 { channelCallCompletionKind }
 
   /// The completion flag meaning more packets follow for one operation. A
   /// service call is terminal exactly once, so this bit is contradictory in
-  /// its completion; other flag bits remain open to the port contract.
+  /// its completion. No other completion flag is defined for this kind, so
+  /// exact validation requires the whole word to be zero.
   public static var multishotFlag: UInt32 { 1 }
-
-  private static var kernelSubsystem: UInt16 { 1 }
 
   private static func closeResponseHandles<Channel: ServiceAsyncClientChannel & ~Copyable>(
     channel: inout Channel,
@@ -200,13 +199,13 @@ public enum ServiceAsyncClient {
   /// `submit`; generated code has already used the key passed to submission to route
   /// the packet. A kernel-subsystem error is a transport terminal outcome
   /// (timeout, cancellation, peer close, capacity failure and the like);
-  /// result1 capacity evidence is exact completion evidence and is never
-  /// treated as a moved object even though this one-transaction outcome type
-  /// does not preserve it separately. An
-  /// exact error in another subsystem is service evidence copied from the
-  /// reply. On success the response bytes are validated before generated
-  /// result decoding may consume them, and handles attached to malformed
-  /// evidence are closed through the transport.
+  /// result1 capacity evidence is exact completion evidence, never a moved
+  /// object count; BufferTooSmall preserves it as `neededHandles` so the
+  /// caller can resize its pinned response-handle storage. An exact error in
+  /// another subsystem is service evidence copied from the reply. On success
+  /// the response bytes are validated before generated result decoding may
+  /// consume them, and handles attached to malformed evidence are closed
+  /// through the transport.
   ///
   /// The function performs fixed work only: one packet validation, one fixed
   /// header parse and bounded count arithmetic. It never scans completion or
@@ -225,40 +224,32 @@ public enum ServiceAsyncClient {
     guard transaction != 0, completion.kind == completionKind, completion.flags == 0
     else { return .failed(.malformedTransport) }
 
+    // Validate the packet before interpreting either result lane. Its exact
+    // shape is the transport contract shared with the kernel: terminal flags
+    // only, no auxiliary data, no result object beside an error, and bounded
+    // capacity evidence. This does not make the response itself trustworthy;
+    // successful counts still gate the service-wire validation below.
+    let evidence = validateChannelCallCompletion(completion)
     if completion.error != 0 {
-      // §5.2's cross-field exactness rule is result0 == 0 for every error.
-      // result1 is not a result object there: kernel transport evidence such
-      // as BufferTooSmall uses it for the needed handle capacity. A copied
-      // service error has no such transport evidence and keeps both lanes zero.
-      guard completion.result0 == 0,
-        completion.subsystem == kernelSubsystem || completion.result1 == 0
-      else { return .failed(.malformedTransport) }
-      let error = ServiceWireError(
-        code: completion.error, subsystem: completion.subsystem,
-        flags: completion.errorFlags, detail: completion.detail)
-      guard error.isWireExact else { return .failed(.malformedTransport) }
-      return error.subsystem == kernelSubsystem
-        ? .failed(.transport(error)) : .serviceError(error)
+      guard case .failure(let error, let neededHandles) = evidence else {
+        return .failed(.malformedTransport)
+      }
+      return error.subsystem == channelCallCompletionKernelSubsystem
+        ? .failed(.transport(error, neededHandles: neededHandles)) : .serviceError(error)
     }
 
-    // Completion exactness gives a success no error metadata and no detail;
-    // accepting either would let a malformed transport edge smuggle a second
-    // meaning into an otherwise successful response. Once kind and terminal
-    // flags identify this as the call's completion, result1 is also evidence
-    // of how many capabilities the kernel attempted to install even when the
-    // rest of the packet is contradictory, so malformed success metadata is
-    // contained by the same all-or-nothing cleanup as malformed counts.
+    // Once kind and terminal flags identify this as the call's completion,
+    // result1 is also evidence of how many capabilities the kernel attempted
+    // to install even when the rest of the packet is contradictory, so
+    // malformed success metadata is contained by the same all-or-nothing
+    // cleanup as malformed counts.
     let completionHandleEvidence = completion.result1 >= UInt64(responseHandles.count)
       ? responseHandles.count : Int(completion.result1)
-    guard completion.subsystem == 0, completion.errorFlags == 0, completion.detail == 0,
-      completion.result0 <= UInt64(Int.max), completion.result1 <= UInt64(Int.max)
-    else {
+    guard case .reply(let byteCount, let handleCount) = evidence else {
       unsafe closeResponseHandles(
         channel: &channel, handles: responseHandles, count: completionHandleEvidence)
       return .failed(.malformedTransport)
     }
-    let byteCount = Int(completion.result0)
-    let handleCount = Int(completion.result1)
     let validation = unsafe serviceClientValidateResponse(
       response: response, responseHandleCapacity: responseHandles.count,
       byteCount: byteCount, handleCount: handleCount,

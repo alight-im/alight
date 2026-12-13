@@ -172,6 +172,11 @@ public struct Snapshot: Sequence, Sendable {
   /// the dictionary representation it replaces.
   public var count: Int { directoryPaths.count }
 
+  /// Number of file rows the index retains. The shared cache weighs entries
+  /// by this count: one tiny pathspec answer and one monorepo answer must not
+  /// cost the same against the daemon's memory bound.
+  public var fileCount: Int { items.count }
+
   /// The last path component. Paths entering Cairn use `/` on every system.
   private static func name(of path: String) -> String {
     guard let slash = path.lastIndex(of: "/") else { return path }
@@ -228,7 +233,6 @@ public actor View {
     var sequences = Set<UInt64>()
     for key in listings.keys { sequences.insert(key.sequence) }
     for key in snapshots.keys { sequences.insert(key) }
-    for key in partialSnapshots.keys { sequences.insert(key.sequence) }
     guard sequences.count > 3 else { return }
     let floor = sequences.sorted().suffix(3).first ?? 0
     for key in Array(listings.keys) where key.sequence < floor {
@@ -237,19 +241,13 @@ public actor View {
     for key in Array(snapshots.keys) where key < floor {
       snapshots.removeValue(forKey: key)
     }
-    for key in Array(partialSnapshots.keys) where key.sequence < floor {
-      partialSnapshots.removeValue(forKey: key)
-    }
   }
-  /// Every folder at a sequence from one request (see `snapshot`).
+  /// Every folder at a sequence from one request (see `snapshot`). Partial
+  /// coverages deliberately stay only in the daemon-wide cache: pinning every
+  /// dirty-path combination again in every workspace would defeat that
+  /// cache's memory bound, while the shared lookup is already a dictionary
+  /// hit when the immutable answer is hot.
   private var snapshots: [UInt64: Snapshot] = [:]
-  /// Partial snapshots by the normalized repository roots they fetched.
-  private var partialSnapshots: [PartialSnapshotKey: Snapshot] = [:]
-
-  private struct PartialSnapshotKey: Hashable {
-    var sequence: UInt64
-    var roots: [String]
-  }
 
   private struct ListingKey: Hashable {
     var sequence: UInt64
@@ -362,6 +360,11 @@ public actor View {
   /// Off once the server refuses folders by id (an older server, or an
   /// account that may not read the whole repository): listings go by path.
   private var treesById = true
+  /// Whether one immutable tree listing has already been answered. Then a
+  /// later missing tree id is evidence about that foreign or stale id, not
+  /// evidence that the server forgot the route, so one copied marker must not
+  /// disable every other workspace fill by immutable id.
+  private var treeIdRouteProven = false
 
   /// The tree id of `directory` at `sequence`, from its parent's listing
   /// (itself found by tree id); nil when the folder has none to give.
@@ -380,31 +383,44 @@ public actor View {
 
   /// The listing of tree `treeId` from memory, disk or the server; nil when
   /// the server will not answer by id, so the caller lists by path.
-  private func listing(api: any WorkspaceApi, treeId: String) async throws -> Listing? {
+  func listing(api: any WorkspaceApi, treeId: String) async throws -> Listing? {
     // Tree ids name immutable content, so one daemon-wide memory copy is
     // correct for every workspace at every sequence; the disk copy already
     // deduplicated the fetch, this deduplicates the decode.
     if let known = SharedTreeListings.shared.listing(scope: cacheScope, treeId: treeId) {
+      treeIdRouteProven = true
       return known
     }
     if let stored = storedListing(treeId) {
+      treeIdRouteProven = true
       SharedTreeListings.shared.remember(stored, scope: cacheScope, treeId: treeId)
       return stored
     }
+    guard treesById else { return nil }
     do {
       let answer = try await api.get("/repos/\(percentEncode(repo))/trees/\(percentEncode(treeId))")
       let entries = try (answer["entries"] ?? .null).decoded(Listing.self)
+      treeIdRouteProven = true
       remember(entries, treeId: treeId)
       return entries
     } catch {
       let text = String(describing: error)
-      if text.contains("forbidden") || text.contains("403") || text.contains("404")
-        || text.contains("not found")
-      {
-        // The route is unknown here, or this account lists by path.
+      if text.contains("forbidden") || text.contains("403") {
+        // This account lists by path.
         treesById = false
+        return nil
       }
-      return nil
+      if text.contains("404") || text.contains("not found") {
+        // Before any tree answer, a missing response may mean an older server
+        // does not have the route at all. Once the route has answered, the
+        // same response is simply this foreign or stale tree id missing.
+        if !treeIdRouteProven { treesById = false }
+        return nil
+      }
+      // A transient failure is not evidence that the immutable tree became
+      // listable by some mutable path: renaming must never fall back to the
+      // wrong contents because the network dropped one request.
+      throw error
     }
   }
 
@@ -506,56 +522,63 @@ public actor View {
       snapshots[sequence] = sharedFull
       return sharedFull
     }
-    let key = PartialSnapshotKey(sequence: sequence, roots: roots)
-    if let hit = partialSnapshots[key] {
-      return hit
-    }
-    var items: [SnapshotFile] = []
-    var seen: Set<String> = []
-    if roots.count == 1, let root = roots.first {
-      for item in try await snapshotItemsCovering(api: api, at: sequence, root: root)
-      where seen.insert(item.path).inserted {
-        items.append(item)
-      }
-    } else {
-      // Dirty-path scans often name many sibling files. Their rows are
-      // independent immutable answers, so waiting for each root's round-trip
-      // one after another makes the scan cost grow with the event count even
-      // when the server is healthy. A small bounded group keeps that latency
-      // at the slowest root rather than the sum, without turning an overflow
-      // into hundreds of simultaneous requests.
-      let workerCount = min(4, roots.count)
-      let covered = try await withThrowingTaskGroup(
-        of: (index: Int, items: [SnapshotFile]).self
-      ) { group in
-        var answers: [(index: Int, items: [SnapshotFile])] = []
-        answers.reserveCapacity(roots.count)
-        var next = 0
-        var running = 0
-        while next < roots.count || running > 0 {
-          while running < workerCount && next < roots.count {
-            let index = next
-            let root = roots[index]
-            next += 1
-            running += 1
-            group.addTask {
-              (index, try await self.snapshotItemsCovering(api: api, at: sequence, root: root))
-            }
-          }
-          guard running > 0, let answer = try await group.next() else { break }
-          running -= 1
-          answers.append(answer)
-        }
-        return answers
-      }
-      for answer in covered.sorted(by: { $0.index < $1.index }) {
-        for item in answer.items where seen.insert(item.path).inserted {
+    // Length-prefixing makes the combination of roots one unambiguous cache
+    // key. The leading NUL cannot begin a repository path, so partial
+    // coverages can never collide with the root keys used for `/files` rows
+    // or full snapshots. Sharing the built index here matters as much as
+    // sharing the rows: dirty-path scans in fifty workspaces often name the
+    // same generated files, and even distinct combinations are governed by
+    // the daemon-wide memory bound rather than pinned once per workspace.
+    let coverage = "\u{0}partial:" + roots.map { "\($0.utf8.count):\($0)" }.joined()
+    let folders = try await SharedSnapshotItems.shared.fetchSnapshot(
+      scope: cacheScope, repo: repo, sequence: sequence, path: coverage
+    ) {
+      var items: [SnapshotFile] = []
+      var seen: Set<String> = []
+      if roots.count == 1, let root = roots.first {
+        for item in try await self.snapshotItemsCovering(api: api, at: sequence, root: root)
+        where seen.insert(item.path).inserted {
           items.append(item)
         }
+      } else {
+        // Dirty-path scans often name many sibling files. Their rows are
+        // independent immutable answers, so waiting for each root's round-trip
+        // one after another makes the scan cost grow with the event count even
+        // when the server is healthy. A small bounded group keeps that latency
+        // at the slowest root rather than the sum, without turning an overflow
+        // into hundreds of simultaneous requests.
+        let workerCount = min(4, roots.count)
+        let covered = try await withThrowingTaskGroup(
+          of: (index: Int, items: [SnapshotFile]).self
+        ) { group in
+          var answers: [(index: Int, items: [SnapshotFile])] = []
+          answers.reserveCapacity(roots.count)
+          var next = 0
+          var running = 0
+          while next < roots.count || running > 0 {
+            while running < workerCount && next < roots.count {
+              let index = next
+              let root = roots[index]
+              next += 1
+              running += 1
+              group.addTask {
+                (index, try await self.snapshotItemsCovering(api: api, at: sequence, root: root))
+              }
+            }
+            guard running > 0, let answer = try await group.next() else { break }
+            running -= 1
+            answers.append(answer)
+          }
+          return answers
+        }
+        for answer in covered.sorted(by: { $0.index < $1.index }) {
+          for item in answer.items where seen.insert(item.path).inserted {
+            items.append(item)
+          }
+        }
       }
+      return Self.makeSnapshot(items)
     }
-    let folders = Self.makeSnapshot(items)
-    partialSnapshots[key] = folders
     noteSequence(sequence)
     return folders
   }

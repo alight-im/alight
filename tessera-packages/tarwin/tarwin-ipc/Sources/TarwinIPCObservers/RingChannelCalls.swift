@@ -135,7 +135,8 @@ public struct RingChannelCallExecutor<
   ) -> PortPacket {
     var packet = PortPacket()
     packet.error = error
-    packet.subsystem = 1  // Kernel
+    packet.subsystem = channelCallCompletionKernelSubsystem
+    packet.errorFlags = channelCallTerminalImpliedErrorFlags(error)
     packet.detail = detail
     return packet
   }
@@ -244,8 +245,8 @@ public struct RingChannelCallExecutor<
 
       guard let owner = OperationHandle(process: process, name: object),
         let operation = queue.reserve(
-          object: pair.endpointKoid(end), key: key, kind: 10, owner: owner,
-          attachment: reservation.attachment)
+          object: pair.endpointKoid(end), key: key, kind: channelCallCompletionKind,
+          owner: owner, attachment: reservation.attachment)
       else {
         precondition(calls.abandon(reservation), "unactivated channel call could not be abandoned")
         return .capacity

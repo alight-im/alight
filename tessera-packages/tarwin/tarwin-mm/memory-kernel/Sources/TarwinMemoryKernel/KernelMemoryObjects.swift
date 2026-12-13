@@ -102,7 +102,7 @@ extension KernelMemorySpace {
     // discardable rollback can release it. Anonymous creation usually leaves
     // its pages demand-zero, but sampling the completed serialized attempt is
     // still the one edge discipline every mutation path shares.
-    if created != nil, let pressure {
+    if created != nil, let pressure = unsafe pressure {
       _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: `pressure` is the composition's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
     }
     return created
@@ -175,7 +175,7 @@ extension KernelMemorySpace {
     // Restoration allocates ordinary backing even when a later byte-range
     // refusal makes the read itself false.
     if read != nil {
-      if let pressure {
+      if let pressure = unsafe pressure {
         _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for `createObject`.
       } else {
         sampleFreeMemoryPressure(machine)
@@ -427,7 +427,7 @@ extension KernelMemorySpace {
     }
     // Truncation releases backing, and compressed or swapped backing can be
     // restored while the object space reshapes the object.
-    if resized != nil, let pressure {
+    if resized != nil, let pressure = unsafe pressure {
       _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for `createObject`.
     }
     return resized
@@ -605,7 +605,7 @@ extension KernelMemorySpace {
     // Destruction is one of the largest upward free-memory edges in the
     // composition-owned lifecycle: it can release resident, compressed,
     // swapped and contiguous reservation ownership in one serialized attempt.
-    if destroyed != nil, let pressure {
+    if destroyed != nil, let pressure = unsafe pressure {
       _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for `createObject`.
     }
     return destroyed

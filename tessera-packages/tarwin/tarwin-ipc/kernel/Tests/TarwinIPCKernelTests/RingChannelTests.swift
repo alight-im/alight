@@ -73,6 +73,8 @@ struct RingCompletion: Equatable {
   var result0: UInt64
   var result1: UInt64
   var detail: UInt64
+  var subsystem: UInt16 = 0
+  var errorFlags: UInt16 = 0
 }
 
 /// A process with a ring-backed port in a kernel whose `Port.enter` carries
@@ -206,7 +208,8 @@ final class ChannelRingUser {
       seen.append(
         RingCompletion(
           key: pair(0), error: record.words[2], result0: pair(8), result1: pair(10),
-          detail: pair(4)))
+          detail: pair(4), subsystem: UInt16(truncatingIfNeeded: record.words[3]),
+          errorFlags: UInt16(truncatingIfNeeded: record.words[3] >> 16)))
     }
     return seen
   }

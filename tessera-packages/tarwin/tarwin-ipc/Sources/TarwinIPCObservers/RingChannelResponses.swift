@@ -191,7 +191,8 @@ public struct RingChannelResponseExecutor<
       let move = unsafe discardHandles(names: names, table: &table, events: &events)
       let moveError = ringChannelResponseMoveError(move)
       let packet = ringChannelResponseTerminal(
-        moveError ?? .bufferTooSmall(requiredBytes: UInt64(byteCount)))
+        moveError ?? .bufferTooSmall(
+          requiredBytes: UInt64(byteCount), requiredHandles: UInt64(handleCount)))
       let done = finish(pending, packet: packet, at: now, ports: &ports)
       return .consumed(
         writeError: moveError?.code ?? 0, wakePort: done.port, wake: done.count)

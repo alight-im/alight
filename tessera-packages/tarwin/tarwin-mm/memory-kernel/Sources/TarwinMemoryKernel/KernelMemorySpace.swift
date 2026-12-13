@@ -1251,7 +1251,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     // edges; swap and restoration work inside the same serialized attempt
     // can allocate as well. Sampling here keeps manual reclamation on the
     // same threshold baseline as the pressure thread's own pass.
-    if step != nil, let pressure {
+    if step != nil, let pressure = unsafe pressure {
       _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: `pressure` is the composition's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
     }
     return step ?? nil
@@ -1297,7 +1297,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     // ordinary inventory even though its bytes moved to another frame. That
     // permanent loss is a downward free-memory edge and belongs to the same
     // threshold observation discipline as allocation.
-    if result != nil, let pressure {
+    if result != nil, let pressure = unsafe pressure {
       _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for `reclaimStep`.
     }
     return result ?? nil
@@ -1483,7 +1483,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         unsafe composition.pointee.pinObject(object, pageRange: pageRange)  // Invariant: as above; the pin is of live object state under the memory lock.
       }
     }
-    if pinned != nil, let pressure {
+    if pinned != nil, let pressure = unsafe pressure {
       _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: `pressure` is the composition's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
     }
     return pinned ?? false
@@ -1580,7 +1580,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       }
       return true
     }
-    if pinned != nil, let pressure {
+    if pinned != nil, let pressure = unsafe pressure {
       _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for the pinning operation above.
     }
     return pinned ?? false

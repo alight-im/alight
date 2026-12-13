@@ -270,6 +270,10 @@ final class RingChannelCallExecutorTests: XCTestCase {
     XCTAssertEqual(completion.kind, 10)
     XCTAssertEqual(completion.error, 24)
     XCTAssertEqual(completion.subsystem, 1)
+    XCTAssertEqual(completion.errorFlags, 4)
+    XCTAssertEqual(
+      validateChannelCallCompletion(completion),
+      .failure(ServiceWireError(code: 24, subsystem: 1, flags: 4, detail: 0), neededHandles: 0))
   }
 
 

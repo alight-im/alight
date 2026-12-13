@@ -8,7 +8,8 @@
 //! exclusive lock, least recently used first.
 //!
 //! Port of `client/src/cache.rs`. The actor serializes each id's download:
-//! two readers of the same blob share one request.
+//! two readers of the same blob share one request, and overlapping prefetches
+//! share the pack already carrying that immutable blob.
 
 import BLAKE3
 import CairnAPIExternalFramework
@@ -43,6 +44,50 @@ private struct PackedBlob: Sendable {
   let size: Int
 }
 
+/// The completion one blob download or one pack shares with every caller
+/// waiting on any of its blobs. Unlike a per-blob task, one object can be
+/// indexed under every id in the pack: overlapping prefetches join the same
+/// immutable work instead of asking the server for the same bytes again.
+private final class BlobFlight: @unchecked Sendable {
+  private let lock = NSLock()
+  private var result: Result<Void, Error>?
+  private var waiters: [CheckedContinuation<Void, Error>] = []
+
+  func value() async throws {
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      join(continuation)
+    }
+  }
+
+  /// The synchronous half of joining the flight, so no platform lock is
+  /// taken directly in an asynchronous context.
+  private func join(_ continuation: CheckedContinuation<Void, Error>) {
+    lock.lock()
+    if let result {
+      lock.unlock()
+      continuation.resume(with: result)
+    } else {
+      waiters.append(continuation)
+      lock.unlock()
+    }
+  }
+
+  func finish(_ result: Result<Void, Error>) {
+    lock.lock()
+    guard self.result == nil else {
+      lock.unlock()
+      return
+    }
+    self.result = result
+    let waiting = waiters
+    waiters = []
+    lock.unlock()
+    for waiter in waiting {
+      waiter.resume(with: result)
+    }
+  }
+}
+
 /// Whether `id` looks like a blob id: 64 hex digits.
 public func isBlobId(_ id: String) -> Bool {
   id.utf8.count == 64 && id.utf8.allSatisfy(\.isASCIIHexDigit)
@@ -68,7 +113,9 @@ public actor BlobCache {
   /// The eviction index every blob written or served is recorded in.
   public nonisolated let index: CacheIndex
   /// Downloads already running, by blob id — one request per id at a time.
-  private var inFlight: [String: Task<Data, Error>] = [:]
+  /// Every id in one pack points at the pack's shared flight, so overlapping
+  /// prefetches join it rather than packing the same immutable bytes again.
+  private var inFlight: [String: BlobFlight] = [:]
   /// Bytes of pack answers in flight across every workspace this cache
   /// serves. The cache is shared daemon-wide, so this bound is machine-wide
   /// there rather than multiplied by however many folders hydrate at once;
@@ -105,7 +152,7 @@ public actor BlobCache {
   }
 
   /// A fresh temporary file for blob `id` in `partialDirectory`.
-  private func partialFile(for id: String) throws -> URL {
+  private nonisolated func partialFile(for id: String) throws -> URL {
     try FileManager.default.createDirectory(at: partialDirectory, withIntermediateDirectories: true)
     return partialDirectory.appendingPathComponent(
       "\(id).\(ProcessInfo.processInfo.processIdentifier).\(UInt32.random(in: .min ... .max)).part")
@@ -115,7 +162,7 @@ public actor BlobCache {
   /// may have put the same blob there first: a copy that verifies is kept
   /// and this one dropped, so the ledger counts the blob once. A damaged
   /// file there is replaced, and the ledger counts the difference.
-  private func install(_ temporary: URL, at path: URL, size: Int, evictable: Bool = true) throws {
+  private nonisolated func install(_ temporary: URL, at path: URL, size: Int, evictable: Bool = true) throws {
     let destination = path.path(percentEncoded: false)
     let previous = statusOf(path)
     if previous != nil, readIfValid(path, id: path.lastPathComponent) != nil {
@@ -149,30 +196,66 @@ public actor BlobCache {
     guard isBlobId(id) else {
       throw ClientError("`\(id)` is not a blob id")
     }
-    let path = path(of: id)
-    if let bytes = readIfValid(path, id: id) {
-      Self.noteUse(path, index: index)
-      return bytes
-    }
-    if let running = inFlight[id] {
-      return try await running.value
-    }
-    let download = Task {
-      let bytes = try await api.blob(id)
-      guard blobId(of: bytes) == id else {
-        throw ClientError("blob \(id) arrived damaged")
+    // A trim can win the race just after an immutable download lands. Read
+    // the installed copy after joining the flight, and retry that narrow
+    // race once rather than answering zero or damaged bytes.
+    for _ in 0..<2 {
+      let path = path(of: id)
+      if let bytes = readIfValid(path, id: id) {
+        Self.noteUse(path, index: index)
+        return bytes
       }
-      try FileManager.default.createDirectory(
-        at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-      // Write aside, then rename: a reader never sees half a blob.
-      let temporary = try self.partialFile(for: id)
-      try bytes.write(to: temporary)
-      try self.install(temporary, at: path, size: bytes.count)
-      return bytes
+      let flight: BlobFlight
+      if let running = inFlight[id] {
+        flight = running
+      } else {
+        flight = BlobFlight()
+        inFlight[id] = flight
+        // Completion clears the in-flight marker, not whichever caller
+        // happens to survive. A caller cancelled while others still wait
+        // must neither abandon their immutable content download nor clear
+        // the marker early and let the next reader start a duplicate. The
+        // detached task is outside the cache actor so a large write cannot
+        // serialize unrelated cache lookups behind it.
+        Task.detached {
+          do {
+            _ = try await self.downloadUnpacked(api: api, id: id)
+            await self.finishDownloads([id], flight: flight, result: .success(()))
+          } catch {
+            await self.finishDownloads([id], flight: flight, result: .failure(error))
+          }
+        }
+      }
+      try await flight.value()
+      if let bytes = readIfValid(path, id: id) {
+        Self.noteUse(path, index: index)
+        return bytes
+      }
     }
-    inFlight[id] = download
-    defer { inFlight[id] = nil }
-    return try await download.value
+    throw ClientError("blob \(id) was removed from the cache while it was being read")
+  }
+
+  /// Downloads and installs one verified blob. This is nonisolated so the
+  /// network wait and disk write stay off the cache actor; only the
+  /// in-flight ledger needs the actor.
+  private nonisolated func downloadUnpacked(api: any WorkspaceApi, id: String) async throws -> Data {
+    let bytes = try await api.blob(id)
+    guard blobId(of: bytes) == id else {
+      throw ClientError("blob \(id) arrived damaged")
+    }
+    try keep(bytes, id: id)
+    return bytes
+  }
+
+  /// Clears completed download markers on the cache actor, then releases
+  /// every waiter.
+  private func finishDownloads(
+    _ ids: [String], flight: BlobFlight, result: Result<Void, Error>
+  ) {
+    for id in ids where inFlight[id] === flight {
+      inFlight.removeValue(forKey: id)
+    }
+    flight.finish(result)
   }
 
   /// The blob's file in the store, downloading it first when it is not
@@ -233,9 +316,22 @@ public actor BlobCache {
   ) async throws -> Int {
     let packSize = max(1, packSize)
     var seen = Set<String>()
-    let missing = ids.filter { id in
-      isBlobId(id) && seen.insert(id).inserted && inFlight[id] == nil
-        && !FileManager.default.fileExists(atPath: path(of: id).path(percentEncoded: false))
+    var missing: [String] = []
+    var flights: [BlobFlight] = []
+    var flightKeys = Set<ObjectIdentifier>()
+    func note(_ flight: BlobFlight) {
+      if flightKeys.insert(ObjectIdentifier(flight)).inserted {
+        flights.append(flight)
+      }
+    }
+    for id in ids where isBlobId(id) && seen.insert(id).inserted {
+      if FileManager.default.fileExists(atPath: path(of: id).path(percentEncoded: false)) {
+        continue
+      }
+      missing.append(id)
+      if let running = inFlight[id] {
+        note(running)
+      }
     }
     guard !missing.isEmpty else { return 0 }
 
@@ -243,7 +339,7 @@ public actor BlobCache {
     let unknownSize = Self.packByteLimit / packSize
     var packs: [[PackedBlob]] = []
     var packBytes = 0
-    for id in missing {
+    for id in missing where inFlight[id] == nil {
       let blob = PackedBlob(id: id, size: sizes[id].map { Int(clamping: $0) } ?? unknownSize)
       if let last = packs.last, last.count < packSize, packBytes + blob.size <= Self.packByteLimit {
         packs[packs.count - 1].append(blob)
@@ -253,10 +349,48 @@ public actor BlobCache {
         packBytes = blob.size
       }
     }
-    do {
-      try await forEachConcurrent(4, packs) { pack in
-        try await self.fetchPack(api: api, pack)
+    // Register every id in a pack before any pack task can finish. Each id
+    // shares one flight object: an overlapping prefetch or reader joins the
+    // immutable download already in progress instead of asking for the same
+    // content again. This critical section has no suspension, so no second
+    // prefetch can observe half of a pack registered.
+    for pack in packs {
+      let flight = BlobFlight()
+      note(flight)
+      for blob in pack {
+        inFlight[blob.id] = flight
       }
+      let idsInPack = pack.map(\.id)
+      Task.detached {
+        do {
+          try await self.fetchPack(api: api, pack)
+          await self.finishDownloads(idsInPack, flight: flight, result: .success(()))
+        } catch {
+          await self.finishDownloads(idsInPack, flight: flight, result: .failure(error))
+        }
+      }
+    }
+
+    var firstFailure: Error?
+    await withTaskGroup(of: Result<Void, Error>.self) { group in
+      for flight in flights {
+        group.addTask {
+          do {
+            try await flight.value()
+            return .success(())
+          } catch {
+            return .failure(error)
+          }
+        }
+      }
+      for await result in group {
+        if case .failure(let error) = result, firstFailure == nil {
+          firstFailure = error
+        }
+      }
+    }
+    do {
+      if let firstFailure { throw firstFailure }
     } catch is BlobPackUnavailable {
       try await forEachConcurrent(8, missing) { id in
         _ = try await self.get(api: api, id: id)
@@ -284,7 +418,7 @@ public actor BlobCache {
         // names it so the server's packing of it can be fixed.
         FileHandle.standardError.write(Data(
           "cairn: blob \(pack[0].id) fetched unpacked: \(failure)\n".utf8))
-        _ = try await get(api: api, id: pack[0].id)
+        _ = try await downloadUnpacked(api: api, id: pack[0].id)
         return
       }
       let half = pack.count / 2
@@ -308,7 +442,7 @@ public actor BlobCache {
   }
 
   /// Writes verified bytes under their id: beside, then renamed into place.
-  private func keep(_ bytes: Data, id: String) throws {
+  private nonisolated func keep(_ bytes: Data, id: String) throws {
     let path = path(of: id)
     try FileManager.default.createDirectory(
       at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -367,7 +501,7 @@ public actor BlobCache {
   }
 
   /// A cached blob, verified against its id; `nil` when absent or damaged.
-  private func readIfValid(_ path: URL, id: String) -> Data? {
+  private nonisolated func readIfValid(_ path: URL, id: String) -> Data? {
     do {
       let bytes = try Data(contentsOf: path)
       return blobId(of: bytes) == id ? bytes : nil

@@ -304,9 +304,9 @@ private actor SnapshotFetchGate {
     started = true
   }
 
-  func waitForRelease() async {
+  func waitForRelease() async throws {
     while !released {
-      try? await Task.sleep(nanoseconds: 1_000_000)
+      try await Task.sleep(nanoseconds: 1_000_000)
     }
   }
 
@@ -315,18 +315,104 @@ private actor SnapshotFetchGate {
   }
 }
 
+/// A blob server whose one answer stays unfinished until the test releases it.
+private actor BlockingBlobServer: WorkspaceApi {
+  private let gate = SnapshotFetchGate()
+  private let answer: Data
+
+  init(answer: Data) {
+    self.answer = answer
+  }
+
+  func invocations() async -> Int { await gate.invocations }
+  func started() async -> Bool { await gate.started }
+
+  func release() async {
+    await gate.release()
+  }
+
+  func get(_ path: String) async throws -> JSONValue { .null }
+  func post(_ path: String, body: JSONValue) async throws -> JSONValue { .null }
+  func postBytes(_ path: String, _ body: Data) async throws -> JSONValue { .null }
+  func bytes(_ path: String) async throws -> Data { Data() }
+  func blob(_ id: String) async throws -> Data {
+    await gate.start()
+    try await gate.waitForRelease()
+    return answer
+  }
+  func blobsPack(_ ids: [String]) async throws -> [Data]? { nil }
+  func uploadMissing(_ files: [(blobId: String, path: URL)]) async throws -> Int { 0 }
+  func main(repo: String) async throws -> UInt64 { 0 }
+}
+
 @Suite("daemon-wide immutable snapshot fetches")
 struct SharedSnapshotFetchTests {
+  @Test func leastRecentlyUsedImmutableAnswersEvictBeyondTheDaemonMemoryBound() {
+    let cache = SharedSnapshotItems(retainedRowLimit: 4)
+    let row = SnapshotFile(path: "dir/file.txt", blob: blobId(of: Data("contents".utf8)), executable: false)
+    for path in ["a", "b", "c", "d"] {
+      cache.store([row], scope: "scope", repo: "repo", sequence: 1, path: path)
+    }
+    cache.storeSnapshot(
+      Snapshot(items: [row]), scope: "scope", repo: "repo", sequence: 1, path: "c")
+
+    // Uses protect `d` and `a` even though they were stored first; the two
+    // coldest answers leave when `e` crosses the four-row bound.
+    #expect(cache.items(scope: "scope", repo: "repo", sequence: 1, path: "d") != nil)
+    #expect(cache.items(scope: "scope", repo: "repo", sequence: 1, path: "a") != nil)
+    cache.store([row], scope: "scope", repo: "repo", sequence: 1, path: "e")
+
+    #expect(cache.items(scope: "scope", repo: "repo", sequence: 1, path: "b") == nil)
+    #expect(cache.snapshot(scope: "scope", repo: "repo", sequence: 1, path: "c") == nil)
+    #expect(cache.items(scope: "scope", repo: "repo", sequence: 1, path: "c") == nil)
+    for path in ["a", "d", "e"] {
+      #expect(cache.items(scope: "scope", repo: "repo", sequence: 1, path: path) != nil)
+    }
+    #expect(cache.retainedRowCount == 3)
+  }
+
+  @Test func aCancelledBlobCallerNeitherAbandonsNorDuplicatesTheSharedDownload() async throws {
+    let home = try Home()
+    let answer = Data("the blob every reader is waiting for".utf8)
+    let server = BlockingBlobServer(answer: answer)
+    let cache = home.cache
+    let id = blobId(of: answer)
+    let first = Task { @Sendable in
+      try await cache.get(api: server, id: id)
+    }
+    var started = false
+    for _ in 0..<1_000 {
+      if await server.started() {
+        started = true
+        break
+      }
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    #expect(started)
+
+    first.cancel()
+    let second = Task { @Sendable in
+      try await cache.get(api: server, id: id)
+    }
+    #expect(await server.invocations() == 1)
+    await server.release()
+
+    #expect(try await second.value == answer)
+    #expect(await server.invocations() == 1)
+    #expect(try await home.cache.get(api: server, id: id) == answer)
+    #expect(await server.invocations() == 1)
+  }
+
   @Test func concurrentWorkspacesShareOneInFlightFetchEvenAfterACallerLeaves() async throws {
     let scope = "shared-fetch-\(UUID().uuidString)"
     let expected = [SnapshotFile(path: "dir/file.txt", blob: blobId(of: Data("contents".utf8)), executable: false)]
     let gate = SnapshotFetchGate()
     let operation: @Sendable () async throws -> [SnapshotFile] = {
       await gate.start()
-      await gate.waitForRelease()
+      try await gate.waitForRelease()
       return expected
     }
-    let first = Task {
+    let first = Task { @Sendable in
       try await SharedSnapshotItems.shared.fetch(
         scope: scope, repo: "repo", sequence: 1, path: "", operation: operation)
     }
@@ -343,7 +429,7 @@ struct SharedSnapshotFetchTests {
     // The first caller going away (a timeout or command cancellation) is not
     // a reason to abandon immutable work every other workspace is waiting for.
     first.cancel()
-    let second = Task {
+    let second = Task { @Sendable in
       try await SharedSnapshotItems.shared.fetch(
         scope: scope, repo: "repo", sequence: 1, path: "", operation: operation)
     }
@@ -359,10 +445,10 @@ struct SharedSnapshotFetchTests {
     let gate = SnapshotFetchGate()
     let operation: @Sendable () async throws -> Snapshot = {
       await gate.start()
-      await gate.waitForRelease()
+      try await gate.waitForRelease()
       return Snapshot(items: items)
     }
-    let first = Task {
+    let first = Task { @Sendable in
       try await SharedSnapshotItems.shared.fetchSnapshot(
         scope: scope, repo: "repo", sequence: 1, path: "", operation: operation)
     }
@@ -375,7 +461,7 @@ struct SharedSnapshotFetchTests {
       try await Task.sleep(nanoseconds: 1_000_000)
     }
     #expect(started)
-    let second = Task {
+    let second = Task { @Sendable in
       try await SharedSnapshotItems.shared.fetchSnapshot(
         scope: scope, repo: "repo", sequence: 1, path: "", operation: operation)
     }

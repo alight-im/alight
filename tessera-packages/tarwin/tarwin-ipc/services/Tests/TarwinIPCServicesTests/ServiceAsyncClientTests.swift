@@ -302,7 +302,24 @@ final class ServiceAsyncClientTests: XCTestCase {
         response: UnsafeRawBufferPointer(response), responseHandles: responseHandles)
       XCTAssertEqual(
         capacityOutcome,
-        .failed(.transport(ServiceWireError(code: 7, subsystem: 1, flags: 0, detail: 48))))
+        .failed(
+          .transport(
+            ServiceWireError(code: 7, subsystem: 1, flags: 0, detail: 48), neededHandles: 2)))
+
+      let transfer = ServiceWireError(code: 90, subsystem: 1, flags: 2, detail: 77)
+      let transferOutcome = ServiceAsyncClient.complete(
+        channel: &channel, completion: asyncPacket(error: transfer),
+        transaction: 1, ordinal: ordinal(),
+        response: UnsafeRawBufferPointer(response), responseHandles: responseHandles)
+      XCTAssertEqual(transferOutcome, .failed(.transport(transfer)))
+
+      var missingFlags = asyncPacket(error: transfer)
+      missingFlags.errorFlags = 0
+      let inexactTransfer = ServiceAsyncClient.complete(
+        channel: &channel, completion: missingFlags,
+        transaction: 1, ordinal: ordinal(),
+        response: UnsafeRawBufferPointer(response), responseHandles: responseHandles)
+      XCTAssertEqual(inexactTransfer, .failed(.malformedTransport))
 
       var objectsInError = asyncPacket(error: service)
       objectsInError.result0 = 1
@@ -376,7 +393,7 @@ final class ServiceAsyncClientTests: XCTestCase {
   func testContradictoryCompletionMetadataIsMalformedTransport() {
     withBuffers { _, _, response, responseHandles in
       var channel = ScriptedAsyncChannel()
-      for mutation in 0..<6 {
+      for mutation in 0..<7 {
         var packet = asyncPacket(bytes: 32)
         switch mutation {
         case 0: packet.kind = 3
@@ -384,7 +401,8 @@ final class ServiceAsyncClientTests: XCTestCase {
         case 2: packet.detail = 1
         case 3: packet.subsystem = 1
         case 4: packet.errorFlags = 1
-        default: packet.flags = 0x8000_0000
+        case 5: packet.flags = 0x8000_0000
+        default: packet.aux = 1
         }
         let outcome = ServiceAsyncClient.complete(
           channel: &channel, completion: packet,
@@ -601,6 +619,34 @@ final class ServiceAsyncClientTests: XCTestCase {
       XCTAssertEqual(table.count, 0)
       XCTAssertEqual(table.cancel(channel: &channel, key: key), .unknownKey)
       XCTAssertEqual(channel.cancelKeys, [key])
+    }
+  }
+
+  func testTableCompletionPreservesBufferTooSmallHandleEvidence() {
+    withTable(capacity: 1) { table in
+      var channel = ScriptedAsyncChannel()
+      let buffers = AsyncBufferSet()
+      var encoder = AsyncOneByteRequest()
+      let submitted = table.submit(
+        channel: &channel, ordinal: ordinal(), version: 1, encoder: &encoder,
+        request: buffers.request, requestHandles: buffers.requestHandles,
+        response: buffers.response, responseHandles: buffers.responseHandles,
+        deadline: .max)
+      guard case .submitted(let key, _) = submitted else {
+        return XCTFail("submission failed: \(submitted)")
+      }
+
+      let capacity = ServiceWireError(code: 7, subsystem: 1, flags: 0, detail: 48)
+      var packet = asyncPacket(error: capacity)
+      packet.key = key
+      packet.result1 = 2
+      XCTAssertEqual(
+        table.complete(channel: &channel, completion: packet),
+        .completed(
+          key: key,
+          outcome: .failed(.transport(capacity, neededHandles: 2)),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: false)))
+      XCTAssertEqual(table.count, 0)
     }
   }
 

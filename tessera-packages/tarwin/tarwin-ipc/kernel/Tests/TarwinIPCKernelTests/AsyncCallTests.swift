@@ -633,7 +633,11 @@ final class AsyncCallTests: XCTestCase {
     XCTAssertEqual(user.ring.enter(), 0)
     XCTAssertEqual(
       user.ring.completions(),
-      [RingCompletion(key: 6, error: 24, result0: 0, result1: 0, detail: 0)])
+      [
+        RingCompletion(
+          key: 6, error: 24, result0: 0, result1: 0, detail: 0,
+          subsystem: 6, errorFlags: 4)
+      ])
     XCTAssertEqual(
       user.host.writableAccesses, writableBefore,
       "an exact error completes without pinning response memory")
@@ -704,12 +708,15 @@ final class AsyncCallTests: XCTestCase {
     let kernel = CallHost(channels: 2)
     let user = CallUser(kernel, kernel.host.process(handles: 16))
     let (a, b) = user.ring.kernel.createPair()
+    let (c, _) = user.ring.kernel.createPair()
     let port = user.createPort()
-    XCTAssertEqual(user.call(a, transaction: 3, port: port, key: 4, capacity: 24), 0)
-    user.serve(b, body: [UInt8](repeating: 7, count: 16))
+    XCTAssertEqual(
+      user.call(a, transaction: 3, port: port, key: 4, capacity: 24, handles: 0), 0)
+    user.serve(b, body: [UInt8](repeating: 7, count: 16), handles: [c])
     let waited = user.wait(port)
     XCTAssertEqual(waited.done.map(\.error), [7])
     XCTAssertEqual(waited.done.first?.detail, 40)
+    XCTAssertEqual(waited.done.first?.result1, 1)
     XCTAssertNotEqual(user.ring.kernel.take(a).status, 0)
   }
 

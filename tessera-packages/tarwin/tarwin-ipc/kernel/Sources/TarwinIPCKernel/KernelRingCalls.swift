@@ -31,7 +31,8 @@ private func tableStillHolds(_ header: UnsafePointer<ObjectHeader>) {}
 @_semantics("tarwin.context.any")
 private func callFailed(_ error: UInt32, detail: UInt64 = 0, result1: UInt64 = 0) -> PortPacket {
   var packet = failed(error, detail: detail, result1: result1)
-  packet.subsystem = 1  // Kernel
+  packet.subsystem = channelCallCompletionKernelSubsystem
+  packet.errorFlags = channelCallTerminalImpliedErrorFlags(error)
   return packet
 }
 
@@ -366,13 +367,15 @@ extension KernelRingPortContext {
               }
               // The caller's own threads read the reply as ordinary input.
               guard Self.headAnswers(&pair, end, transaction, &transfers) else {
-                return callFailed(22)
+                return channelCallTerminalPacket(.busy)
               }
               _ = unsafe pair.discardNext(
                 at: end, transfers: &transfers, retire: { unsafe lifecycle.retire($0) },
                 notify: notify)
               if case .bufferTooSmall(let needBytes, let needHandles) = status {
-                return callFailed(7, detail: UInt64(needBytes), result1: UInt64(needHandles))
+                return channelCallTerminalPacket(
+                  .bufferTooSmall(
+                    requiredBytes: UInt64(needBytes), requiredHandles: UInt64(needHandles)))
               }
               return callFailed(status == .ok ? 90 : channelError(status))
             }

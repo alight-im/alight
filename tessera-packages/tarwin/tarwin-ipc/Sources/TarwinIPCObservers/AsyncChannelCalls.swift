@@ -120,11 +120,9 @@ public struct AsyncChannelCalls<C: ChannelCallCaller>: CallProvider {
           // Timeout is an outcome of the call, not of its submission: it is
           // the call's completion, as it would have been a moment later.
           guard error == 25 else { return .refused(error, detail) }
-          var packet = PortPacket()
+          var packet = channelCallTerminalPacket(.timeout)
           packet.key = key
-          packet.error = error
-          packet.subsystem = 1  // Kernel
-          packet.kind = 10  // Service
+          packet.kind = channelCallCompletionKind
           packet.timestamp = now
           guard queue.postKernel(packet) else { return .full }
           notifications.wakeOne(port: id)

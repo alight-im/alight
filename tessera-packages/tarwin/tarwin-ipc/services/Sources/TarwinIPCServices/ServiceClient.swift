@@ -59,15 +59,18 @@ public protocol ServiceClientRequestEncoder {
 }
 
 /// Why one call cannot produce a typed service reply. Transport errors keep
-/// their structured kernel error exactly. Malformed generated requests never
-/// enter the channel; malformed transport or response evidence is not decoded
-/// as a service result by partial-header guessing.
+/// their structured kernel error exactly. `neededHandles` is asynchronous
+/// BufferTooSmall completion evidence when the transport provides it; it is
+/// not part of the structured Error word and is zero for every transport
+/// failure without such evidence. Malformed generated requests never enter
+/// the channel; malformed transport or response evidence is not decoded as a
+/// service result by partial-header guessing.
 public enum ServiceClientFailure: Equatable {
   case malformedRequest
   case malformedTransport
   case malformedResponse
   case responseIdentityMismatch
-  case transport(ServiceWireError)
+  case transport(ServiceWireError, neededHandles: Int = 0)
 }
 
 /// The validated outcome of one service call. A successful reply exposes the

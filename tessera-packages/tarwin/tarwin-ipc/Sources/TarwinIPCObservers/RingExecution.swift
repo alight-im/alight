@@ -142,7 +142,7 @@ private func coreCompletionKind(_ opcode: UInt32) -> UInt32 {
   case .signalWait: return 1
   case .timerSet, .timerSetPeriodic: return 2
   case .channelWrite, .channelRead: return 3
-  case .channelCall: return 10
+  case .channelCall: return channelCallCompletionKind
   case nil: return 0
   }
 }
@@ -167,6 +167,13 @@ public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications & ~C
     packet.error = error
     packet.detail = detail
     packet.kind = kind
+    // A Channel.call outcome posted at this edge is submission/transport
+    // evidence owned by the kernel contract; service replies complete later
+    // through the response executor with their own subsystem intact.
+    if kind == channelCallCompletionKind, error != 0 {
+      packet.subsystem = channelCallCompletionKernelSubsystem
+      packet.errorFlags = channelCallTerminalImpliedErrorFlags(error)
+    }
     packet.result0 = result0
     packet.result1 = result1
     packet.aux = aux
@@ -293,7 +300,7 @@ public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications & ~C
           process: process, object: submission.object, parameterBlock: parameterBlock,
           deadline: submission.deadline, key: key, table: &table, at: now,
           port: port, queue: &queue),
-        port: port, queue: &queue, key: key, kind: 10, at: now)
+        port: port, queue: &queue, key: key, kind: channelCallCompletionKind, at: now)
     }
   }
 

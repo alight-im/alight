@@ -22,6 +22,9 @@ actor BenchApi: WorkspaceApi {
   let newest: UInt64
   let blobs: [String: Data]
   let changedFilesByDirectory: [String: [SnapshotFile]]
+  let treeListings: [String: [ViewEntry]]
+  /// Tree ids the base `/tree` listings report for direct child folders.
+  let directoryTreeIds: [String: String]
   let packLatencyNanoseconds: UInt64
   /// How many unrelated requests crowd the lost creation's recovery scan.
   let recoveryCreations: Int
@@ -29,6 +32,8 @@ actor BenchApi: WorkspaceApi {
   /// scan or sync costs.
   private(set) var filesRequestsServed = 0
   private(set) var filesRowsServed = 0
+  /// How many individual blob requests readers made.
+  private(set) var blobRequestsServed = 0
   /// How many blob pack requests a prefetch made.
   private(set) var packRequestsServed = 0
   /// How many folder listings a scan or sync asked for. Status must scale
@@ -40,7 +45,8 @@ actor BenchApi: WorkspaceApi {
 
   init(
     items: [SnapshotFile], changes: [SnapshotFile] = [], newest: UInt64 = 1,
-    blobs: [String: Data] = [:], packLatencyNanoseconds: UInt64 = 1_000_000,
+    blobs: [String: Data] = [:], treeListings: [String: [ViewEntry]] = [:],
+    directoryTreeIds: [String: String] = [:], packLatencyNanoseconds: UInt64 = 1_000_000,
     recoveryCreations: Int = 0
   ) {
     self.items = items
@@ -50,6 +56,8 @@ actor BenchApi: WorkspaceApi {
     changedFilesByDirectory = Dictionary(grouping: changes) { file in
       file.path.split(separator: "/").dropLast().joined(separator: "/")
     }
+    self.treeListings = treeListings
+    self.directoryTreeIds = directoryTreeIds
     self.packLatencyNanoseconds = packLatencyNanoseconds
     self.recoveryCreations = recoveryCreations
     dropCreationAnswer = recoveryCreations > 0
@@ -135,17 +143,39 @@ actor BenchApi: WorkspaceApi {
         })
       ])
     }
+    if path.contains("/trees/"), let id = path.components(separatedBy: "/trees/").last {
+      guard let entries = treeListings[id] else { throw ClientError("not found: tree") }
+      filesRowsServed += entries.count
+      return .object(["entries": .array(entries.map { entry in
+        .object([
+          "name": .string(entry.name),
+          "kind": .string(entry.kind),
+          "id": .string(entry.id),
+          "executable": .bool(entry.executable),
+          "size": entry.size.map { .number(Double($0)) } ?? .null,
+        ])
+      })])
+    }
     if path.contains("/tree") {
       treeRequestsServed += 1
       let directory = query(path, "path") ?? ""
       let files = query(path, "at") == String(newest) ? changedFilesByDirectory[directory] ?? [] : []
-      return .object(["entries": .array(files.map { file in
+      var entries: [JSONValue] = files.map { file in
         .object([
           "name": .string(String(file.path.split(separator: "/").last ?? "")),
           "kind": .string("file"), "id": .string(file.blob),
           "executable": .bool(file.executable), "size": file.size.map { .number(Double($0)) } ?? .null,
         ])
-      })])
+      }
+      let prefix = directory.isEmpty ? "" : directory + "/"
+      for (path, id) in directoryTreeIds where path != directory && path.hasPrefix(prefix) {
+        let rest = path.dropFirst(prefix.count)
+        guard !rest.isEmpty, !rest.contains("/") else { continue }
+        entries.append(.object([
+          "name": .string(String(rest)), "kind": .string("dir"), "id": .string(id),
+        ]))
+      }
+      return .object(["entries": .array(entries)])
     }
     return .null
   }
@@ -193,6 +223,7 @@ actor BenchApi: WorkspaceApi {
   func postBytes(_ path: String, _ body: Data) async throws -> JSONValue { .null }
   func bytes(_ path: String) async throws -> Data { Data() }
   func blob(_ id: String) async throws -> Data {
+    blobRequestsServed += 1
     guard let bytes = blobs[id] else { throw ClientError("no blob \(id)") }
     return bytes
   }
@@ -423,13 +454,20 @@ func usage() -> Never {
     diff-warm             clean diff after the metadata cache is hot
     sync-snapshot         the file list at a sequence 20 landings past the base
     snapshot-concurrent   thirty-two workspaces fetching one uncached snapshot together
+    snapshot-cache-scale  sixty-four distinct immutable answers against the daemon memory bound
+    blob-concurrent       thirty-two readers fetching one uncached blob together
     sync-apply            apply and commit --files incoming files with the undo log enabled
     fetch-prefetch        packed cache prefetch of every file's blob
+    fetch-prefetch-overlap  two overlapping prefetches share immutable pack downloads
     push-recovery         reconcile a lost creation answer past --files newer
                           unrelated requests
     diff-pathological     diff a --files-line file rewritten with unrelated lines
     output-size           iterative measurement of a generated-output tree
     output-remove         iterative removal of a generated-output tree
+    backing-rename-placeholders  a dataless tree of --files placeholders renamed without downloading it
+    status-unfilled-tree     scan a moved unfilled tree of --files placeholders
+                             without downloading their blobs
+    status-unfilled-replace  scan one unfilled tree copied over another at scale
     inode-renames         2,000 build-output renames with --files paths already
                           numbered (the file system's path ↔ inode map)
     mount-unlink-forget   --files create/unlink/forget lifecycles through the
@@ -552,15 +590,106 @@ func writeTree(root: URL, files: Int, fileBytes: Int) async throws -> [SnapshotF
   }
 }
 
+/// One sparse backing placeholder for the rename benchmark. Production
+/// placeholders are made inside `CairnExternalFramework`; the benchmark
+/// reproduces the same on-disk shape without exporting that implementation
+/// detail as public API only for measurement.
+func writeBenchSparsePlaceholder(_ file: URL, blob: String, size: Int) throws {
+  try FileManager.default.createDirectory(
+    at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try Data().write(to: file)
+  let handle = try FileHandle(forWritingTo: file)
+  try handle.truncate(atOffset: UInt64(size))
+  try handle.close()
+  let result = file.path(percentEncoded: false).withCString { path in
+    blob.withCString { marker in
+      #if canImport(Darwin)
+        setxattr(path, BackingAttributes.blob, marker, blob.utf8.count, 0, 0)
+      #elseif canImport(Glibc)
+        setxattr(path, BackingAttributes.blob, marker, blob.utf8.count, 0)
+      #else
+        -1
+      #endif
+    }
+  }
+  guard result == 0 else {
+    throw ClientError("mark benchmark placeholder \(file.lastPathComponent)")
+  }
+}
+
+/// One physically empty backing directory whose xattr names immutable tree
+/// content, matching the projection's unfilled-directory shape.
+func writeBenchUnfilledDirectory(_ directory: URL, treeId: String) throws {
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  let result = directory.path(percentEncoded: false).withCString { path in
+    treeId.withCString { marker in
+      #if canImport(Darwin)
+        setxattr(path, BackingAttributes.unfilled, marker, treeId.utf8.count, 0, 0)
+      #elseif canImport(Glibc)
+        setxattr(path, BackingAttributes.unfilled, marker, treeId.utf8.count, 0)
+      #else
+        -1
+      #endif
+    }
+  }
+  guard result == 0 else {
+    throw ClientError("mark benchmark unfilled directory \(directory.lastPathComponent)")
+  }
+}
+
+private func benchJoin(_ parent: String, _ name: String) -> String {
+  parent.isEmpty ? name : parent + "/" + name
+}
+
+/// Immutable folder listings mirroring one flat `/files` snapshot. Ids are
+/// opaque to the client, so content-hash-shaped test ids are sufficient.
+func benchTreeId(for directory: String) -> String {
+  blobId(of: Data(("tree:" + directory).utf8))
+}
+
+func benchTreeListings(_ items: [SnapshotFile]) -> (root: String, listings: [String: [ViewEntry]], ids: [String: String]) {
+  func id(for directory: String) -> String {
+    benchTreeId(for: directory)
+  }
+  var childDirectories: [String: Set<String>] = [:]
+  var childFiles: [String: [SnapshotFile]] = [:]
+  var directories: Set<String> = [""]
+  for item in items {
+    let parts = item.path.split(separator: "/").map(String.init)
+    var parent = ""
+    for component in parts.dropLast() {
+      childDirectories[parent, default: []].insert(component)
+      parent = benchJoin(parent, component)
+      directories.insert(parent)
+    }
+    childFiles[parent, default: []].append(item)
+  }
+  var listings: [String: [ViewEntry]] = [:]
+  for directory in directories {
+    var entries = (childDirectories[directory] ?? []).sorted().map { name in
+      ViewEntry(name: name, kind: "dir", id: id(for: benchJoin(directory, name)))
+    }
+    entries.append(contentsOf: (childFiles[directory] ?? []).sorted { $0.path < $1.path }.map { file in
+      ViewEntry(
+        name: String(file.path.split(separator: "/").last ?? ""), kind: "file", id: file.blob,
+        executable: file.executable, size: file.size)
+    })
+    listings[id(for: directory)] = entries
+  }
+  return (
+    root: id(for: ""), listings: listings,
+    ids: Dictionary(uniqueKeysWithValues: directories.map { ($0, id(for: $0)) }))
+}
+
 func makeWorkspace(
-  root: URL, home: URL, api: BenchApi, id: String
+  root: URL, home: URL, api: BenchApi, id: String, full: Bool = true
 ) -> Workspace {
   Workspace(
     api: api,
     cache: BlobCache(directory: home.appendingPathComponent("blobs", isDirectory: true)),
     state: WorkspaceState(
       id: id, repo: "bench", root: root.path(percentEncoded: false), base: 1,
-      populated: [""], full: true),
+      populated: [""], full: full),
     store: LocalStore(home: home))
 }
 
@@ -630,7 +759,8 @@ do {
   }
   let needsSeededTree = !options.cases.isDisjoint(with: [
     "snapshot-load", "status-cold", "status-warm", "status-warm-restart", "status-path",
-    "diff-warm", "sync-snapshot", "snapshot-concurrent", "fetch-prefetch",
+    "diff-warm", "sync-snapshot", "snapshot-concurrent", "fetch-prefetch", "fetch-prefetch-overlap",
+    "status-unfilled-tree", "status-unfilled-replace",
   ])
   if !options.useExisting, needsSeededTree {
     let written = try await writeTree(root: root, files: options.files, fileBytes: options.fileBytes)
@@ -818,6 +948,147 @@ do {
       "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"snapshot-concurrent-server\",\"files\":\(options.files),\"workspaces\":\(workspaceCount),\"filesRequestsServed\":\(requests),\"rowsServed\":\(rows)}"
     )
   }
+  if options.cases.contains("status-unfilled-tree") {
+    // A moved unfilled folder physically contains only its tree marker. The
+    // scan must expand that immutable structure and hash no sparse zero fill:
+    // cost follows directory entries and immutable tree listings, never blob
+    // bytes, however large the tree's files are.
+    let store = LocalStore(home: home)
+    guard let baseItems = store.loadSnapshot(repo: "bench", sequence: 1, prefix: "")?.items,
+      !baseItems.isEmpty
+    else { throw ClientError("status-unfilled-tree needs the seeded base snapshot") }
+    let trees = benchTreeListings(baseItems)
+    let scanApi = BenchApi(items: baseItems, treeListings: trees.listings)
+    let scanRoot = options.root.appendingPathComponent("unfilled-tree-root", isDirectory: true)
+    let scanHome = options.root.appendingPathComponent("unfilled-tree-home", isDirectory: true)
+    try? FileManager.default.removeItem(at: scanRoot)
+    try? FileManager.default.removeItem(at: scanHome)
+    try FileManager.default.createDirectory(at: scanRoot, withIntermediateDirectories: true)
+    try writeBenchUnfilledDirectory(scanRoot.appendingPathComponent("moved", isDirectory: true), treeId: trees.root)
+    let scanned = makeWorkspace(root: scanRoot, home: scanHome, api: scanApi, id: "unfilled-tree", full: false)
+    _ = try await measure(
+      label: options.label, caseName: "status-unfilled-tree", files: options.files,
+      fileBytes: options.fileBytes, repeatIndex: 0, changes: { $0.changes.count }
+    ) {
+      try await scanned.status()
+    }
+    let blobReads = await scanApi.blobRequestsServed
+    if blobReads != 0 {
+      throw ClientError("scanning an unfilled tree downloaded \(blobReads) blobs")
+    }
+    let fileRows = await scanApi.filesRowsServed
+    print(
+      "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"status-unfilled-tree-server\",\"files\":\(options.files),\"fileRowsServed\":\(fileRows),\"blobRequestsServed\":\(blobReads)}"
+    )
+  }
+  if options.cases.contains("status-unfilled-replace") {
+    // Replacing one base folder with another unfilled immutable tree is the
+    // difficult sparse-scan case: equality must be decided by tree ids, then
+    // only the differing replacement is structured. The file blobs still
+    // never come down, however many files those folders contain.
+    guard options.files >= 200 else {
+      throw ClientError("status-unfilled-replace needs --files of at least 200")
+    }
+    let store = LocalStore(home: home)
+    guard let baseItems = store.loadSnapshot(repo: "bench", sequence: 1, prefix: "")?.items,
+      !baseItems.isEmpty
+    else { throw ClientError("status-unfilled-replace needs the seeded base snapshot") }
+    let trees = benchTreeListings(baseItems)
+    let target = "d00/d00"
+    let replacement = "d00/d01"
+    guard let replacementId = trees.ids[replacement], trees.ids[target] != nil,
+      trees.listings[replacementId] != nil
+    else { throw ClientError("the seeded benchmark tree has no replacement middle folder") }
+    let scanApi = BenchApi(
+      items: baseItems, treeListings: trees.listings, directoryTreeIds: trees.ids)
+    let scanRoot = options.root.appendingPathComponent("unfilled-replace-root", isDirectory: true)
+    let scanHome = options.root.appendingPathComponent("unfilled-replace-home", isDirectory: true)
+    try? FileManager.default.removeItem(at: scanRoot)
+    try? FileManager.default.removeItem(at: scanHome)
+    try FileManager.default.createDirectory(at: scanRoot, withIntermediateDirectories: true)
+    try writeBenchUnfilledDirectory(
+      scanRoot.appendingPathComponent(target, isDirectory: true), treeId: replacementId)
+    let scanned = makeWorkspace(root: scanRoot, home: scanHome, api: scanApi, id: "unfilled-replace", full: false)
+    _ = try await measure(
+      label: options.label, caseName: "status-unfilled-replace", files: options.files,
+      fileBytes: options.fileBytes, repeatIndex: 0, changes: { $0.changes.count }
+    ) {
+      try await scanned.status()
+    }
+    let blobReads = await scanApi.blobRequestsServed
+    if blobReads != 0 {
+      throw ClientError("scanning a replaced unfilled tree downloaded \(blobReads) blobs")
+    }
+    let fileRows = await scanApi.filesRowsServed
+    let treeRequests = await scanApi.treeRequestsServed
+    print(
+      "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"status-unfilled-replace-server\",\"files\":\(options.files),\"fileRowsServed\":\(fileRows),\"treeRequestsServed\":\(treeRequests),\"blobRequestsServed\":\(blobReads)}"
+    )
+  }
+  if options.cases.contains("snapshot-cache-scale") {
+    // Distinct roots and sequences are where the shared cache used to grow
+    // without bound. Every lane forces a real copy, so dropping a lane's
+    // cache entry releases its rows rather than merely moving a shared array.
+    let blob = blobId(of: Data("snapshot-cache-scale".utf8))
+    var prototype: [SnapshotFile] = []
+    prototype.reserveCapacity(options.files)
+    for index in 0..<options.files {
+      prototype.append(
+        SnapshotFile(
+          path: repositoryPath(for: index), blob: blob, executable: false,
+          size: UInt64(options.fileBytes)))
+    }
+    let scope = "snapshot-cache-scale-\(UUID().uuidString)"
+    _ = try await measure(
+      label: options.label, caseName: "snapshot-cache-scale", files: options.files,
+      fileBytes: options.fileBytes, repeatIndex: 0,
+      changes: { retained in retained }
+    ) {
+      var retained = 0
+      for lane in 0..<64 {
+        var rows = prototype
+        if !rows.isEmpty {
+          rows[0].size = UInt64(lane)
+        }
+        SharedSnapshotItems.shared.store(
+          rows, scope: scope, repo: "bench", sequence: 1, path: "lane-\(lane)")
+        retained = SharedSnapshotItems.shared.retainedRowCount
+      }
+      return retained
+    }
+  }
+  if options.cases.contains("blob-concurrent") {
+    // The small end of a fleet machine is thirty-two readers hydrating the
+    // same file at once. Content-addressed immutable work must cost the
+    // server one request, not one per reader.
+    let payload = fileContents(index: 0, count: options.fileBytes)
+    let id = blobId(of: payload)
+    let concurrentApi = BenchApi(items: [], blobs: [id: payload])
+    let cache = BlobCache(
+      directory: options.root.appendingPathComponent("blob-concurrent-blobs", isDirectory: true))
+    _ = try await measure(
+      label: options.label, caseName: "blob-concurrent", files: options.files,
+      fileBytes: options.fileBytes, repeatIndex: 0,
+      changes: { completed in completed }
+    ) {
+      try await withThrowingTaskGroup(of: Data.self) { group in
+        for _ in 0..<32 {
+          group.addTask {
+            try await cache.get(api: concurrentApi, id: id)
+          }
+        }
+        var completed = 0
+        while let bytes = try await group.next() {
+          completed += bytes == payload ? 1 : 0
+        }
+        return completed
+      }
+    }
+    let requests = await concurrentApi.blobRequestsServed
+    print(
+      "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"blob-concurrent-server\",\"fileBytes\":\(options.fileBytes),\"readers\":32,\"blobRequestsServed\":\(requests)}"
+    )
+  }
   if options.cases.contains("fetch-prefetch") {
     let store = LocalStore(home: home)
     guard let base = store.loadSnapshot(repo: "bench", sequence: 1, prefix: "")?.items,
@@ -842,6 +1113,51 @@ do {
     let packs = await fetchApi.packRequestsServed
     print(
       "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"fetch-prefetch-pack-requests\",\"files\":\(options.files),\"packRequestsServed\":\(packs / options.repeats)}"
+    )
+  }
+  if options.cases.contains("fetch-prefetch-overlap") {
+    let store = LocalStore(home: home)
+    guard let base = store.loadSnapshot(repo: "bench", sequence: 1, prefix: "")?.items,
+      !base.isEmpty
+    else { throw ClientError("fetch-prefetch-overlap needs the seeded base snapshot") }
+    var blobContents: [String: Data] = [:]
+    for item in base {
+      blobContents[item.blob] = try Data(contentsOf: root.appendingPathComponent(item.path))
+    }
+    let overlapApi = BenchApi(
+      items: base, blobs: blobContents, packLatencyNanoseconds: 20_000_000)
+    for repeatIndex in 0..<options.repeats {
+      let cache = BlobCache(
+        directory: options.root.appendingPathComponent("prefetch-overlap-blobs-\(repeatIndex)", isDirectory: true))
+      _ = try await measure(
+        label: options.label, caseName: "fetch-prefetch-overlap", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { downloaded in downloaded }
+      ) {
+        let first = Task {
+          try await cache.prefetch(api: overlapApi, ids: base.map(\.blob))
+        }
+        var started = false
+        for _ in 0..<100 {
+          if await overlapApi.packRequestsServed > 0 {
+            started = true
+            break
+          }
+          try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        guard started else { throw ClientError("the first prefetch never reached the server") }
+        async let second = cache.prefetch(api: overlapApi, ids: base.map(\.blob))
+        let secondDownloaded = try await second
+        return try await first.value + secondDownloaded
+      }
+    }
+    let idealPacks = (base.count + 255) / 256 * options.repeats
+    let packs = await overlapApi.packRequestsServed
+    if packs != idealPacks {
+      throw ClientError("overlapping prefetches used \(packs) pack requests for one immutable set's \(idealPacks)")
+    }
+    print(
+      "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"fetch-prefetch-overlap-server\",\"files\":\(options.files),\"packRequestsServed\":\(packs)}"
     )
   }
   if options.cases.contains("daemon-restore") {
@@ -1036,6 +1352,40 @@ do {
     }
     if await transport.requests != 0 {
       throw ClientError("credential maintenance made a request for an unexpired credential")
+    }
+  }
+  if options.cases.contains("backing-rename-placeholders") {
+    // Moving a dataless build tree must be one metadata rename however many
+    // placeholders it contains. Their bytes are immutable and already named
+    // by the xattr moving with them; downloading the tree first is both the
+    // wedge and the false scaling this benchmark guards against.
+    let backingRoot = options.root.appendingPathComponent("backing-files", isDirectory: true)
+    let backingHome = options.root.appendingPathComponent("backing-home", isDirectory: true)
+    try FileManager.default.createDirectory(at: backingRoot, withIntermediateDirectories: true)
+    let contents = Data("dataless contents".utf8)
+    let blob = blobId(of: contents)
+    let api = BenchApi(items: [], blobs: [blob: contents])
+    let workspace = makeWorkspace(root: backingRoot, home: backingHome, api: api, id: "backing-bench")
+    let backing = Backing(workspace: workspace, files: backingRoot, persistentInodes: false)
+    let tree = backingRoot.appendingPathComponent("tree", isDirectory: true)
+    for index in 0..<options.files {
+      try writeBenchSparsePlaceholder(
+        tree.appendingPathComponent("object-\(index).o"), blob: blob, size: contents.count)
+    }
+    let downloadsBefore = await api.blobRequestsServed
+    for repeatIndex in 0..<options.repeats {
+      let from = repeatIndex % 2 == 0 ? "tree" : "moved"
+      let to = repeatIndex % 2 == 0 ? "moved" : "tree"
+      _ = try await measure(
+        label: options.label, caseName: "backing-rename-placeholders", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex, changes: { _ in 1 }
+      ) {
+        try await backing.rename(Backing.rootInode, name: from, toParent: Backing.rootInode, name: to)
+        return 1
+      }
+    }
+    if await api.blobRequestsServed != downloadsBefore {
+      throw ClientError("renaming a placeholder tree downloaded it")
     }
   }
   if options.cases.contains("config-save") {

@@ -609,7 +609,7 @@ final class KernelRingChannelPollingTests: XCTestCase {
     XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 0))
     XCTAssertEqual(
       user.ring.completions(),
-      [RingCompletion(key: 5, error: 25, result0: 0, result1: 0, detail: 0)])
+      [RingCompletion(key: 5, error: 25, result0: 0, result1: 0, detail: 0, subsystem: 1)])
     XCTAssertEqual(
       user.ring.kernel.take(b).bytes, CallUser.message(21, reply: false, body: [9, 9]))
     XCTAssertEqual(kernel.space.pointee.boundCount, 0)

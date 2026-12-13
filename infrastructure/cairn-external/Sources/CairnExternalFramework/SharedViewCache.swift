@@ -18,6 +18,11 @@ public enum StringInterner {
   }
 
   private static let shards = (0..<shardCount).map { _ in Shard() }
+  /// Entries per shard before the shard starts over. Interning deduplicates
+  /// memory; it is never a lifetime promise. Pathspec roots and generated
+  /// paths churn over years, so an unbounded table would itself grow with
+  /// history. Live strings are interned again by their very next rows.
+  private static let maximumShardEntries = 8192
 
   /// The process-wide copy of `string`. Identity is not promised, equality
   /// is: anything comparing by value behaves exactly as before, while the
@@ -28,11 +33,14 @@ public enum StringInterner {
     guard string.count > 1 else { return string }
     var hasher = Hasher()
     hasher.combine(string)
-    let shard = shards[abs(hasher.finalize() % shardCount)]
+    let shard = shards[(hasher.finalize() & Int.max) % shardCount]
     shard.lock.lock()
     if let canonical = shard.table[string] {
       shard.lock.unlock()
       return canonical
+    }
+    if shard.table.count >= maximumShardEntries {
+      shard.table.removeAll(keepingCapacity: true)
     }
     shard.table[string] = string
     shard.lock.unlock()
@@ -146,16 +154,50 @@ public final class SharedSnapshotItems: @unchecked Sendable {
   /// `fetches`; indexing a monorepo is itself work fifty workspaces must share.
   private var snapshotFetches: [Key: SharedFetchFlight<Snapshot>] = [:]
   /// Newest sequence stored per scope+repo+path, so older sequences can
-  /// leave once the fleet has moved past them.
+  /// leave once the fleet has moved past them. The count beside each lane is
+  /// what keeps this itself bounded: thousands of dirty pathspec roots over a
+  /// long daemon uptime must not leave an eviction lane behind after their
+  /// immutable answers are gone.
   private var newest: [String: UInt64] = [:]
+  private var laneCounts: [String: Int] = [:]
+  /// The keys in one eviction lane. Sequence cleanup must be proportional
+  /// to that lane, never to every dirty pathspec root the daemon has seen.
+  private var keysByLane: [String: Set<Key>] = [:]
+  /// How many file rows each key retains. Rows and the materialized index
+  /// of the same immutable answer share their row strings, so one weight per
+  /// key avoids charging the same corpus twice.
+  private var costs: [Key: Int] = [:]
+  /// Last-use clock per key. Eviction scans this only when the byte-heavy
+  /// row bound is exceeded, never on a hot lookup.
+  private var lastAccess: [Key: UInt64] = [:]
+  private var accessClock: UInt64 = 0
+  private var retainedRows = 0
 
   /// How many sequences behind the newest a row set may be before it is
   /// dropped. A sync in progress can still be reading the sequence it
   /// started at while a newer one arrives, so one behind the current is
   /// not enough.
   private static let retainedSequenceWindow: UInt64 = 2
+  /// Daemon-wide row weight kept in memory. Everything here has an atomic
+  /// copy on disk, so crossing this bound drops the coldest immutable answers
+  /// rather than letting dozens of roots, sequences and repositories grow the
+  /// daemon without limit. One answer larger than the bound is still kept
+  /// while it is the newest; it is the price of answering that scan at all.
+  static let retainedRowLimit = 500_000
+  private let rowLimit: Int
 
-  private init() {}
+  init(retainedRowLimit: Int? = nil) {
+    rowLimit = max(1, retainedRowLimit ?? Self.retainedRowLimit)
+  }
+
+  /// The row weight currently held, for cache diagnostics and scale
+  /// benchmarks. This is a weight, not an exact byte count: row strings and
+  /// arrays can be shared with snapshots and callers.
+  public var retainedRowCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return retainedRows
+  }
 
   /// `scope` namespaces the answer to the disk cache it mirrors: one
   /// daemon's workspaces share a store home and therefore the memory copy,
@@ -163,17 +205,23 @@ public final class SharedSnapshotItems: @unchecked Sendable {
   /// an independent cache for free — fake answers at colliding test
   /// sequences must never leak between workspaces.
   public func items(scope: String, repo: String, sequence: UInt64, path: String) -> [SnapshotFile]? {
+    let key = Key(scope: scope, repo: repo, sequence: sequence, path: path)
     lock.lock()
     defer { lock.unlock() }
-    return rows[Key(scope: scope, repo: repo, sequence: sequence, path: path)]
+    guard let hit = rows[key] else { return nil }
+    touchLocked(key)
+    return hit
   }
 
   /// The shared materialized index of a root at a sequence, when another
   /// workspace has already built it.
   public func snapshot(scope: String, repo: String, sequence: UInt64, path: String) -> Snapshot? {
+    let key = Key(scope: scope, repo: repo, sequence: sequence, path: path)
     lock.lock()
     defer { lock.unlock() }
-    return snapshots[Key(scope: scope, repo: repo, sequence: sequence, path: path)]
+    guard let hit = snapshots[key] else { return nil }
+    touchLocked(key)
+    return hit
   }
 
   /// Keeps a materialized full-root index beside its rows. The value is
@@ -183,8 +231,12 @@ public final class SharedSnapshotItems: @unchecked Sendable {
     _ snapshot: Snapshot, scope: String, repo: String, sequence: UInt64, path: String
   ) {
     lock.lock()
-    snapshots[Key(scope: scope, repo: repo, sequence: sequence, path: path)] = snapshot
+    let key = Key(scope: scope, repo: repo, sequence: sequence, path: path)
+    snapshots[key] = snapshot
+    noteCostLocked(key, rows: snapshot.fileCount)
+    touchLocked(key)
     noteSequenceLocked(sequence, scope: scope, repo: repo, path: path)
+    enforceMemoryLimitLocked()
     lock.unlock()
   }
 
@@ -202,6 +254,7 @@ public final class SharedSnapshotItems: @unchecked Sendable {
     }
     let state = lock.withLock {
       if let hit = snapshots[key] {
+        touchLocked(key)
         return FetchState.cached(hit)
       }
       if let running = snapshotFetches[key] {
@@ -262,6 +315,7 @@ public final class SharedSnapshotItems: @unchecked Sendable {
     }
     let state = lock.withLock {
       if let hit = rows[key] {
+        touchLocked(key)
         return FetchState.rows(hit)
       }
       if let running = fetches[key] {
@@ -301,8 +355,80 @@ public final class SharedSnapshotItems: @unchecked Sendable {
   private func storeLocked(
     _ items: [SnapshotFile], scope: String, repo: String, sequence: UInt64, path: String
   ) {
-    rows[Key(scope: scope, repo: repo, sequence: sequence, path: path)] = items
+    let key = Key(scope: scope, repo: repo, sequence: sequence, path: path)
+    rows[key] = items
+    noteCostLocked(key, rows: items.count)
+    touchLocked(key)
     noteSequenceLocked(sequence, scope: scope, repo: repo, path: path)
+    enforceMemoryLimitLocked()
+  }
+
+  /// Accounts an immutable answer under `key`. Rows and a materialized index
+  /// of the same answer share one weight; the count never decreases because
+  /// a replacement for one immutable key should be the same answer, and a
+  /// corrupt or fake replacement is safer over-counted than under-counted.
+  private func noteCostLocked(_ key: Key, rows count: Int) {
+    let cost = max(1, count)
+    let old = costs[key] ?? 0
+    guard cost > old else { return }
+    if old == 0 {
+      let lane = lane(of: key)
+      laneCounts[lane, default: 0] += 1
+      keysByLane[lane, default: []].insert(key)
+    }
+    costs[key] = cost
+    retainedRows += cost - old
+  }
+
+  private func lane(of key: Key) -> String {
+    "\(key.scope)\n\(key.repo)\n\(key.path)"
+  }
+
+  private func touchLocked(_ key: Key) {
+    accessClock &+= 1
+    lastAccess[key] = accessClock
+  }
+
+  /// Drops every representation of one immutable answer. Callers already
+  /// holding it keep their copy alive, exactly like any other cache eviction;
+  /// this only stops the daemon-wide cache pinning it forever.
+  private func removeCachedLocked(_ key: Key) {
+    rows.removeValue(forKey: key)
+    snapshots.removeValue(forKey: key)
+    lastAccess.removeValue(forKey: key)
+    if let cost = costs.removeValue(forKey: key) {
+      retainedRows -= cost
+    }
+    let lane = lane(of: key)
+    if var keys = keysByLane[lane] {
+      keys.remove(key)
+      keysByLane[lane] = keys.isEmpty ? nil : keys
+    }
+    if let count = laneCounts[lane] {
+      if count <= 1 {
+        laneCounts.removeValue(forKey: lane)
+        newest.removeValue(forKey: lane)
+      } else {
+        laneCounts[lane] = count - 1
+      }
+    }
+  }
+
+  /// Evicts coldest answers in a batch once the row weight crosses the hard
+  /// bound. The hysteresis keeps eviction rare; the newest answer is always
+  /// protected because even one huge monorepo snapshot must remain usable.
+  private func enforceMemoryLimitLocked() {
+    guard retainedRows > rowLimit else { return }
+    let target = max(1, rowLimit - rowLimit / 4)
+    let coldestFirst = costs.keys.sorted {
+      (lastAccess[$0] ?? 0) < (lastAccess[$1] ?? 0)
+    }
+    guard let newest = coldestFirst.last else { return }
+    for key in coldestFirst {
+      guard retainedRows > target else { break }
+      if key == newest { continue }
+      removeCachedLocked(key)
+    }
   }
 
   /// Sequence eviction is per lane: rows under different roots are
@@ -311,7 +437,7 @@ public final class SharedSnapshotItems: @unchecked Sendable {
   private func noteSequenceLocked(
     _ sequence: UInt64, scope: String, repo: String, path: String
   ) {
-    let lane = "\(scope)\n\(repo)\n\(path)"
+    let lane = lane(of: Key(scope: scope, repo: repo, sequence: 0, path: path))
     let newestSequence = max(newest[lane] ?? 0, sequence)
     newest[lane] = newestSequence
     guard rows.count + snapshots.count > 8 else { return }
@@ -319,17 +445,11 @@ public final class SharedSnapshotItems: @unchecked Sendable {
       newestSequence > Self.retainedSequenceWindow
       ? newestSequence - Self.retainedSequenceWindow
       : 0
-    for candidate in Array(rows.keys)
+    for candidate in keysByLane[lane] ?? []
     where candidate.sequence < floor && candidate.scope == scope
       && candidate.repo == repo && candidate.path == path
     {
-      rows.removeValue(forKey: candidate)
-    }
-    for candidate in Array(snapshots.keys)
-    where candidate.sequence < floor && candidate.scope == scope
-      && candidate.repo == repo && candidate.path == path
-    {
-      snapshots.removeValue(forKey: candidate)
+      removeCachedLocked(candidate)
     }
   }
 }
@@ -349,8 +469,8 @@ public final class SharedTreeListings: @unchecked Sendable {
 
   private let lock = NSLock()
   private var listings: [Key: Listing] = [:]
-  /// Insertion order for bounded eviction; a reinserted listing moves to
-  /// the back so hot folders survive.
+  /// Insertion order for bounded eviction. A listing evicted while still hot
+  /// is decoded again from its immutable disk copy and reinserted at the back.
   private var order: [Key] = []
 
   /// Beyond this many folders the memory copy drops its older half. The

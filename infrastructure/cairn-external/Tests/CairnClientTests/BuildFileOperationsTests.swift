@@ -18,6 +18,8 @@ import Testing
 /// Serves blobs from memory.
 private actor BlobsInMemory: WorkspaceApi {
   var contents: [String: Data] = [:]
+  var trees: [String: [ViewEntry]] = [:]
+  private(set) var downloads = 0
 
   func put(_ bytes: Data) -> String {
     let id = blobId(of: bytes)
@@ -25,11 +27,31 @@ private actor BlobsInMemory: WorkspaceApi {
     return id
   }
 
-  func get(_ path: String) async throws -> JSONValue { .null }
+  func putTree(_ id: String, entries: [ViewEntry]) {
+    trees[id] = entries
+  }
+
+  func get(_ path: String) async throws -> JSONValue {
+    if path.contains("/trees/"), let id = path.components(separatedBy: "/trees/").last {
+      return .object([
+        "entries": .array((trees[id] ?? []).map { entry in
+          .object([
+            "name": .string(entry.name),
+            "kind": .string(entry.kind),
+            "id": .string(entry.id),
+            "executable": .bool(entry.executable),
+            "size": entry.size.map { .number(Double($0)) } ?? .null,
+          ])
+        })
+      ])
+    }
+    return .null
+  }
   func post(_ path: String, body: JSONValue) async throws -> JSONValue { .null }
   func postBytes(_ path: String, _ body: Data) async throws -> JSONValue { .null }
   func bytes(_ path: String) async throws -> Data { Data() }
   func blob(_ id: String) async throws -> Data {
+    downloads += 1
     guard let bytes = contents[id] else { throw ClientError("no blob \(id)") }
     return bytes
   }
@@ -248,6 +270,59 @@ struct BuildFileOperationsTests {
     #expect(fixture.orphanFiles().isEmpty)
     #expect(try await fixture.contents(of: third) == "third")
     #expect(await code { _ = try await fixture.backing.location(ofInode: staged) } == ENOENT)
+  }
+
+  /// Renaming a dataless tree is metadata only: the sparse files and their
+  /// blob markers move together, and reading one afterwards downloads it
+  /// under its new name. Hydrating the whole tree first would make moving a
+  /// large build tree cost its full contents and can wedge behind a dead
+  /// server even though no byte needed to move.
+  @Test func testRenameOfAPlaceholderTreeMovesItWithoutDownloading() async throws {
+    let fixture = try BackingFixture()
+    defer { fixture.remove() }
+    let contents = Data("object bytes".utf8)
+    let id = await fixture.api.put(contents)
+    let source = fixture.files.appendingPathComponent("tree", isDirectory: true)
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+    try writePlaceholders(
+      in: source,
+      entries: [ViewEntry(name: "inner.o", kind: "file", id: id, size: UInt64(contents.count))])
+    let inode = await fixture.backing.inode(for: "tree/inner.o")
+
+    try await fixture.backing.rename(
+      Backing.rootInode, name: "tree", toParent: Backing.rootInode, name: "moved")
+
+    let moved = fixture.files.appendingPathComponent("moved/inner.o")
+    #expect(placeholderBlob(moved) == id)
+    #expect(await fixture.api.downloads == 0)
+    #expect(await fixture.backing.inode(for: "moved/inner.o") == inode)
+    #expect(try await fixture.backing.read(inode, offset: 0, size: UInt32(contents.count)) == contents)
+    #expect(await fixture.api.downloads == 1)
+  }
+
+  /// An unfilled folder's tree id is immutable, so it survives a rename.
+  /// Enumerating it at the new name fills that same tree; listing the new
+  /// repository path instead would invent an empty folder where the move
+  /// destination does not exist at the base.
+  @Test func testRenamedUnfilledFolderFillsByImmutableTreeId() async throws {
+    let fixture = try BackingFixture()
+    defer { fixture.remove() }
+    let contents = Data("nested object".utf8)
+    let blob = await fixture.api.put(contents)
+    let tree = String(repeating: "a", count: 64)
+    await fixture.api.putTree(tree, entries: [
+      ViewEntry(name: "inner.o", kind: "file", id: blob, size: UInt64(contents.count))
+    ])
+    let source = fixture.files.appendingPathComponent("tree", isDirectory: true)
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+    try setXattr(source, BackingAttributes.unfilled, Data(tree.utf8))
+
+    try await fixture.backing.rename(
+      Backing.rootInode, name: "tree", toParent: Backing.rootInode, name: "moved")
+    try await fixture.backing.fill("moved")
+
+    #expect(placeholderBlob(fixture.files.appendingPathComponent("moved/inner.o")) == blob)
+    #expect(!hasXattr(fixture.files.appendingPathComponent("moved", isDirectory: true), BackingAttributes.unfilled))
   }
 
   /// A new mount starts with no orphans left from the last one.

@@ -51,6 +51,9 @@ public protocol WorkspaceApi: Sendable {
   func get(_ path: String) async throws -> JSONValue
   /// `POST /api/vcs<path>` with a JSON body.
   func post(_ path: String, body: JSONValue) async throws -> JSONValue
+  /// A POST that is a read in effect: asking again changes nothing, so a
+  /// transient failure may retry exactly as a GET does.
+  func postIdempotent(_ path: String, body: JSONValue) async throws -> JSONValue
   /// `POST /api/vcs<path>` with a raw LZFSE (`application/x-lzfse`) body.
   func postBytes(_ path: String, _ body: Data) async throws -> JSONValue
   /// `GET /api/vcs<path>` — raw response bytes.
@@ -68,10 +71,22 @@ public protocol WorkspaceApi: Sendable {
   func main(repo: String) async throws -> UInt64
 }
 
+extension WorkspaceApi {
+  /// Test fakes and older clients can use the ordinary POST; the real
+  /// transport overrides this with its retrying idempotent form.
+  public func postIdempotent(_ path: String, body: JSONValue) async throws -> JSONValue {
+    try await post(path, body: body)
+  }
+}
+
 /// `ClientApi` already speaks this protocol method for method: the wire is
 /// JSON end to end, as `serde_json::Value` is the only value type the Rust
 /// client knows.
-extension ClientApi: WorkspaceApi {}
+extension ClientApi: WorkspaceApi {
+  public func postIdempotent(_ path: String, body: JSONValue) async throws -> JSONValue {
+    try await post(path, body: body, idempotent: true)
+  }
+}
 
 // MARK: - workspace state
 
@@ -642,6 +657,256 @@ public protocol WorkspacePlatform: Sendable {
   func isDehydrated(file: URL, metadata: FileStat) -> Bool
 }
 
+// MARK: - scan worker budget
+
+/// The exactly-once ownership token for a scan lane permit. A slow-lane
+/// handoff and normal completion race by design; only one may return the
+/// permit to the budget.
+private final class ScanPermitRelease: @unchecked Sendable {
+  private let lock = NSLock()
+  private var released = false
+
+  func claim() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !released else { return false }
+    released = true
+    return true
+  }
+}
+
+/// The dedicated lanes blocking filesystem scans run on. Swift's cooperative
+/// executor is exactly the wrong place for `lstat`, `readdir` or a file read:
+/// a wedged network or kernel filesystem does not answer cancellation, and
+/// enough of those calls would otherwise occupy every cooperative thread and
+/// take the daemon's control listener down with the scan. Each lane is a
+/// serial dispatch queue. If one body stays in the kernel past the budget's
+/// slow-lane grace, that lane is replaced: the original operation is still
+/// awaited honestly, but unrelated scans never line up faithfully behind a
+/// syscall that may never return.
+private final class WorkspaceScanExecutor: @unchecked Sendable {
+
+  /// Whether one running body has become slow enough that its lane should be
+  /// replaced for everyone else. A one-shot kernel wedge cannot be cancelled;
+  /// replacing the lane keeps the machine-wide scan budget alive while this
+  /// body itself is still awaited for as long as its syscall takes.
+  private final class SlowProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var reported = false
+
+    func finish() {
+      lock.lock()
+      finished = true
+      lock.unlock()
+    }
+
+    func shouldReport() -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      guard !finished, !reported else { return false }
+      reported = true
+      return true
+    }
+  }
+
+  private let lock = NSLock()
+  private var lanes: [DispatchQueue]
+  private var replacements: [Int]
+
+  init(lanes count: Int) {
+    lanes = (0..<count).map { index in
+      DispatchQueue(label: "cairn.scan.\(index)", qos: .utility)
+    }
+    replacements = Array(repeating: 0, count: count)
+  }
+
+  private func queue(for lane: Int) -> DispatchQueue {
+    lock.lock()
+    defer { lock.unlock() }
+    return lanes[lane]
+  }
+
+  /// Give a lane whose current body is still in the kernel a fresh queue.
+  /// The old queue (and at most its one blocked thread) is left behind;
+  /// future work must never line up faithfully behind a syscall that may
+  /// never return.
+  func replace(lane: Int) {
+    lock.lock()
+    replacements[lane] += 1
+    lanes[lane] = DispatchQueue(
+      label: "cairn.scan.\(lane).replacement\(replacements[lane])", qos: .utility)
+    lock.unlock()
+  }
+
+  /// Cancellation for the slow-lane timer. A large tree can run thousands
+  /// of scan chunks a minute; every ordinary one must cancel its watchdog
+  /// rather than leaving a sleeping task behind for the whole grace period.
+  private final class TimerCanceler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+    private var cancelled = false
+
+    func set(_ task: Task<Void, Never>) {
+      lock.lock()
+      if cancelled {
+        lock.unlock()
+        task.cancel()
+      } else {
+        self.task = task
+        lock.unlock()
+      }
+    }
+
+    func cancel() {
+      lock.lock()
+      cancelled = true
+      let task = self.task
+      self.task = nil
+      lock.unlock()
+      task?.cancel()
+    }
+  }
+
+  func run<T: Sendable>(
+    lane: Int, slowAfterNanoseconds: UInt64, slow: @escaping @Sendable () -> Void,
+    _ body: @escaping @Sendable () throws -> T
+  ) async throws -> T {
+    let probe = SlowProbe()
+    let canceler = TimerCanceler()
+    if slowAfterNanoseconds > 0 {
+      canceler.set(
+        Task.detached(priority: .utility) {
+          do {
+            try await Task.sleep(nanoseconds: slowAfterNanoseconds)
+          } catch {
+            return
+          }
+          if probe.shouldReport() {
+            slow()
+          }
+        })
+    }
+    return try await withCheckedThrowingContinuation { continuation in
+      queue(for: lane).async {
+        let result = Result { try body() }
+        probe.finish()
+        canceler.cancel()
+        continuation.resume(with: result)
+      }
+    }
+  }
+}
+
+/// The process-wide budget for filesystem scan workers.
+///
+/// Each workspace already bounds its own scan, but that bound multiplies by
+/// every workspace being scanned. On a machine with fifty workspaces, a wave
+/// of statuses could otherwise put hundreds of blocking metadata and hashing
+/// bodies in flight at once. Scans running alone still get the same eight
+/// workers they always could; scans running together share that machine-wide
+/// budget in first-come order. The budget owns one dispatch lane per permit
+/// and replaces a lane whose body has wedged, so even an uninterruptible
+/// filesystem operation cannot slowly consume every scan worker in the daemon.
+///
+actor WorkspaceScanBudget {
+  static let shared = WorkspaceScanBudget(
+    workers: max(1, min(8, ProcessInfo.processInfo.activeProcessorCount)))
+
+  private let executor: WorkspaceScanExecutor
+  private var freeLanes: [Int]
+  private var waiters: [(id: UUID, continuation: CheckedContinuation<Int, any Error>)] = []
+  /// How long one chunk may occupy a lane before later scans get a fresh
+  /// lane behind the same permit. The operation itself is still awaited;
+  /// this is fleet isolation, not a false timeout for a large file.
+  private static let defaultSlowLaneAfterNanoseconds: UInt64 = 120_000_000_000
+  private let slowLaneAfterNanoseconds: UInt64
+
+  init(workers: Int, slowLaneAfterNanoseconds: UInt64? = nil) {
+    let count = max(1, workers)
+    executor = WorkspaceScanExecutor(lanes: count)
+    freeLanes = Array(0..<count)
+    self.slowLaneAfterNanoseconds =
+      slowLaneAfterNanoseconds ?? Self.defaultSlowLaneAfterNanoseconds
+  }
+
+  private func acquire() async throws -> Int {
+    if !freeLanes.isEmpty {
+      return freeLanes.removeFirst()
+    }
+    if Task.isCancelled { throw CancellationError() }
+    let id = UUID()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        waiters.append((id: id, continuation: continuation))
+      }
+    } onCancel: {
+      // The cancellation handler itself is synchronous and nonisolated; the
+      // actor removes exactly this waiter so a cancelled fleet scan cannot
+      // occupy a worker later only to discard its result.
+      Task.detached(priority: .utility) {
+        await self.cancelAcquire(id)
+      }
+    }
+  }
+
+  private func cancelAcquire(_ id: UUID) {
+    guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+    waiters.remove(at: index).continuation.resume(throwing: CancellationError())
+  }
+
+  private func release(_ lane: Int) {
+    if waiters.isEmpty {
+      freeLanes.append(lane)
+    } else {
+      waiters.removeFirst().continuation.resume(returning: lane)
+    }
+  }
+
+  /// Runs one synchronous blocking filesystem body on its own worker lane.
+  /// Ordinary completion returns the lane; a body stuck past the slow-lane
+  /// grace keeps waiting here while its permit receives a replacement lane.
+  /// Scan bodies are synchronous deliberately: a network filesystem may
+  /// stop answering in the kernel, and cancellation cannot promise to make
+  /// that syscall return. Isolating the damage to a dispatch lane is what
+  /// keeps scans, other workspaces and the control API itself answerable.
+  func withBlockingPermit<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+    let lane = try await acquire()
+    if Task.isCancelled {
+      // A scan whose caller went away while queued must not occupy a worker
+      // only to discard the walk it was about to do.
+      release(lane)
+      throw CancellationError()
+    }
+    let permit = ScanPermitRelease()
+    do {
+      let value = try await executor.run(
+        lane: lane, slowAfterNanoseconds: slowLaneAfterNanoseconds,
+        slow: {
+          Task.detached(priority: .utility) {
+            await self.replaceSlowLane(lane, permit: permit)
+          }
+        },
+        body)
+      if permit.claim() { release(lane) }
+      return value
+    } catch {
+      if permit.claim() { release(lane) }
+      throw error
+    }
+  }
+
+  /// Put a fresh dispatch queue behind a permit whose current body is still
+  /// stuck, then hand the permit on. The waiting operation continues to wait
+  /// for its own syscall; only its power to starve every unrelated scan is
+  /// taken away.
+  private func replaceSlowLane(_ lane: Int, permit: ScanPermitRelease) {
+    guard permit.claim() else { return }
+    executor.replace(lane: lane)
+    release(lane)
+  }
+}
+
 // MARK: - the workspace engine
 
 /// The metadata that identifies one atomic generation of a workspace state
@@ -720,6 +985,12 @@ public actor Workspace {
   /// gigabytes.
   private var fileHashes: [String: CachedFileHash]
   private var fileHashesChanged = false
+  /// Immutable tree markers this repository positively cannot list. A
+  /// foreign or stale marker copied in with a folder must degrade to the
+  /// entries physically present, not fail every status or retry one server
+  /// round-trip per scan for the rest of the daemon's life. Transient
+  /// failures are never recorded here: they throw and are retried.
+  private var unresolvableUnfilledTrees: Set<String> = []
   /// The last successful-or-attempted persistence of the file-hash cache.
   /// In-memory rows are the correctness-neutral cache used by scans; the
   /// disk copy only shortens a daemon restart. Persisting every dirty scan
@@ -1091,6 +1362,15 @@ public actor Workspace {
     // The freshest base: a file system front end in another process fills
     // folders while the daemon syncs this workspace.
     try await withLinkTargets(view.list(api: api, at: state().base, directory: dir))
+  }
+
+  /// The entries of an immutable folder tree, independent of the path it is
+  /// now under; nil when this server cannot list trees by id. A renamed
+  /// unfilled folder needs exactly this: its base path no longer holds the
+  /// tree its marker names.
+  public func listing(treeId: String) async throws -> [ViewEntry]? {
+    guard let entries = try await view.listing(api: api, treeId: treeId) else { return nil }
+    return try await withLinkTargets(entries)
   }
 
   /// `entries` with each link's target fetched, so whatever puts them on
@@ -1841,6 +2121,12 @@ public actor Workspace {
     /// after directory metadata so one large added tree does not serialize
     /// or nest inside the worker that happened to notice it.
     var addedRoots: [AddedDirectory] = []
+    /// Unfilled directory markers whose immutable trees may have to be
+    /// physically structured before scanning. `atBase` means a directory of
+    /// the same path exists in the base: that marker can be the unchanged
+    /// original (cheap and clean) or a different unfilled tree copied over it
+    /// (an edit), so the actor resolves its base tree id before deciding.
+    var unfilledDirectories: [(path: String, treeId: String, atBase: Bool)] = []
     var changes: [String: Change] = [:]
     var ignored: [String] = []
     var pending: [PendingFileHash] = []
@@ -1884,7 +2170,47 @@ public actor Workspace {
     var directories: [AddedDirectory] = []
     var changes: [String: Change] = [:]
     var pending: [PendingFileHash] = []
+    /// Dataless files whose blob xattrs were read in an added tree.
+    var placeholderRows: [CachedFileHash] = []
     var outputs = OutputsFound()
+  }
+
+  /// The immutable tree marker of an unfilled backing directory. Tree ids
+  /// are opaque server values; only presence matters here because the id is
+  /// resolved through the repository's tree service before it is trusted.
+  private nonisolated static func unfilledTreeId(_ directory: URL) -> String? {
+    guard let id = getXattr(directory, BackingAttributes.unfilled)
+      .flatMap({ String(data: $0, encoding: .utf8) }), !id.isEmpty
+    else { return nil }
+    return id
+  }
+
+  /// The immutable blob a dataless backing placeholder names, validated
+  /// before the scan trusts it. Sparse zero bytes are the representation,
+  /// never the contents: a moved or copied placeholder is the blob its
+  /// marker names, while a malformed marker must fall through to hashing
+  /// what is actually on disk.
+  private nonisolated static func datalessPlaceholderBlob(_ file: URL, meta: FileStat) -> String? {
+    guard meta.allocatedBytes == 0,
+      let id = getXattr(file, BackingAttributes.blob).flatMap({ String(data: $0, encoding: .utf8) }),
+      isBlobId(id)
+    else { return nil }
+    return id
+  }
+
+  /// The metadata-bound hash-cache row for a placeholder whose xattr was read.
+  private nonisolated static func placeholderHashRow(
+    path: String, meta: FileStat, blob: String
+  ) -> CachedFileHash {
+    CachedFileHash(
+      path: path, length: meta.size,
+      seconds: meta.modifiedSeconds,
+      nanoseconds: UInt32(meta.modifiedNanoseconds),
+      inode: meta.inode,
+      changedSeconds: meta.changedSeconds,
+      changedNanoseconds: UInt32(meta.changedNanoseconds),
+      mode: meta.mode,
+      blobId: blob)
   }
 
   /// Inspect the immediate children of one new directory. Subdirectories
@@ -1929,7 +2255,10 @@ public actor Workspace {
         guard only.within(childPath) else { continue }
         guard let cacheKey = relativeWorkspacePath(childFullPath, root: filesRootPath)
         else { continue }
-        if let blob = cachedBlob(in: hashCache, key: cacheKey, meta: meta) {
+        if let blob = Self.datalessPlaceholderBlob(child, meta: meta) {
+          scanned.changes[childPath] = .added(path: childPath, blob: blob)
+          scanned.placeholderRows.append(Self.placeholderHashRow(path: cacheKey, meta: meta, blob: blob))
+        } else if let blob = cachedBlob(in: hashCache, key: cacheKey, meta: meta) {
           scanned.changes[childPath] = .added(path: childPath, blob: blob)
         } else {
           scanned.pending.append(
@@ -1950,11 +2279,11 @@ public actor Workspace {
   private nonisolated static func scanAddedUnder(
     _ full: URL, at path: String, skip: Gitignore, only: Pathspecs,
     hashCache: [String: CachedFileHash], filesRootPath: String
-  ) async throws -> (changes: [String: Change], pending: [PendingFileHash]) {
+  ) async throws -> (changes: [String: Change], pending: [PendingFileHash], placeholderRows: [CachedFileHash]) {
     let scanned = try await scanAddedRoots(
       [AddedDirectory(full: full, path: path)], skip: skip, only: only, hashCache: hashCache,
       filesRootPath: filesRootPath)
-    return (scanned.changes, scanned.pending)
+    return (scanned.changes, scanned.pending, scanned.placeholderRows)
   }
 
   /// Inspect every added root with one bounded work-sharing group. New
@@ -1964,12 +2293,13 @@ public actor Workspace {
   private nonisolated static func scanAddedRoots(
     _ roots: [AddedDirectory], skip: Gitignore, only: Pathspecs,
     hashCache: [String: CachedFileHash], filesRootPath: String
-  ) async throws -> (changes: [String: Change], pending: [PendingFileHash], outputs: OutputsFound) {
-    if roots.isEmpty { return ([:], [], OutputsFound()) }
+  ) async throws -> (changes: [String: Change], pending: [PendingFileHash], placeholderRows: [CachedFileHash], outputs: OutputsFound) {
+    if roots.isEmpty { return ([:], [], [], OutputsFound()) }
     let workerCount = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount))
     return try await withThrowingTaskGroup(of: ScannedAddedDirectory.self) { group in
       var changes: [String: Change] = [:]
       var pending: [PendingFileHash] = []
+      var placeholderRows: [CachedFileHash] = []
       var outputs = OutputsFound()
       var directories = roots
       var next = 0
@@ -1980,19 +2310,22 @@ public actor Workspace {
           next += 1
           running += 1
           group.addTask {
-            try scanAddedDirectory(
-              input, skip: skip, only: only, hashCache: hashCache,
-              filesRootPath: filesRootPath)
+            try await WorkspaceScanBudget.shared.withBlockingPermit {
+              try scanAddedDirectory(
+                input, skip: skip, only: only, hashCache: hashCache,
+                filesRootPath: filesRootPath)
+            }
           }
         }
         guard running > 0, let scanned = try await group.next() else { break }
         running -= 1
         changes.merge(scanned.changes) { _, new in new }
         pending.append(contentsOf: scanned.pending)
+        placeholderRows.append(contentsOf: scanned.placeholderRows)
         outputs.merge(scanned.outputs)
         directories.append(contentsOf: scanned.directories)
       }
-      return (changes, pending, outputs)
+      return (changes, pending, placeholderRows, outputs)
     }
   }
 
@@ -2024,8 +2357,8 @@ public actor Workspace {
     filesRoot: URL, input: DirectoryScanInput, view: View,
     snapshot: Snapshot, platform: any WorkspacePlatform, only: Pathspecs,
     hashCache: [String: CachedFileHash], skip: Gitignore, populated: Set<String>,
-    full: Bool, deletable: DeletionScope
-  ) async throws -> ScannedDirectory {
+    full: Bool, deletable: DeletionScope, unfilledAsReal: Bool
+  ) throws -> ScannedDirectory {
     var scanned = ScannedDirectory(directory: input.directory)
     if try Self.scanPathIsUnreachable(filesRoot: filesRoot, directory: input.directory) {
       // Replaced by a symlink or a file since the path entered the scan
@@ -2090,6 +2423,7 @@ public actor Workspace {
         }
       }
       if meta.isDirectory {
+        let unfilledTree = Self.unfilledTreeId(child)
         if let base {
           if base.isDirectory {
             // A filled folder is scanned in its own turn; a real one never
@@ -2098,10 +2432,18 @@ public actor Workspace {
             // so whatever is in one was put there here (copied in, or
             // copied whole from another workspace with its marker) and is
             // the user's to push. The actor owns the dynamically growing
-            // queue, so workers only report candidates.
-            if !populated.contains(path),
+            // queue, so workers only report candidates. An empty unfilled
+            // marker at its original base path is reported rather than
+            // scanned as a real folder: the actor compares its immutable
+            // tree id with the base parent listing and leaves an unchanged
+            // tree untouched, while a copied replacement is structured and
+            // rescanned below.
+            let markerCopyWithEntries = unfilledTree != nil && holdsEntries(child)
+            if let unfilledTree, !markerCopyWithEntries, !unfilledAsReal {
+              scanned.unfilledDirectories.append((path: path, treeId: unfilledTree, atBase: true))
+            } else if !populated.contains(path),
               !platform.isDehydrated(file: child, metadata: meta),
-              !hasXattr(child, BackingAttributes.unfilled) || holdsEntries(child)
+              unfilledTree == nil || markerCopyWithEntries || unfilledAsReal
             {
               scanned.realDirectories.append(path)
             }
@@ -2109,9 +2451,15 @@ public actor Workspace {
             if only.within(path) {
               scanned.changes[path] = .deleted(path: path)
             }
+            if let unfilledTree {
+              scanned.unfilledDirectories.append((path: path, treeId: unfilledTree, atBase: false))
+            }
             scanned.addedRoots.append(AddedDirectory(full: child, path: path))
           }
         } else {
+          if let unfilledTree {
+            scanned.unfilledDirectories.append((path: path, treeId: unfilledTree, atBase: false))
+          }
           scanned.addedRoots.append(AddedDirectory(full: child, path: path))
         }
         continue
@@ -2152,14 +2500,19 @@ public actor Workspace {
           // A metadata-cache hit cannot become a placeholder without ctime
           // changing (setting the xattr is itself metadata), so clean cached
           // files need no xattr probe at all.
+          func markerMatchesBase() -> Bool {
+            guard let marker = getXattr(child, BackingAttributes.blob) else { return true }
+            return String(data: marker, encoding: .utf8) == base.id
+          }
           let dehydrated =
             !full && cached == nil && !base.isLink
-            && platform.isDehydrated(file: child, metadata: meta)
+            && platform.isDehydrated(file: child, metadata: meta) && markerMatchesBase()
           if dehydrated {
             // A dataless placeholder still exposes mode edits. Its blob is
             // the base entry's: the contents cannot have been edited without
             // hydration, so no read is needed — only the executable bit is
-            // compared.
+            // compared. A copied or malformed marker naming another blob is
+            // not trusted to make the file clean.
             if meta.isExecutable != base.executable {
               scanned.changes[path] = .modified(path: path, blob: base.id)
             }
@@ -2168,15 +2521,7 @@ public actor Workspace {
             // cache hit answers before any xattr probe, while a mode or
             // replacement edit still invalidates through ctime/mode.
             scanned.placeholderRows.append(
-              CachedFileHash(
-                path: cacheKey, length: meta.size,
-                seconds: meta.modifiedSeconds,
-                nanoseconds: UInt32(meta.modifiedNanoseconds),
-                inode: meta.inode,
-                changedSeconds: meta.changedSeconds,
-                changedNanoseconds: UInt32(meta.changedNanoseconds),
-                mode: meta.mode,
-                blobId: base.id))
+              Self.placeholderHashRow(path: cacheKey, meta: meta, blob: base.id))
             continue
           }
           if let cached {
@@ -2195,7 +2540,10 @@ public actor Workspace {
           where only.within(file) {
             scanned.changes[file] = .deleted(path: file)
           }
-          if let blob = cachedBlob(in: hashCache, key: cacheKey, meta: meta) {
+          if let blob = Self.datalessPlaceholderBlob(child, meta: meta) {
+            scanned.changes[path] = .added(path: path, blob: blob)
+            scanned.placeholderRows.append(Self.placeholderHashRow(path: cacheKey, meta: meta, blob: blob))
+          } else if let blob = cachedBlob(in: hashCache, key: cacheKey, meta: meta) {
             scanned.changes[path] = .added(path: path, blob: blob)
           } else {
             scanned.pending.append(
@@ -2205,7 +2553,10 @@ public actor Workspace {
           }
         }
       } else {
-        if let blob = cachedBlob(in: hashCache, key: cacheKey, meta: meta) {
+        if let blob = Self.datalessPlaceholderBlob(child, meta: meta) {
+          scanned.changes[path] = .added(path: path, blob: blob)
+          scanned.placeholderRows.append(Self.placeholderHashRow(path: cacheKey, meta: meta, blob: blob))
+        } else if let blob = cachedBlob(in: hashCache, key: cacheKey, meta: meta) {
           scanned.changes[path] = .added(path: path, blob: blob)
         } else {
           scanned.pending.append(
@@ -2245,17 +2596,18 @@ public actor Workspace {
     filesRoot: URL, inputs: [DirectoryScanInput], view: View,
     snapshot: Snapshot, platform: any WorkspacePlatform, only: Pathspecs,
     hashCache: [String: CachedFileHash], skip: Gitignore, populated: Set<String>,
-    full: Bool, deletable: DeletionScope
-  ) async throws -> [ScannedDirectory] {
+    full: Bool, deletable: DeletionScope, unfilledAsReal: Bool
+  ) throws -> [ScannedDirectory] {
     var scanned: [ScannedDirectory] = []
     scanned.reserveCapacity(inputs.count)
     for input in inputs {
       try Task.checkCancellation()
       scanned.append(
-        try await scanDirectory(
+        try scanDirectory(
           filesRoot: filesRoot, input: input, view: view,
           snapshot: snapshot, platform: platform, only: only, hashCache: hashCache, skip: skip,
-          populated: populated, full: full, deletable: deletable))
+          populated: populated, full: full, deletable: deletable,
+          unfilledAsReal: unfilledAsReal))
     }
     return scanned
   }
@@ -2313,12 +2665,112 @@ public actor Workspace {
     return (scan.out, scan.ignored)
   }
 
+  /// Materialize the directory structure — never file contents — of unfilled
+  /// folders whose markers the scan found. A moved or copied marker still
+  /// names its immutable tree, but the backing shadow is physically empty;
+  /// writing that structure before the added-tree scan is what keeps the
+  /// move from looking like a delete-only edit. Tree listings themselves are
+  /// immutable and shared by id, so repeated copies cost one decode per tree.
+  /// A foreign or stale marker this repository cannot list is not a scan
+  /// failure: the physical entries are scanned as they are, and the id is not
+  /// retried for the life of this workspace object.
+  private func isUnresolvableUnfilledTree(_ treeId: String) -> Bool {
+    unresolvableUnfilledTrees.contains(treeId)
+  }
+
+  private func noteUnresolvableUnfilledTree(_ treeId: String) {
+    unresolvableUnfilledTrees.insert(treeId)
+  }
+
+  private func fillUnfilledTrees(
+    _ roots: [(path: String, treeId: String)], filesRoot: URL
+  ) async throws -> [CachedFileHash] {
+    var pending: [(path: String, treeId: String)] = []
+    var queued = Set<String>()
+    for root in roots where queued.insert(root.path).inserted {
+      pending.append(root)
+    }
+    var writtenRows: [CachedFileHash] = []
+    while !pending.isEmpty {
+      let batch = Array(pending.prefix(4))
+      pending.removeFirst(min(4, pending.count))
+      let children = try await withThrowingTaskGroup(
+        of: (children: [(path: String, treeId: String)], rows: [CachedFileHash]).self
+      ) { group in
+        for item in batch {
+          group.addTask {
+            if await self.isUnresolvableUnfilledTree(item.treeId) {
+              return (children: [], rows: [])
+            }
+            guard let entries = try await self.listing(treeId: item.treeId) else {
+              await self.noteUnresolvableUnfilledTree(item.treeId)
+              return (children: [], rows: [])
+            }
+            try await self.platform.fillDirectory(diskPath(filesRoot, item.path), entries: entries)
+            let rows = try await WorkspaceScanBudget.shared.withBlockingPermit {
+              var rows: [CachedFileHash] = []
+              for entry in entries where !entry.isDirectory && !entry.isLink {
+                let path = join(item.path, entry.name)
+                let full = diskPath(filesRoot, path)
+                if let meta = try FileStat.lookup(path: full.path(percentEncoded: false)),
+                  isPlaceholder(full, meta),
+                  getXattr(full, BackingAttributes.blob).flatMap({ String(data: $0, encoding: .utf8) }) == entry.id
+                {
+                  rows.append(Self.placeholderHashRow(path: path, meta: meta, blob: entry.id))
+                }
+              }
+              return rows
+            }
+            return (
+              entries.compactMap { entry in
+                entry.isDirectory ? (path: join(item.path, entry.name), treeId: entry.id) : nil
+              }, rows)
+          }
+        }
+        var found: [(path: String, treeId: String)] = []
+        var rows: [CachedFileHash] = []
+        for try await child in group {
+          found.append(contentsOf: child.children)
+          rows.append(contentsOf: child.rows)
+        }
+        return (children: found, rows: rows)
+      }
+      writtenRows.append(contentsOf: children.rows)
+      for child in children.children where !child.treeId.isEmpty && queued.insert(child.path).inserted {
+        pending.append(child)
+      }
+    }
+    return writtenRows
+  }
+
+  /// The narrowest pathspecs needed to scan `path` without widening the
+  /// caller's original coverage. When the original scan already narrowed to
+  /// a file beneath a replaced directory, the rescan keeps that file's scope.
+  private nonisolated static func rescanSpecs(for path: String, within only: Pathspecs) -> [String] {
+    if only.specs.isEmpty { return [path] }
+    var specs: [String] = []
+    for spec in only.specs {
+      let narrowed: String?
+      if spec == path || spec.hasPrefix(path + "/") {
+        narrowed = spec
+      } else if path.hasPrefix(spec + "/") {
+        narrowed = path
+      } else {
+        narrowed = nil
+      }
+      if let narrowed, !specs.contains(narrowed) { specs.append(narrowed) }
+    }
+    return specs
+  }
+
   /// The metadata half of a scan. Everything mutable the walk builds lives
   /// inside the task-group body and returns as one value, which keeps Swift's
   /// isolation exact while directory inspection overlaps off the actor.
-  private func scanMetadata(_ st: WorkspaceState, only: [String]) async throws -> (
+  private func scanMetadata(
+    _ st: WorkspaceState, only: [String], expandingUnfilled: Bool = true
+  ) async throws -> (
     out: [String: Change], ignored: [String], pending: [PendingFileHash], found: [String],
-    phantoms: [String]
+    phantoms: [String], placeholderRows: [CachedFileHash], outputs: OutputsFound
   ) {
     let skip = try await ignores(st)
     let filesRoot = st.filesRootURL
@@ -2329,7 +2781,7 @@ public actor Workspace {
     // The cache is not mutated while metadata is gathered (hashes merge only
     // after the walk), so this value copy is a consistent read-only snapshot
     // for the workers.
-    let hashCache = fileHashes
+    var hashCache = fileHashes
     let pathspecs = Pathspecs(only)
     // Every scan reads its base as immutable snapshot rows limited to the
     // scan's own roots. Folder-by-folder listings cost a round-trip (or a disk
@@ -2344,12 +2796,14 @@ public actor Workspace {
     let deletable = DeletionScope(st)
     let workerCount = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
     let chunkSize = 4
+    let scanHashCache = hashCache
     let scan = try await withThrowingTaskGroup(of: [ScannedDirectory].self) { group in
       var out: [String: Change] = [:]
       var ignored: [String] = []
       var pending: [PendingFileHash] = []
       var placeholderRows: [CachedFileHash] = []
       var addedRoots: [AddedDirectory] = []
+      var unfilledDirectories: [(path: String, treeId: String, atBase: Bool)] = []
       var phantoms: [String] = []
       var outputs = OutputsFound()
       // The folders to scan: the ones filled so far, and any real folder
@@ -2375,11 +2829,13 @@ public actor Workspace {
           next = end
           running += 1
           group.addTask {
-            try await Self.scanDirectories(
-              filesRoot: filesRoot, inputs: inputs, view: view,
-              snapshot: snapshot, platform: platform, only: pathspecs,
-              hashCache: hashCache, skip: skip, populated: populated, full: full,
-              deletable: deletable)
+            try await WorkspaceScanBudget.shared.withBlockingPermit {
+              try Self.scanDirectories(
+                filesRoot: filesRoot, inputs: inputs, view: view,
+                snapshot: snapshot, platform: platform, only: pathspecs,
+                hashCache: scanHashCache, skip: skip, populated: populated, full: full,
+                deletable: deletable, unfilledAsReal: !expandingUnfilled)
+            }
           }
         }
         guard running > 0, let scans = try await group.next() else { break }
@@ -2393,6 +2849,7 @@ public actor Workspace {
           placeholderRows.append(contentsOf: scanned.placeholderRows)
           outputs.merge(scanned.outputs)
           addedRoots.append(contentsOf: scanned.addedRoots)
+          unfilledDirectories.append(contentsOf: scanned.unfilledDirectories)
           for path in scanned.realDirectories where !queued.contains(path) {
             dirs.append(path)
             queued.insert(path)
@@ -2402,19 +2859,74 @@ public actor Workspace {
       }
       return (
         out: out, ignored: ignored, pending: pending, found: found,
-        placeholderRows: placeholderRows, addedRoots: addedRoots, phantoms: phantoms,
+        placeholderRows: placeholderRows, addedRoots: addedRoots,
+        unfilledDirectories: unfilledDirectories, phantoms: phantoms,
         outputs: outputs)
     }
 
     var out = scan.out
+    var ignored = scan.ignored
     var pending = scan.pending
+    var found = scan.found
+    var phantoms = scan.phantoms
+    var placeholderRows = scan.placeholderRows
     var outputs = scan.outputs
+    if expandingUnfilled, !scan.unfilledDirectories.isEmpty {
+      var fill: [(path: String, treeId: String)] = []
+      var rescanSpecs: [String] = []
+      for candidate in scan.unfilledDirectories {
+        guard candidate.atBase else {
+          fill.append((path: candidate.path, treeId: candidate.treeId))
+          continue
+        }
+        // A compact `/files` snapshot has file rows only, so it cannot say
+        // whether this unchanged-looking unfilled directory is the base's
+        // original tree or another unfilled tree copied over it. One parent
+        // listing can: tree ids are immutable. Equal ids cost no structure
+        // write and no rescan; different or unavailable ids take the honest
+        // path through a materialized skeleton and the ordinary comparator.
+        let base = try await view.entry(api: api, at: baseSequence, path: candidate.path)
+        if base?.isDirectory == true, let id = base?.id, !id.isEmpty, id == candidate.treeId {
+          continue
+        }
+        fill.append((path: candidate.path, treeId: candidate.treeId))
+        for spec in Self.rescanSpecs(for: candidate.path, within: pathspecs)
+        where !rescanSpecs.contains(spec) {
+          rescanSpecs.append(spec)
+        }
+      }
+      let trustedRows = try await fillUnfilledTrees(fill, filesRoot: filesRoot)
+      for row in trustedRows {
+        var cached = row
+        let key = StringInterner.intern(row.path)
+        cached.path = ""
+        hashCache[key] = cached
+        fileHashes[key] = cached
+        fileHashesChanged = true
+      }
+      if !rescanSpecs.isEmpty {
+        // The second pass is not recursive expansion: roots that could be
+        // listed have just been materialized, while unresolvable or newly
+        // appearing markers are scanned as the physical entries they hold.
+        // Their immutable expansion, if any, belongs to the next scan rather
+        // than nesting unbounded work inside this one.
+        let rescanned = try await scanMetadata(st, only: rescanSpecs, expandingUnfilled: false)
+        out.merge(rescanned.out) { _, new in new }
+        ignored.append(contentsOf: rescanned.ignored)
+        pending.append(contentsOf: rescanned.pending)
+        found.append(contentsOf: rescanned.found)
+        phantoms.append(contentsOf: rescanned.phantoms)
+        placeholderRows.append(contentsOf: rescanned.placeholderRows)
+        outputs.merge(rescanned.outputs)
+      }
+    }
     if !scan.addedRoots.isEmpty {
       let added = try await Self.scanAddedRoots(
         scan.addedRoots, skip: skip, only: pathspecs, hashCache: hashCache,
         filesRootPath: filesRoot.path(percentEncoded: false))
       out.merge(added.changes) { _, new in new }
       pending.append(contentsOf: added.pending)
+      placeholderRows.append(contentsOf: added.placeholderRows)
       outputs.merge(added.outputs)
     }
     // A whole-workspace scan saw every output folder: it is the record the
@@ -2423,14 +2935,14 @@ public actor Workspace {
       WorkspaceActivity(store: store).record(outputs.recorded, id: workspaceId)
     }
 
-    for row in scan.placeholderRows {
+    for row in placeholderRows {
       var row = row
       let key = row.path
       row.path = ""
       fileHashes[StringInterner.intern(key)] = row
       fileHashesChanged = true
     }
-    return (out, scan.ignored, pending, scan.found, scan.phantoms)
+    return (out, ignored, pending, found, phantoms, placeholderRows, outputs)
   }
 
   /// The cached blob id when every metadata field that can observe a
@@ -2485,17 +2997,19 @@ public actor Workspace {
           nextBatch += 1
           running += 1
           group.addTask {
-            var computedBatch: [ComputedFileHash] = []
-            computedBatch.reserveCapacity(batch.count)
-            // One reusable read buffer per worker batch; allocating it per
-            // file made tiny-file trees allocate megabytes they never used.
-            var buffer = [UInt8](repeating: 0, count: 1024 * 1024)
-            for request in batch {
-              try Task.checkCancellation()
-              let blob = try Self.streamedBlobId(of: request.readPath, buffer: &buffer)
-              computedBatch.append(ComputedFileHash(key: request.key, blob: blob))
+            try await WorkspaceScanBudget.shared.withBlockingPermit {
+              var computedBatch: [ComputedFileHash] = []
+              computedBatch.reserveCapacity(batch.count)
+              // One reusable read buffer per worker batch; allocating it per
+              // file made tiny-file trees allocate megabytes they never used.
+              var buffer = [UInt8](repeating: 0, count: 1024 * 1024)
+              for request in batch {
+                try Task.checkCancellation()
+                let blob = try Self.streamedBlobId(of: request.readPath, buffer: &buffer)
+                computedBatch.append(ComputedFileHash(key: request.key, blob: blob))
+              }
+              return computedBatch
             }
-            return computedBatch
           }
         }
         guard running > 0, let computedBatch = try await group.next() else { break }
@@ -2553,21 +3067,46 @@ public actor Workspace {
     return hexString(hasher.finalizeData())
   }
 
+  /// One ignore file as the blocking filesystem half of the scan found it.
+  /// Dehydrated files are deliberately not opened there: their bytes come
+  /// from the blob service, while a hydrated file's bytes are local disk IO.
+  private struct IgnoreFileOnDisk: Sendable {
+    var name: String
+    var text: Data
+    var dehydrated: Bool
+  }
+
   /// What new files leave out: the root `.gitignore` and `.cairnignore`,
   /// in git's syntax. A file the repository already has is never ignored.
   /// (Read from the base when not downloaded: the daemon cannot open its
-  /// own placeholders on Windows.)
+  /// own placeholders on Windows.) Local filesystem inspection runs on a
+  /// scan lane; an unresponsive workspace filesystem must not wedge the
+  /// workspace actor before the scan even starts.
   private func ignores(_ st: WorkspaceState) async throws -> Gitignore {
     let files = st.filesRootURL
+    let platform = self.platform
+    let onDisk = try await WorkspaceScanBudget.shared.withBlockingPermit {
+      var found: [IgnoreFileOnDisk] = []
+      for name in [".gitignore", ".cairnignore"] {
+        let full = files.appendingPathComponent(name)
+        guard let meta = try FileStat.lookupFollowing(full) else { continue }
+        if platform.isDehydrated(file: full, metadata: meta) {
+          found.append(IgnoreFileOnDisk(name: name, text: Data(), dehydrated: true))
+        } else {
+          found.append(
+            IgnoreFileOnDisk(
+              name: name, text: (try? Data(contentsOf: full)) ?? Data(), dehydrated: false))
+        }
+      }
+      return found
+    }
     var builder = Gitignore()
-    for name in [".gitignore", ".cairnignore"] {
-      let full = files.appendingPathComponent(name)
-      guard let meta = try FileStat.lookupFollowing(full) else { continue }
-      let text: Data
-      if platform.isDehydrated(file: full, metadata: meta) {
+    for file in onDisk {
+      var text = file.text
+      if file.dehydrated {
         let entry: ViewEntry?
         do {
-          entry = try await view.entry(api: api, at: st.base, path: name)
+          entry = try await view.entry(api: api, at: st.base, path: file.name)
         } catch {
           entry = nil
         }
@@ -2575,12 +3114,6 @@ public actor Workspace {
         else { continue }
         do {
           text = try await blob(id)
-        } catch {
-          text = Data()
-        }
-      } else {
-        do {
-          text = try Data(contentsOf: full)
         } catch {
           text = Data()
         }
@@ -2606,7 +3139,10 @@ public actor Workspace {
   public func ignoredLocalChildren(_ dir: String) async throws -> [(String, ViewEntry)] {
     let st = state()
     let rules = try await ignores(st)
-    guard let names = listDirectory(diskPath(st.filesRootURL, dir)) else { return [] }
+    let directory = diskPath(st.filesRootURL, dir)
+    let names = try await WorkspaceScanBudget.shared.withBlockingPermit {
+      listDirectory(directory) ?? []
+    }
     return names.compactMap { name in
       let path = join(dir, name)
       return ignoredEntry(root: st.filesRootURL, path: path, rules: rules).map { (path, $0) }
@@ -2639,45 +3175,48 @@ public actor Workspace {
   /// Pathspecs as typed in a shell at `cwd` (relative to it, or absolute),
   /// as repository paths. A pathspec naming the workspace root means every
   /// file, which is the empty list. One outside the workspace is an error.
-  public func pathspecs(cwd: String, _ raw: [String]) throws -> [String] {
-    let root = lenientCanonical(self.root())
-    var rootPath = root.path(percentEncoded: false)
-    while rootPath.count > 1 && rootPath.hasSuffix("/") {
-      rootPath.removeLast()
-    }
-    var out: [String] = []
-    for spec in raw {
-      // Decide on the spec as typed: `URL(fileURLWithPath:)` resolves a
-      // relative path against this process's working directory, which in
-      // the daemon is `/`, never the caller's shell folder.
-      let absolute =
-        spec.hasPrefix("/")
-        ? URL(fileURLWithPath: spec)
-        : URL(fileURLWithPath: cwd, isDirectory: true).appendingPathComponent(spec)
-      // Links resolve on the way, never at the end: a pathspec naming a
-      // link means the link, as in git, not the folder it points at.
-      let standardized = absolute.standardizedFileURL
-      let whole = lenientCanonical(standardized)
-      let canonical =
-        whole.path(percentEncoded: false) == rootPath
-        ? whole
-        : lenientCanonical(standardized.deletingLastPathComponent())
-          .appendingPathComponent(standardized.lastPathComponent)
-      guard canonical.path(percentEncoded: false) == rootPath
-        || canonical.path(percentEncoded: false).hasPrefix(rootPath + "/")
-      else {
-        throw ClientError(
-          "`\(spec)` is outside the workspace \(rootPath)")
+  public func pathspecs(cwd: String, _ raw: [String]) async throws -> [String] {
+    let stateRoot = workspaceState.root
+    return try await WorkspaceScanBudget.shared.withBlockingPermit {
+      let root = lenientCanonical(URL(fileURLWithPath: stateRoot, isDirectory: true))
+      var rootPath = root.path(percentEncoded: false)
+      while rootPath.count > 1 && rootPath.hasSuffix("/") {
+        rootPath.removeLast()
       }
-      let path = String(
-        canonical.path(percentEncoded: false).dropFirst(rootPath.count))
-        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-      if path.isEmpty {
-        return []
+      var out: [String] = []
+      for spec in raw {
+        // Decide on the spec as typed: `URL(fileURLWithPath:)` resolves a
+        // relative path against this process's working directory, which in
+        // the daemon is `/`, never the caller's shell folder.
+        let absolute =
+          spec.hasPrefix("/")
+          ? URL(fileURLWithPath: spec)
+          : URL(fileURLWithPath: cwd, isDirectory: true).appendingPathComponent(spec)
+        // Links resolve on the way, never at the end: a pathspec naming a
+        // link means the link, as in git, not the folder it points at.
+        let standardized = absolute.standardizedFileURL
+        let whole = lenientCanonical(standardized)
+        let canonical =
+          whole.path(percentEncoded: false) == rootPath
+          ? whole
+          : lenientCanonical(standardized.deletingLastPathComponent())
+            .appendingPathComponent(standardized.lastPathComponent)
+        guard canonical.path(percentEncoded: false) == rootPath
+          || canonical.path(percentEncoded: false).hasPrefix(rootPath + "/")
+        else {
+          throw ClientError(
+            "`\(spec)` is outside the workspace \(rootPath)")
+        }
+        let path = String(
+          canonical.path(percentEncoded: false).dropFirst(rootPath.count))
+          .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if path.isEmpty {
+          return []
+        }
+        out.append(path)
       }
-      out.append(path)
+      return out
     }
-    return out
   }
 
   /// A unified diff (git's format, so `git apply` and `patch -p1` read it)
@@ -2876,6 +3415,7 @@ public actor Workspace {
     // (and executable bit) or nothing.
     var wanted: [String: Content] = [:]
     var uploads: [(blobId: String, path: URL)] = []
+    var placeholderUploads: [(blobId: String, path: URL)] = []
     for change in changes.values {
       switch change {
       case .modified(let path, let blob), .added(let path, let blob):
@@ -2893,12 +3433,53 @@ public actor Workspace {
           try await view.entry(api: api, at: st.base, path: path)?.executable ?? false
         let executable = onDisk?.isExecutable ?? baseExecutable
         wanted[path] = .put(blob: blob, executable: executable)
-        uploads.append((blobId: blob, path: full))
+        let dataless = (try? FileStat.lookup(full))
+          .flatMap { Self.datalessPlaceholderBlob(full, meta: $0) } == blob
+        if dataless {
+          placeholderUploads.append((blobId: blob, path: full))
+        } else {
+          uploads.append((blobId: blob, path: full))
+        }
       case .deleted(let path):
         wanted[path] = .delete
       }
     }
     try Task.checkCancellation()
+    // A placeholder's zero fill is representation, not content. When the
+    // server already has the blob, `uploadMissing` never reads the path; when
+    // it does not, the content must come from the content-addressed cache
+    // (downloaded if necessary), never from those zero bytes. Ask first so a
+    // move inside one repository costs no download at all.
+    var heldPlaceholderBlobs: [OpenBlob] = []
+    defer { for blob in heldPlaceholderBlobs { blob.close() } }
+    if !placeholderUploads.isEmpty {
+      let ids = Array(Set(placeholderUploads.map(\.blobId))).sorted()
+      var missing = Set<String>()
+      var offset = 0
+      while offset < ids.count {
+        let slice = ids[offset..<min(offset + 2_000, ids.count)]
+        let answer = try await api.postIdempotent(
+          "/blobs/missing",
+          body: .object(["ids": .array(slice.map { .string($0) })]))
+        missing.formUnion(answer["missing"]?.array?.compactMap(\.string) ?? [])
+        offset += slice.count
+      }
+      if !missing.isEmpty {
+        _ = try await cache.prefetch(api: api, ids: Array(missing))
+        // A cache trim must not win the narrow race between prefetch and the
+        // upload reading these files. Hold each immutable blob's shared lock
+        // until `uploadMissing` has finished below.
+        for id in missing.sorted() {
+          heldPlaceholderBlobs.append(try await cache.openForReading(api: api, id: id))
+        }
+        placeholderUploads = placeholderUploads.map { upload in
+          missing.contains(upload.blobId)
+            ? (blobId: upload.blobId, path: cache.path(of: upload.blobId))
+            : upload
+        }
+      }
+      uploads.append(contentsOf: placeholderUploads)
+    }
     _ = try await api.uploadMissing(uploads)
     try Task.checkCancellation()
 
@@ -4188,9 +4769,14 @@ public actor Workspace {
   /// Downloads files into one folder, several at a time.
   private func downloadAll(into dir: URL, files: [ViewEntry]) async throws {
     if files.isEmpty { return }
-    downloading += files.count
     try await cache.prefetch(api: api, ids: files.map(\.id), sizes: knownSizes(files))
     try await forEachConcurrent(8, files) { entry in
+      // Count a file only while its own write is really underway. Counting
+      // the whole batch before the packed prefetch made one failed or
+      // cancelled download look like files still downloading forever:
+      // workers cancelled before they started had no decrement to pair with
+      // the batch increment.
+      await self.noteDownloadStarted()
       do {
         try await self.writeBlobFromCache(
           entry.id, to: dir.appendingPathComponent(entry.name), executable: entry.executable)
@@ -4202,6 +4788,10 @@ public actor Workspace {
       }
       await self.noteDownloaded()
     }
+  }
+
+  private func noteDownloadStarted() {
+    downloading += 1
   }
 
   private func noteDownloaded() {
@@ -4248,7 +4838,6 @@ public actor Workspace {
       filled.append(dir)
     }
     if !work.isEmpty {
-      downloading += work.count
       // Every downloaded byte belongs to the machine-wide, content-addressed
       // cache first. Workspace files are then copy-on-write clones of it:
       // two workspaces at the same base do not duplicate a byte on APFS, and
@@ -4259,9 +4848,12 @@ public actor Workspace {
         try Task.checkCancellation()
         let full = dir.appendingPathComponent(entry.name)
         if FileManager.default.fileExists(atPath: full.path(percentEncoded: false)) {
-          await self.noteDownloaded()
           return
         }
+        // Paired inside the worker itself: a prefetch failure or a worker
+        // cancelled before it starts must never leak a phantom download into
+        // status.
+        await self.noteDownloadStarted()
         do {
           try await self.writeBlobFromCache(entry.id, to: full, executable: entry.executable)
         } catch {

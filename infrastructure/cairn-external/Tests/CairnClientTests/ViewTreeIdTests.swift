@@ -30,16 +30,25 @@ private func entriesJSON(_ entries: [(String, String, String)]) -> JSONValue {
 /// recording every path it was asked for.
 private actor RecordingApi: WorkspaceApi {
   private(set) var requests: [String] = []
+  private var transientTreeFailures = 0
   let foldersById: Bool
 
   init(foldersById: Bool = true) {
     self.foldersById = foldersById
   }
 
+  func failTreesTransiently() {
+    transientTreeFailures += 1
+  }
+
   func get(_ path: String) async throws -> JSONValue {
     requests.append(path)
     if let range = path.range(of: "/trees/") {
       guard foldersById else { throw ClientError("403 forbidden: list by path") }
+      if transientTreeFailures > 0 {
+        transientTreeFailures -= 1
+        throw ClientError("502 bad gateway")
+      }
       let treeId = String(path[range.upperBound...])
       guard let entries = trees[treeId] else { throw ClientError("404 not found") }
       return .object(["id": .string(treeId), "entries": entriesJSON(entries)])
@@ -133,5 +142,24 @@ struct ViewTreeIdTests {
     let byId = await api.requests.filter { $0.contains("/trees/") }.count
     _ = try await view.list(api: api, at: 2, directory: "a/deep")
     #expect(await api.requests.filter { $0.contains("/trees/") }.count == byId)
+  }
+
+  /// A dropped tree-listing response is transient, never proof that the
+  /// server lacks the route. It propagates honestly, and the next immutable
+  /// listing asks by the same tree id again.
+  @Test func testATransientTreeListingFailureDoesNotDisableTreeIds() async throws {
+    let home = try TemporaryHome()
+    let api = RecordingApi()
+    await api.failTreesTransiently()
+    let view = View(repo: "r", prefix: "", store: home.store)
+
+    do {
+      _ = try await view.listing(api: api, treeId: "A1")
+      Issue.record("a transient tree-listing failure was swallowed")
+    } catch {
+      #expect(String(describing: error).contains("502"))
+    }
+    #expect(try await view.listing(api: api, treeId: "A1")?.map(\.name) == ["deep"])
+    #expect(await api.requests.filter { $0.contains("/trees/") }.count == 2)
   }
 }

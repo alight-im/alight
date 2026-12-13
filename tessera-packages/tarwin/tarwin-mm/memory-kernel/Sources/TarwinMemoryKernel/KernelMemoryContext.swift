@@ -400,7 +400,7 @@ public struct KernelMemoryCalls<M: MemoryCallMachine>: CallProvider {
       // thread's sample; `sampleFreeMemory` re-enters the lock rather than
       // sleeping because this thread already owns it. Compositions without a
       // pressure object keep the historical manual `kick` contract.
-      if let pressure = machine.memoryPressureForFreeMemoryObservation {
+      if let pressure = unsafe machine.memoryPressureForFreeMemoryObservation {
         _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: pressure is the machine's pinned pressure object, alive for the kernel lifetime; this thread already holds the memory lock whose serialized state the observation samples.
       }
       return answer

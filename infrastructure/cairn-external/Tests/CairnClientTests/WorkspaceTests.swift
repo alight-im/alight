@@ -323,6 +323,17 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   var changesetRequests: [UInt64] = []
   /// What `/changesets/<id>` answers: parent and state by id.
   var changesets: [UInt64: (parent: UInt64?, state: String)] = [:]
+  /// Immutable folder listings answered by tree id.
+  var treeListings: [String: [ViewEntry]] = [:]
+  var directoryTreeIds: [String: String] = [:]
+
+  func putTree(_ id: String, entries: [ViewEntry]) {
+    treeListings[id] = entries
+  }
+
+  func putDirectoryTreeId(_ path: String, _ id: String) {
+    directoryTreeIds[path] = id
+  }
   /// The revisions each request answers with, as the server stores them.
   var revisions: [UInt64: [JSONValue]] = [:]
   /// The summaries the open-request list answers, by id.
@@ -393,6 +404,20 @@ private actor StatusWorkspaceApi: WorkspaceApi {
         "revisions": .array(revisions[id] ?? []),
       ])
     }
+    if path.contains("/trees/"), let id = path.components(separatedBy: "/trees/").last {
+      guard let listing = treeListings[id] else { throw ClientError("not found: tree") }
+      return .object([
+        "entries": .array(listing.map { entry in
+          .object([
+            "name": .string(entry.name),
+            "kind": .string(entry.kind),
+            "id": .string(entry.id),
+            "executable": .bool(entry.executable),
+            "size": entry.size.map { .number(Double($0)) } ?? .null,
+          ])
+        })
+      ])
+    }
     if path.contains("/files") {
       // `path` may be empty (the whole repository) and is followed by
       // `limit`: read it as a query item, not by splitting text.
@@ -419,8 +444,8 @@ private actor StatusWorkspaceApi: WorkspaceApi {
     }
     if path.contains("/tree?") {
       // The folder's listing at the base, as the server's `/tree` answers
-      // it: files with their blobs, folders (no tree id here, so the view
-      // lists them by path), and "not found" for a folder that is not there.
+      // it: files with their blobs, folders with any tree ids the test
+      // installed, and "not found" for a folder that is not there.
       let folder =
         URLComponents(string: "http://fake\(path)")?.queryItems?
         .first(where: { $0.name == "path" })?.value ?? ""
@@ -431,7 +456,11 @@ private actor StatusWorkspaceApi: WorkspaceApi {
         let rest = item.path.dropFirst(prefix.count)
         if let slash = rest.firstIndex(of: "/") {
           let name = String(rest[..<slash])
-          entries[name] = .object(["name": .string(name), "kind": .string("dir"), "id": .string("")])
+          let directoryPath = prefix.isEmpty ? name : prefix + name
+          entries[name] = .object([
+            "name": .string(name), "kind": .string("dir"),
+            "id": .string(directoryTreeIds[directoryPath] ?? ""),
+          ])
         } else {
           entries[String(rest)] = .object([
             "name": .string(String(rest)), "kind": .string("file"), "id": .string(item.blob),
@@ -449,8 +478,17 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   }
 
   var posts: [(path: String, body: JSONValue)] = []
+  var blobDownloads = 0
+  var blobsMissingOnServer: Set<String> = []
+  var uploadsReceived: [(blobId: String, path: URL)] = []
   func post(_ path: String, body: JSONValue) async throws -> JSONValue {
     posts.append((path, body))
+    if path.contains("/blobs/missing") {
+      let asked = body["ids"]?.array?.compactMap(\.string) ?? []
+      return .object([
+        "missing": .array(asked.filter { blobsMissingOnServer.contains($0) }.map { .string($0) })
+      ])
+    }
     if path.contains("/revisions"),
       let idText = path.components(separatedBy: "/changesets/").last?.split(separator: "/").first,
       let id = UInt64(idText)
@@ -512,6 +550,7 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   func postBytes(_ path: String, _ body: Data) async throws -> JSONValue { .null }
   func bytes(_ path: String) async throws -> Data { Data() }
   func blob(_ id: String) async throws -> Data {
+    blobDownloads += 1
     guard let bytes = blobs[id] else { throw ClientError("no blob \(id)") }
     return bytes
   }
@@ -520,7 +559,11 @@ private actor StatusWorkspaceApi: WorkspaceApi {
     return ids.map { _ in Data("corrupt server bytes".utf8) }
   }
   func corruptPacks() { corruptPackAnswers = true }
-  func uploadMissing(_ files: [(blobId: String, path: URL)]) async throws -> Int { 0 }
+  func markBlobsMissingOnServer(_ ids: Set<String>) { blobsMissingOnServer = ids }
+  func uploadMissing(_ files: [(blobId: String, path: URL)]) async throws -> Int {
+    uploadsReceived = files
+    return files.count
+  }
   func main(repo: String) async throws -> UInt64 {
     if mainDelayNanoseconds > 0 {
       try await Task.sleep(nanoseconds: mainDelayNanoseconds)
@@ -591,6 +634,123 @@ private func writeFile(_ data: Data, at url: URL) throws {
   try FileManager.default.createDirectory(
     at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
   try data.write(to: url)
+}
+
+/// A backing placeholder of `size` zero-filled sparse bytes marked as `blob`.
+private func writeSparsePlaceholder(size: Int, blob: String, at url: URL) throws {
+  try FileManager.default.createDirectory(
+    at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try Data().write(to: url)
+  let handle = try FileHandle(forWritingTo: url)
+  try handle.truncate(atOffset: UInt64(size))
+  try handle.close()
+  try setXattr(url, BackingAttributes.blob, Data(blob.utf8))
+}
+
+private final class ScanBudgetProbe: @unchecked Sendable {
+  private let lock = NSLock()
+  private var activeValue = 0
+  private var maximumValue = 0
+
+  var maximum: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return maximumValue
+  }
+
+  func enter() {
+    lock.lock()
+    activeValue += 1
+    maximumValue = max(maximumValue, activeValue)
+    lock.unlock()
+  }
+
+  func leave() {
+    lock.lock()
+    activeValue -= 1
+    lock.unlock()
+  }
+}
+
+@Test
+func testScanBudgetSharesWorkersAcrossConcurrentScans() async throws {
+  let budget = WorkspaceScanBudget(workers: 2)
+  let probe = ScanBudgetProbe()
+  try await withThrowingTaskGroup(of: Void.self) { group in
+    for _ in 0..<10 {
+      group.addTask {
+        try await budget.withBlockingPermit {
+          probe.enter()
+          Thread.sleep(forTimeInterval: 0.02)
+          probe.leave()
+        }
+      }
+    }
+    try await group.waitForAll()
+  }
+  #expect(probe.maximum == 2)
+}
+
+/// A blocking filesystem body that never answers cannot be cancelled, but
+/// it also must not consume the only scan worker forever. After its lane is
+/// treated as slow, a replacement lane serves the next scan while the first
+/// body itself is still awaited and later finishes normally.
+@Test
+func testWedgedScanLaneIsReplacedForLaterScans() async throws {
+  let budget = WorkspaceScanBudget(workers: 1, slowLaneAfterNanoseconds: 20_000_000)
+  let probe = ScanBudgetProbe()
+  let releaseFirst = DispatchSemaphore(value: 0)
+  let first = Task { @Sendable in
+    try await budget.withBlockingPermit {
+      probe.enter()
+      releaseFirst.wait()
+      probe.leave()
+      return "first"
+    }
+  }
+  while probe.maximum == 0 {
+    try await Task.sleep(nanoseconds: 1_000_000)
+  }
+
+  let second = try await budget.withBlockingPermit { "second" }
+
+  #expect(second == "second")
+  releaseFirst.signal()
+  #expect(try await first.value == "first")
+}
+
+/// Cancellation while a scan is still waiting for a machine-wide worker
+/// removes that waiter rather than letting a dead scan consume a lane later.
+@Test
+func testCancelledScanBudgetWaiterNeverOccupiesAWorker() async throws {
+  let budget = WorkspaceScanBudget(workers: 1)
+  let releaseFirst = DispatchSemaphore(value: 0)
+  let probe = ScanBudgetProbe()
+  let first = Task { @Sendable in
+    try await budget.withBlockingPermit {
+      probe.enter()
+      releaseFirst.wait()
+      probe.leave()
+      return "first"
+    }
+  }
+  while probe.maximum == 0 {
+    try await Task.sleep(nanoseconds: 1_000_000)
+  }
+  let cancelled = Task { @Sendable in
+    try await budget.withBlockingPermit { "cancelled" }
+  }
+  try await Task.sleep(nanoseconds: 20_000_000)
+  cancelled.cancel()
+
+  do {
+    _ = try await cancelled.value
+    Issue.record("a cancelled scan waiter ran its filesystem body")
+  } catch is CancellationError {}
+
+  releaseFirst.signal()
+  #expect(try await first.value == "first")
+  #expect(try await budget.withBlockingPermit { "second" } == "second")
 }
 
 /// Restore the access and modification times after a rewrite. `ctime` still
@@ -1092,6 +1252,58 @@ func testPushTurnsDeletedFilesIntoDeleteOps() async throws {
   #expect(!ops.contains { $0["path"]?.string == "keep.txt" })
 }
 
+/// Pushing a placeholder the server already knows is only metadata: the
+/// sparse file is never downloaded just to upload bytes the server has.
+@Test
+func testPushOfMovedPlaceholderDoesNotDownloadBlobServerAlreadyHas() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let contents = Data(repeating: 3, count: 128)
+  let id = blobId(of: contents)
+  let api = StatusWorkspaceApi(files: ["origin.bin": contents])
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api, fetched: [])
+  let moved = root.appendingPathComponent("moved.bin")
+  try writeSparsePlaceholder(size: contents.count, blob: id, at: moved)
+
+  _ = try await workspace.push(title: "move placeholder", target: .new)
+
+  let upload = try #require(await api.uploadsReceived.first)
+  #expect(upload.blobId == id)
+  #expect(upload.path == moved)
+  #expect(await api.blobDownloads == 0)
+  let body = try #require(await api.posts.last?.body)
+  #expect(body["ops"]?.array?.contains {
+    $0["op"]?.string == "put" && $0["path"]?.string == "moved.bin" && $0["blob"]?.string == id
+  } == true)
+}
+
+/// When the destination server does not have a moved placeholder's blob,
+/// the upload reads that immutable blob from the content cache (downloading
+/// it first), never the placeholder's sparse zero fill.
+@Test
+func testPushOfMovedPlaceholderUploadsItsRealBlobWhenMissing() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let contents = Data(repeating: 4, count: 128)
+  let id = blobId(of: contents)
+  let api = StatusWorkspaceApi(files: ["origin.bin": contents])
+  await api.markBlobsMissingOnServer([id])
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api, fetched: [])
+  try writeSparsePlaceholder(
+    size: contents.count, blob: id, at: root.appendingPathComponent("moved.bin"))
+
+  _ = try await workspace.push(title: "move placeholder", target: .new)
+
+  let upload = try #require(await api.uploadsReceived.first)
+  let cache = await workspace.cache
+  #expect(upload.blobId == id)
+  #expect(upload.path == cache.path(of: id))
+  #expect(try Data(contentsOf: upload.path) == contents)
+  #expect(await api.blobDownloads == 1)
+}
+
 @Test
 func testACancelledQueuedOperationDoesNotTakeTheGate() async throws {
   let scratch = FileManager.default.temporaryDirectory
@@ -1360,6 +1572,7 @@ func testFullWorkspaceDownloadsThroughTheSharedBlobCache() async throws {
 
   #expect(try Data(contentsOf: root.appendingPathComponent("shared.txt")) == bytes)
   #expect(FileManager.default.fileExists(atPath: BlobCache(directory: blobStore).path(of: id).path(percentEncoded: false)))
+  #expect(await workspace.downloading == 0)
 }
 
 @Test
@@ -1389,6 +1602,7 @@ func testCorruptPackedBlobIsRejectedBeforeHydratingTheWorkspace() async throws {
   #expect(
     !FileManager.default.fileExists(
       atPath: root.appendingPathComponent("packed.txt").path(percentEncoded: false)))
+  #expect(await workspace.downloading == 0, "a failed prefetch must not leave phantom downloads in status")
 }
 
 @Test
@@ -1401,11 +1615,7 @@ func testCleanPlaceholderIsTrustedAndModeEditIsNotReadAsContent() async throws {
   let api = StatusWorkspaceApi(files: ["placeholder.bin": contents])
   let (workspace, store, root) = try makeStatusWorkspace(scratch: scratch, api: api)
   let file = root.appendingPathComponent("placeholder.bin")
-  try Data().write(to: file)
-  let handle = try FileHandle(forWritingTo: file)
-  try handle.truncate(atOffset: UInt64(contents.count))
-  try handle.close()
-  try setXattr(file, BackingAttributes.blob, Data(id.utf8))
+  try writeSparsePlaceholder(size: contents.count, blob: id, at: file)
 
   // The sparse zero bytes are never opened: hashing them would not produce
   // the base blob, yet a clean placeholder is no change. It is remembered as
@@ -1423,6 +1633,158 @@ func testCleanPlaceholderIsTrustedAndModeEditIsNotReadAsContent() async throws {
   #expect(
     try await workspace.diff(only: [])
       == "diff --git a/placeholder.bin b/placeholder.bin\nold mode 100644\nnew mode 100755\n")
+}
+
+/// Moving or copying a placeholder moves the immutable content reference,
+/// not the sparse zero bytes that represent it on disk. Both a file directly
+/// under a filled folder and one inside a wholly added tree answer with the
+/// marked blob without reading those zero bytes.
+@Test
+func testMovedAndCopiedPlaceholdersKeepTheirImmutableBlob() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let contents = Data(repeating: 9, count: 256)
+  let id = blobId(of: contents)
+  let api = StatusWorkspaceApi(files: ["origin.bin": contents])
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api, fetched: [])
+  try writeSparsePlaceholder(
+    size: contents.count, blob: id, at: root.appendingPathComponent("origin.bin"))
+  try writeSparsePlaceholder(
+    size: contents.count, blob: id, at: root.appendingPathComponent("copied.bin"))
+  try writeSparsePlaceholder(
+    size: contents.count, blob: id, at: root.appendingPathComponent("moved/inner.bin"))
+
+  let expected: [Change] = [
+    .added(path: "copied.bin", blob: id),
+    .added(path: "moved/inner.bin", blob: id),
+  ]
+  #expect(try await workspace.status().changes == expected)
+  #expect(try await workspace.status().changes == expected)
+}
+
+/// A moved unfilled directory is logically the immutable tree its marker
+/// names even though its backing shadow is physically empty. Status must
+/// structure that tree before scanning it; otherwise a move becomes a
+/// delete-only edit and loses the tree from the repository.
+@Test
+func testMovedUnfilledDirectoryScansItsImmutableTree() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let inner = Data("inner".utf8)
+  let deep = Data("deep".utf8)
+  let innerBlob = blobId(of: inner)
+  let deepBlob = blobId(of: deep)
+  let api = StatusWorkspaceApi(files: [
+    "tree/inner.txt": inner,
+    "tree/nested/deep.txt": deep,
+  ])
+  let tree = String(repeating: "a", count: 64)
+  let nestedTree = String(repeating: "b", count: 64)
+  await api.putTree(tree, entries: [
+    ViewEntry(name: "inner.txt", kind: "file", id: innerBlob, size: UInt64(inner.count)),
+    ViewEntry(name: "nested", kind: "dir", id: nestedTree),
+  ])
+  await api.putTree(nestedTree, entries: [
+    ViewEntry(name: "deep.txt", kind: "file", id: deepBlob, size: UInt64(deep.count))
+  ])
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  let moved = root.appendingPathComponent("moved", isDirectory: true)
+  try FileManager.default.createDirectory(at: moved, withIntermediateDirectories: true)
+  try setXattr(moved, BackingAttributes.unfilled, Data(tree.utf8))
+
+  let changes = try await workspace.status().changes
+
+  #expect(changes.contains(.added(path: "moved/inner.txt", blob: innerBlob)))
+  #expect(changes.contains(.added(path: "moved/nested/deep.txt", blob: deepBlob)))
+  #expect(changes.contains(.deleted(path: "tree/inner.txt")))
+  #expect(changes.contains(.deleted(path: "tree/nested/deep.txt")))
+  #expect(await api.blobDownloads == 0)
+}
+
+/// An unfilled directory still at its base path is usually the unchanged
+/// original. Its tree id is compared with the base parent's immutable id:
+/// equality must not materialize a whole sparse tree on every status.
+@Test
+func testUnchangedUnfilledBaseDirectoryIsNotMaterialized() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let contents = Data("target".utf8)
+  let blob = blobId(of: contents)
+  let tree = String(repeating: "c", count: 64)
+  let api = StatusWorkspaceApi(files: ["target/file.txt": contents])
+  await api.putTree(tree, entries: [
+    ViewEntry(name: "file.txt", kind: "file", id: blob, size: UInt64(contents.count))
+  ])
+  await api.putDirectoryTreeId("target", tree)
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  let target = root.appendingPathComponent("target", isDirectory: true)
+  try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+  try setXattr(target, BackingAttributes.unfilled, Data(tree.utf8))
+
+  #expect(try await workspace.status().changes.isEmpty)
+  #expect(getXattr(target, BackingAttributes.unfilled) != nil)
+  #expect(await api.blobDownloads == 0)
+}
+
+/// Copying a different unfilled tree over a directory that exists in the
+/// base is an edit, not a clean no-op and never a delete-only loss of the
+/// replacement. The scan materializes only that differing skeleton and the
+/// ordinary base comparator reports the differing file as a modification.
+@Test
+func testUnfilledTreeReplacingBaseDirectoryScansAsModification() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let old = Data("old".utf8)
+  let new = Data("new".utf8)
+  let oldBlob = blobId(of: old)
+  let newBlob = blobId(of: new)
+  let baseTree = String(repeating: "d", count: 64)
+  let replacementTree = String(repeating: "e", count: 64)
+  let api = StatusWorkspaceApi(files: ["target/file.txt": old])
+  await api.putTree(baseTree, entries: [
+    ViewEntry(name: "file.txt", kind: "file", id: oldBlob, size: UInt64(old.count))
+  ])
+  await api.putTree(replacementTree, entries: [
+    ViewEntry(name: "file.txt", kind: "file", id: newBlob, size: UInt64(new.count))
+  ])
+  await api.putDirectoryTreeId("target", baseTree)
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  let target = root.appendingPathComponent("target", isDirectory: true)
+  try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+  try setXattr(target, BackingAttributes.unfilled, Data(replacementTree.utf8))
+
+  let changes = try await workspace.status().changes
+
+  #expect(changes == [.modified(path: "target/file.txt", blob: newBlob)])
+  #expect(await api.blobDownloads == 0)
+}
+
+/// A placeholder xattr only proves content when it names the base blob at
+/// that same path. A copied or malformed marker must not make a different
+/// placeholder look clean: its on-disk bytes are hashed and reported instead.
+@Test
+func testAPlaceholderMarkerForAnotherBlobIsNotTrustedAsClean() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let contents = Data(repeating: 5, count: 128)
+  let id = blobId(of: contents)
+  let api = StatusWorkspaceApi(files: ["placeholder.bin": contents])
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api, fetched: [])
+  let file = root.appendingPathComponent("placeholder.bin")
+  let zeroHash = blobId(of: Data(repeating: 0, count: contents.count))
+
+  try writeSparsePlaceholder(size: contents.count, blob: blobId(of: Data("other".utf8)), at: file)
+  #expect(try await workspace.status().changes == [.modified(path: "placeholder.bin", blob: zeroHash)])
+
+  try FileManager.default.removeItem(at: file)
+  try writeSparsePlaceholder(size: contents.count, blob: id, at: file)
+  try setXattr(file, BackingAttributes.blob, Data([0xff]))
+  #expect(try await workspace.status().changes == [.modified(path: "placeholder.bin", blob: zeroHash)])
 }
 
 @Test
