@@ -570,6 +570,8 @@ func usage() -> Never {
     status-warm           next scan in the same process, metadata cache hot
     status-warm-restart   new Workspace over the persisted caches
     status-path           pathspec scan of one leaf directory
+    status-fleet          --workspaces cold status scans of --files files together
+    status-shared         --workspaces concurrent statuses of one cold workspace
     diff-warm             clean diff after the metadata cache is hot
     sync-snapshot         the file list at a sequence 20 landings past the base
     snapshot-concurrent   thirty-two workspaces fetching one uncached snapshot together
@@ -889,8 +891,8 @@ do {
   }
   let needsSeededTree = !options.cases.isDisjoint(with: [
     "snapshot-load", "status-cold", "status-warm", "status-warm-restart", "status-path",
-    "diff-warm", "sync-snapshot", "snapshot-concurrent", "fetch-prefetch", "fetch-prefetch-overlap",
-    "status-unfilled-tree", "status-unfilled-replace",
+    "status-fleet", "status-shared", "diff-warm", "sync-snapshot", "snapshot-concurrent",
+    "fetch-prefetch", "fetch-prefetch-overlap", "status-unfilled-tree", "status-unfilled-replace",
   ])
   if !options.useExisting, needsSeededTree {
     let written = try await writeTree(root: root, files: options.files, fileBytes: options.fileBytes)
@@ -1077,6 +1079,84 @@ do {
     print(
       "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"snapshot-concurrent-server\",\"files\":\(options.files),\"workspaces\":\(workspaceCount),\"filesRequestsServed\":\(requests),\"rowsServed\":\(rows)}"
     )
+  }
+  if options.cases.contains("status-fleet") {
+    // Fleet machines scan twenty to sixty workspaces together. Each Workspace
+    // here is independent even though they share this benchmark's generated
+    // root: every one performs its own metadata walk and cold content reads,
+    // which is exactly the multiplication the process-wide scan-work budget
+    // exists to bound. `files` in the emitted measurement is therefore files
+    // examined across the whole fleet, not files in one tree.
+    for repeatIndex in 0..<options.repeats {
+      // The machine's snapshot and blob stores are shared in production too;
+      // what is cold for every repeat here is each new workspace id's hash
+      // cache, which is the scan work being measured.
+      let fleetApi = BenchApi(items: [])
+      let fleet = (0..<options.workspaces).map { index in
+        makeWorkspace(
+          root: root, home: home, api: fleetApi, id: "fleet-\(repeatIndex)-\(index)")
+      }
+      _ = try await measure(
+        label: options.label, caseName: "status-fleet", files: options.files * options.workspaces,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { completed in completed }
+      ) {
+        try await withThrowingTaskGroup(of: Int.self) { group in
+          for workspace in fleet {
+            group.addTask {
+              let status = try await workspace.status()
+              return status.changes.count
+            }
+          }
+          var completed = 0
+          var observedChanges = 0
+          while let changeCount = try await group.next() {
+            completed += 1
+            observedChanges += changeCount
+          }
+          guard observedChanges == 0 else {
+            throw ClientError("status-fleet scanned a clean tree as \(observedChanges) changes")
+          }
+          return completed
+        }
+      }
+    }
+  }
+  if options.cases.contains("status-shared") {
+    // One workspace can be asked for status by the daemon and a CLI at the
+    // same time. The scan gate must make those callers share the cold scan
+    // rather than multiplying one tree by the number of callers; `changes`
+    // counts completed status answers, while `files` stays the size of the
+    // tree actually being scanned.
+    for repeatIndex in 0..<options.repeats {
+      let shared = makeWorkspace(
+        root: root, home: home, api: BenchApi(items: []),
+        id: "shared-status-\(repeatIndex)")
+      _ = try await measure(
+        label: options.label, caseName: "status-shared", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { completed in completed }
+      ) {
+        try await withThrowingTaskGroup(of: Int.self) { group in
+          for _ in 0..<options.workspaces {
+            group.addTask {
+              let status = try await shared.status()
+              return status.changes.count
+            }
+          }
+          var completed = 0
+          var observedChanges = 0
+          while let changeCount = try await group.next() {
+            completed += 1
+            observedChanges += changeCount
+          }
+          guard observedChanges == 0 else {
+            throw ClientError("status-shared scanned a clean tree as \(observedChanges) changes")
+          }
+          return completed
+        }
+      }
+    }
   }
   if options.cases.contains("status-unfilled-tree") {
     // A moved unfilled folder physically contains only its tree marker. The

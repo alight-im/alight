@@ -313,6 +313,7 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   var treeRequests: [String] = []
   var corruptPackAnswers = false
   var mainDelayNanoseconds: UInt64 = 0
+  var fileSnapshotDelayNanoseconds: UInt64 = 0
   var mainSequence: UInt64 = 1
   var historicalItems: [UInt64: [SnapshotFile]] = [:]
   var changedItems: [JSONValue] = []
@@ -419,6 +420,9 @@ private actor StatusWorkspaceApi: WorkspaceApi {
       ])
     }
     if path.contains("/files") {
+      if fileSnapshotDelayNanoseconds > 0 {
+        try await Task.sleep(nanoseconds: fileSnapshotDelayNanoseconds)
+      }
       // `path` may be empty (the whole repository) and is followed by
       // `limit`: read it as a query item, not by splitting text.
       let root =
@@ -571,6 +575,7 @@ private actor StatusWorkspaceApi: WorkspaceApi {
     return mainSequence
   }
   func delayMain(by nanoseconds: UInt64) { mainDelayNanoseconds = nanoseconds }
+  func delayFileSnapshots(by nanoseconds: UInt64) { fileSnapshotDelayNanoseconds = nanoseconds }
   func delayChangesets(by nanoseconds: UInt64) { changesetDelayNanoseconds = nanoseconds }
   func loseNextRevisionAnswer() { dropNextRevisionAnswer = true }
   func setRevisions(_ value: [JSONValue], changeset id: UInt64) {
@@ -1941,6 +1946,35 @@ func testStatusScanReadsOneFileSnapshotRatherThanATreePerDirectory() async throw
   #expect(requests == [""], "one immutable file snapshot answers the whole scan: \(requests)")
   let listed = await api.requestedTrees()
   #expect(listed.isEmpty, "a scan must not list every base directory separately: \(listed)")
+}
+
+@Test
+func testConcurrentStatusesShareOneWorkspaceScan() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: [
+    "a/one.txt": Data("one".utf8),
+    "a/b/two.txt": Data("two".utf8),
+    "c/three.txt": Data("three".utf8),
+  ])
+  await api.delayFileSnapshots(by: 150_000_000)
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try writeFile(Data("one".utf8), at: root.appendingPathComponent("a/one.txt"))
+  try writeFile(Data("two".utf8), at: root.appendingPathComponent("a/b/two.txt"))
+  try writeFile(Data("three".utf8), at: root.appendingPathComponent("c/three.txt"))
+
+  let first = Task { try await workspace.status() }
+  let second = Task { try await workspace.status() }
+  let firstStatus = try await first.value
+  let secondStatus = try await second.value
+
+  #expect(firstStatus.changes.isEmpty)
+  #expect(secondStatus.changes.isEmpty)
+  let requests = await api.requestedFileSnapshots()
+  #expect(
+    requests == [""],
+    "a concurrent duplicate status waits for the scan already running, then reuses it: \(requests)")
 }
 
 @Test

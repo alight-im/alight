@@ -697,18 +697,20 @@ private final class ScanCancellationToken: @unchecked Sendable {
 
 /// The token installed on the scan-lane thread currently running a body.
 private enum ScanCancellationContext {
-  private static let key = "im.alight.cairn.scan-cancellation" as NSString
-
   static func install(_ token: ScanCancellationToken) {
-    Thread.current.threadDictionary.setObject(token, forKey: key)
+    Thread.current.threadDictionary.setObject(
+      token, forKey: "im.alight.cairn.scan-cancellation" as NSString)
   }
 
   static func clear() {
-    Thread.current.threadDictionary.removeObject(forKey: key)
+    Thread.current.threadDictionary.removeObject(
+      forKey: "im.alight.cairn.scan-cancellation" as NSString)
   }
 
   static func check() throws {
-    guard let token = Thread.current.threadDictionary.object(forKey: key) as? ScanCancellationToken,
+    guard
+      let token = Thread.current.threadDictionary.object(
+        forKey: "im.alight.cairn.scan-cancellation" as NSString) as? ScanCancellationToken,
       token.isCancelled
     else { return }
     throw CancellationError()
@@ -892,7 +894,14 @@ actor WorkspaceScanBudget {
     let id = UUID()
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
-        waiters.append((id: id, continuation: continuation))
+        // A cancellation that landed just before this continuation was
+        // queued has already run the handler, so queueing now would never
+        // resume. Cancellation is monotonic; answer it here instead.
+        if Task.isCancelled {
+          continuation.resume(throwing: CancellationError())
+        } else {
+          waiters.append((id: id, continuation: continuation))
+        }
       }
     } onCancel: {
       // The cancellation handler itself is synchronous and nonisolated; the
@@ -948,6 +957,10 @@ actor WorkspaceScanBudget {
       } onCancel: {
         cancellation.cancel()
       }
+      // The dispatch lane itself cannot carry the task's cancellation, but
+      // the answer must still lose to a cancellation that arrived while the
+      // body was finishing.
+      try Task.checkCancellation()
       if permit.claim() { release(lane) }
       return value
     } catch {
@@ -1069,6 +1082,15 @@ public actor Workspace {
   /// cancellation state.
   private var completedOperationWaiters: Set<UInt64> = []
   private var nextOperationWaiter: UInt64 = 0
+
+  /// One filesystem scan at a time per workspace. Actors are reentrant at
+  /// every `await`, so without this gate two statuses of one workspace can
+  /// walk and hash the same tree together while interleaving their scan-cache
+  /// and observation mutations; the loser repeats work the winner just did.
+  private var scanHeld = false
+  private var scanWaiters: [(id: UInt64, continuation: CheckedContinuation<Bool, Never>)] = []
+  private var completedScanWaiters: Set<UInt64> = []
+  private var nextScanWaiter: UInt64 = 0
 
   /// The portion of the filesystem scan already observed, and the path
   /// coverage that answer is known to describe. Coverage is hierarchical:
@@ -1271,7 +1293,14 @@ public actor Workspace {
     let id = nextOperationWaiter
     let granted: Bool = await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
-        operationWaiters.append((id: id, continuation: continuation))
+        // A cancellation that landed just before this continuation was
+        // queued has already run the handler, so queueing now would never
+        // resume. Cancellation is monotonic; answer it here instead.
+        if Task.isCancelled {
+          continuation.resume(returning: false)
+        } else {
+          operationWaiters.append((id: id, continuation: continuation))
+        }
       }
     } onCancel: {
       Task { await self.cancelOperationWaiter(id) }
@@ -1317,6 +1346,54 @@ public actor Workspace {
     } else {
       let waiter = operationWaiters.removeFirst()
       completedOperationWaiters.insert(waiter.id)
+      waiter.continuation.resume(returning: true)
+    }
+  }
+
+  /// Take the per-workspace scan gate, with the same cancellation rules as
+  /// the operation gate. Unlike that gate this does not serialize a scan
+  /// against push/sync/fetch; it only stops duplicate scans of one workspace
+  /// from multiplying the machine-wide scan budget against themselves.
+  private func acquireScan() async throws {
+    try Task.checkCancellation()
+    if !scanHeld {
+      scanHeld = true
+      return
+    }
+    nextScanWaiter += 1
+    let id = nextScanWaiter
+    let granted: Bool = await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        if Task.isCancelled {
+          continuation.resume(returning: false)
+        } else {
+          scanWaiters.append((id: id, continuation: continuation))
+        }
+      }
+    } onCancel: {
+      Task { await self.cancelScanWaiter(id) }
+    }
+    completedScanWaiters.remove(id)
+    guard granted else { throw CancellationError() }
+    guard !Task.isCancelled else {
+      releaseScan()
+      throw CancellationError()
+    }
+  }
+
+  private func cancelScanWaiter(_ id: UInt64) {
+    guard !completedScanWaiters.contains(id) else { return }
+    guard let index = scanWaiters.firstIndex(where: { $0.id == id }) else { return }
+    let waiter = scanWaiters.remove(at: index)
+    waiter.continuation.resume(returning: false)
+  }
+
+  private func releaseScan() {
+    if scanWaiters.isEmpty {
+      scanHeld = false
+    } else {
+      let waiter = scanWaiters.removeFirst()
+      completedScanWaiters.insert(waiter.id)
       waiter.continuation.resume(returning: true)
     }
   }
@@ -1847,6 +1924,8 @@ public actor Workspace {
   /// workspace's path. `only` limits both the answer and, when no usable
   /// invalidation journal exists, the scan itself.
   func changes(_ st: WorkspaceState, only: [String] = []) async throws -> ([String: Change], [String]) {
+    try await acquireScan()
+    defer { releaseScan() }
     #if os(Linux) || os(macOS)
       var found = try await watchedChanges(st, only: only)
     #else
