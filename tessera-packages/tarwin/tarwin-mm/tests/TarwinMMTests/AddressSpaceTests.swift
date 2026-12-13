@@ -1728,7 +1728,8 @@ private struct ContiguousLargePagePager {
           // Removal returns exactly the one record; the freed slot admits
           // exactly one replacement before the limit binds again.
           let middleBase = firstBase + UInt64(middle) * 4096
-          #expect(space.unmap(base: middleBase))
+          let middleUnmapped = space.unmap(base: middleBase)
+          #expect(middleUnmapped)
           #expect(addressIndex.freeMappings == 1)
           #expect(space.lookup(middleBase, write: false, execute: false) == nil)
           let replacement = space.map(

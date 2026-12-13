@@ -47,7 +47,8 @@ import Testing
               })
 
             #expect(accesses == [indexA, indexB])
-            #expect(report.recordsExamined == UInt32(directory.capacity))
+            let observedNoncopyable50 = report.recordsExamined == UInt32(directory.capacity)
+            #expect(observedNoncopyable50)
             #expect(report.segmentsSelected == 2)
             #expect(report.segmentsAged == 2)
             #expect(report.compressedPagesAged == 2)
@@ -55,11 +56,16 @@ import Testing
             #expect(!report.segmentMissing)
             #expect(poolA.accessAge(refA) == 127)
             #expect(poolB.accessAge(refB) == 127)
-            #expect(directory.record(indexA)?.coldestAge == 127)
-            #expect(directory.record(indexB)?.coldestAge == 127)
-            #expect(directory.record(indexA)?.pageCount == 1)
-            #expect(directory.record(indexB)?.pageCount == 1)
-            #expect(directory.totalPages == 2)
+            let observedNoncopyable58 = directory.record(indexA)?.coldestAge == 127
+            #expect(observedNoncopyable58)
+            let observedNoncopyable59 = directory.record(indexB)?.coldestAge == 127
+            #expect(observedNoncopyable59)
+            let observedNoncopyable60 = directory.record(indexA)?.pageCount == 1
+            #expect(observedNoncopyable60)
+            let observedNoncopyable61 = directory.record(indexB)?.pageCount == 1
+            #expect(observedNoncopyable61)
+            let observedNoncopyable62 = directory.totalPages == 2
+            #expect(observedNoncopyable62)
           }
         }
       }
@@ -162,8 +168,10 @@ import Testing
             #expect(report.segmentMissing)
             #expect(poolA.accessAge(refA) == 127)
             #expect(poolC.accessAge(refC) == 255)
-            #expect(directory.record(indexA)?.coldestAge == 127)
-            #expect(directory.record(indexC)?.coldestAge == 0)
+            let observedNoncopyable165 = directory.record(indexA)?.coldestAge == 127
+            #expect(observedNoncopyable165)
+            let observedNoncopyable166 = directory.record(indexC)?.coldestAge == 0
+            #expect(observedNoncopyable166)
           }
         }
       }

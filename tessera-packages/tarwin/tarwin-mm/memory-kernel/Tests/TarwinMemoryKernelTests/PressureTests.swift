@@ -956,24 +956,33 @@ final class PressureTests: XCTestCase {
     }
   }
 
-  /// Seed `occupants` tiny compressed blocks in shard 1 of the host's
-  /// four-shard pool. The blocks have no object owner: they exercise pool
+  /// Seed `occupants` tiny compressed blocks in `shard` of one compressed
+  /// pool segment. The blocks have no object owner: they exercise pool
   /// movement itself, while owner-aware recompression correctly finds no
   /// candidate.
-  private func seedSecondShardVictim(_ host: Host, occupants: Int) -> [CompressedPage] {
+  private func seedShardVictim(
+    _ host: Host, segmentIdentity: UInt64, shard: Int, occupants: Int
+  ) -> [CompressedPage] {
     guard let providers = unsafe host.composition.pointee.backingProviders else {
       XCTFail("backing providers")
+      return []
+    }
+    let segment: UnsafeMutablePointer<CompressedSegment>
+    if unsafe providers.compressedPool.pointee.identity == segmentIdentity {
+      segment = providers.compressedPool
+    } else if let exact = providers.compressedPools?.pool(forIdentity: segmentIdentity) {
+      segment = exact
+    } else {
+      XCTFail("compressed pool segment")
       return []
     }
     let sparse = PressureTestBytes(data: Array(repeating: 0, count: Int(Host.pageSize)), size: Host.pageSize)
     // Evacuation deliberately targets occupied shards: moving into an empty
     // shard would only exchange which shard is empty and reclaim nothing.
     // Keep shard 0 occupied above the low-utilization victim threshold while
-    // gathering smaller victim blocks in shard 1. The deterministic
-    // incompressible prefix makes the sentinel a valid best-fit target without
-    // making it a better victim than the shard the fixture is exercising.
+    // gathering smaller victim blocks in the requested shard.
     var sentinelData = Array(repeating: UInt8(0), count: Int(Host.pageSize))
-    var randomState: UInt64 = 0x9e37_79b9_7f4a_7c15
+    var randomState: UInt64 = 0x9e37_79b9_7f4a_7c15 ^ segmentIdentity
     for index in 0..<min(2600, sentinelData.count) {
       randomState ^= randomState << 13
       randomState ^= randomState >> 7
@@ -982,18 +991,17 @@ final class PressureTests: XCTestCase {
     }
     let sentinelBytes = PressureTestBytes(data: sentinelData, size: Host.pageSize)
     var references: [CompressedPage] = []
-    guard let sentinel = unsafe providers.compressedPool.pointee.store(
+    guard let sentinel = unsafe segment.pointee.store(
       sentinelBytes, tagged: false, table: &providers.matchTable.pointee)
     else {
       XCTFail("sparse sentinel")
       return []
     }
-    if unsafe providers.compressedPool.pointee.storageShard(of: sentinel) != 0 {
-      XCTAssertTrue(
-        unsafe providers.compressedPool.pointee.moveCompressedBlock(sentinel, toShard: 0))
+    if unsafe segment.pointee.storageShard(of: sentinel) != 0 {
+      XCTAssertTrue(unsafe segment.pointee.moveCompressedBlock(sentinel, toShard: 0))
     }
     for _ in 0..<occupants {
-      guard let reference = unsafe providers.compressedPool.pointee.store(
+      guard let reference = unsafe segment.pointee.store(
         sparse, tagged: false, table: &providers.matchTable.pointee)
       else {
         XCTFail("sparse occupant")
@@ -1002,16 +1010,19 @@ final class PressureTests: XCTestCase {
       references.append(reference)
     }
     for reference in references {
-      if unsafe providers.compressedPool.pointee.storageShard(of: reference) != 1 {
-        XCTAssertTrue(
-          unsafe providers.compressedPool.pointee.moveCompressedBlock(reference, toShard: 1))
+      if unsafe segment.pointee.storageShard(of: reference) != shard {
+        XCTAssertTrue(unsafe segment.pointee.moveCompressedBlock(reference, toShard: shard))
       }
     }
     XCTAssertTrue(references.allSatisfy {
-      unsafe providers.compressedPool.pointee.storageShard(of: $0) == 1
+      unsafe segment.pointee.storageShard(of: $0) == shard
     })
-    XCTAssertEqual(unsafe providers.compressedPool.pointee.shardOccupancyCount(1), occupants)
+    XCTAssertEqual(unsafe segment.pointee.shardOccupancyCount(shard), occupants)
     return references
+  }
+
+  private func seedSecondShardVictim(_ host: Host, occupants: Int) -> [CompressedPage] {
+    seedShardVictim(host, segmentIdentity: 41, shard: 1, occupants: occupants)
   }
 
   func testAnAgingEpochEvacuatesALowUtilizationCompressedShard() {
@@ -1081,6 +1092,56 @@ final class PressureTests: XCTestCase {
         data: Array(repeating: 0xa5, count: Int(Host.pageSize)), size: Host.pageSize)
       XCTAssertTrue(
         unsafe providers.compressedPool.pointee.restore(reference, into: &output, tagged: false))
+      XCTAssertTrue(output.data.allSatisfy { $0 == 0 })
+    }
+  }
+
+  func testAnAgingEpochEvacuatesTheLeastUtilizedShardAcrossCompressedPoolSegments() {
+    let host = Host(
+      objects: 2, pages: 8, pagesPerObject: 8,
+      compressedSlots: 4 * 64, compressedShards: 4, compressedPoolSegments: 2)
+    let pressure = Pressure(host, warning: 1 << 20, critical: 0, relief: 1)
+    let primaryReferences = seedShardVictim(host, segmentIdentity: 41, shard: 1, occupants: 64)
+    let secondaryReferences = seedShardVictim(host, segmentIdentity: 42, shard: 1, occupants: 33)
+    XCTAssertEqual(primaryReferences.count, 64)
+    XCTAssertEqual(secondaryReferences.count, 33)
+    guard let providers = unsafe host.composition.pointee.backingProviders,
+      let secondary = providers.compressedPools?.pool(forIdentity: 42)
+    else { return XCTFail("compressed pool population") }
+
+    pressure.value.kickAgingEpoch()
+    let maintenance = pressure.step()
+    XCTAssertTrue(maintenance.aged)
+    XCTAssertEqual(maintenance.compaction, .noCandidate)
+    XCTAssertEqual(maintenance.evacuationVictim, 1)
+    XCTAssertEqual(maintenance.evacuationSegmentIdentity, 42)
+    XCTAssertEqual(maintenance.evacuation?.attempted, 32)
+    XCTAssertEqual(maintenance.evacuation?.moved, 32)
+    XCTAssertEqual(maintenance.evacuation?.failed, 0)
+    XCTAssertEqual(maintenance.evacuation?.exhaustedVictim, false)
+    XCTAssertTrue(maintenance.evacuationWorkRemains)
+    XCTAssertEqual(unsafe providers.compressedPool.pointee.shardOccupancyCount(1), 64)
+
+    let continuation = pressure.step()
+    XCTAssertFalse(continuation.aged)
+    XCTAssertNil(continuation.compaction)
+    XCTAssertEqual(continuation.evacuationVictim, 1)
+    XCTAssertEqual(continuation.evacuationSegmentIdentity, 42)
+    XCTAssertEqual(continuation.evacuation?.attempted, 1)
+    XCTAssertEqual(continuation.evacuation?.moved, 1)
+    XCTAssertEqual(continuation.evacuation?.failed, 0)
+    XCTAssertEqual(continuation.evacuation?.exhaustedVictim, true)
+    XCTAssertFalse(continuation.evacuationWorkRemains)
+    XCTAssertEqual(unsafe secondary.pointee.shardUsedBytes(1), 0)
+    // The equally named primary victim was not substituted for the continued
+    // secondary victim: all of its occupants remain in primary shard 1.
+    XCTAssertEqual(unsafe providers.compressedPool.pointee.shardOccupancyCount(1), 64)
+    for reference in secondaryReferences {
+      XCTAssertNotEqual(unsafe secondary.pointee.storageShard(of: reference), 1)
+      var output = PressureTestBytes(
+        data: Array(repeating: 0xa5, count: Int(Host.pageSize)), size: Host.pageSize)
+      XCTAssertTrue(
+        unsafe secondary.pointee.restore(reference, into: &output, tagged: false))
       XCTAssertTrue(output.data.allSatisfy { $0 == 0 })
     }
   }

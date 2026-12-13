@@ -54,13 +54,17 @@ private func withCompressedSegment(
     #expect(report.replacementCount == 1)
     guard let operation = report.replacement(0) else { Issue.record("replacement"); return }
     #expect(operation.source == source)
-    #expect(segment.codec(operation.source) == nil)
-    #expect(segment.codec(operation.replacement) == .zstdLevel1Background)
+    let observedNoncopyable57 = segment.codec(operation.source) == nil
+    #expect(observedNoncopyable57)
+    let observedNoncopyable58 = segment.codec(operation.replacement) == .zstdLevel1Background
+    #expect(observedNoncopyable58)
     // Recompression is pool maintenance, not use: the replacement remains in
     // the coldest class rather than becoming hot merely because bytes moved.
-    #expect((segment.accessAge(operation.replacement) ?? 255) <= thresholds.coldest)
+    let observedNoncopyable61 = (segment.accessAge(operation.replacement) ?? 255) <= thresholds.coldest
+    #expect(observedNoncopyable61)
     var restored = reclaimTestBuffer(4096)
-    #expect(segment.restore(operation.replacement, into: &restored, tagged: false))
+    let observedNoncopyable63 = segment.restore(operation.replacement, into: &restored, tagged: false)
+    #expect(observedNoncopyable63)
     #expect(restored.data == frame.data)
   }
 }
@@ -162,14 +166,19 @@ private func withCompressedSegment(
           #expect(report.failed == 0)
           #expect(report.exhaustedVictim)
           #expect(!compactionWorkRemains(report))
-          #expect(segment.shardUsedBytes(0) == 0)
-          #expect(segment.firstOccupant(ofShard: 0) == nil)
+          let observedNoncopyable165 = segment.shardUsedBytes(0) == 0
+          #expect(observedNoncopyable165)
+          let observedNoncopyable166 = segment.firstOccupant(ofShard: 0) == nil
+          #expect(observedNoncopyable166)
           for reference in victimOccupants {
-            #expect(segment.references(reference) != nil)
-            #expect(segment.storageShard(of: reference) == 1)
+            let observedNoncopyable168 = segment.references(reference) != nil
+            #expect(observedNoncopyable168)
+            let observedNoncopyable169 = segment.storageShard(of: reference) == 1
+            #expect(observedNoncopyable169)
           }
           var output = reclaimTestBuffer(4096)
-          #expect(segment.restore(victimOccupants[0], into: &output, tagged: false))
+          let observedNoncopyable172 = segment.restore(victimOccupants[0], into: &output, tagged: false)
+          #expect(observedNoncopyable172)
         }
       }
     }
@@ -288,13 +297,16 @@ private func storeNoiseBlocks(
     for reference in secondTargetRefs.dropFirst() {
       if !segment.discard(reference) { Issue.record("discard fixed block") }
     }
-    #expect(segment.shardOccupancyCount(1) == 64)
-    #expect(segment.shardOccupancyCount(2) == 1)
+    let observedNoncopyable291 = segment.shardOccupancyCount(1) == 64
+    #expect(observedNoncopyable291)
+    let observedNoncopyable292 = segment.shardOccupancyCount(2) == 1
+    #expect(observedNoncopyable292)
     #expect(pickCompactionTarget(segment: segment, victim: 0, blockBytes: 1) == 2)
     if let lastSparseOccupant = secondTargetRefs.first, !segment.discard(lastSparseOccupant) {
       Issue.record("discard sparse target occupant")
     }
-    #expect(segment.shardOccupancyCount(2) == 0)
+    let observedNoncopyable297 = segment.shardOccupancyCount(2) == 0
+    #expect(observedNoncopyable297)
     #expect(pickCompactionTarget(segment: segment, victim: 0, blockBytes: 1) == nil)
   }
 }
@@ -334,12 +346,14 @@ private func storeNoiseBlocks(
     #expect(report.failed == 0)
     #expect(!report.targetExhausted)
     #expect(report.exhaustedVictim)
-    #expect(segment.shardUsedBytes(0) == 0)
+    let observedNoncopyable337 = segment.shardUsedBytes(0) == 0
+    #expect(observedNoncopyable337)
     let packed = victimRefs.filter { segment.storageShard(of: $0) == 1 }.count
     let spilled = victimRefs.filter { segment.storageShard(of: $0) == 2 }.count
     #expect(packed == packedMoves)
     #expect(spilled == victimRefs.count - packedMoves)
-    #expect(victimRefs.allSatisfy { segment.references($0) != nil })
+    let observedNoncopyable342 = victimRefs.allSatisfy { segment.references($0) != nil }
+    #expect(observedNoncopyable342)
   }
 }
 
@@ -414,7 +428,8 @@ private func storeNoiseBlocks(
     #expect(report.targetExhausted)
     #expect(report.exhaustedVictim)
     #expect(compactionWorkRemains(report))
-    #expect(segment.shardUsedBytes(0) == victimBytesBefore)
+    let observedNoncopyable417 = segment.shardUsedBytes(0) == victimBytesBefore
+    #expect(observedNoncopyable417)
   }
 }
 
@@ -481,7 +496,8 @@ private func fragmentShardZeroForEvacuation(
     #expect(first.movement.moved == 1)
     #expect(first.movement.failed == 0)
     #expect(first.continuationVictim == 0)
-    #expect(segment.shardOccupancyCount(2) == 0)
+    let observedNoncopyable484 = segment.shardOccupancyCount(2) == 0
+    #expect(observedNoncopyable484)
 
     // A smaller newer occupant now makes shard two the victim a fresh
     // selection would choose. Continuing the first evacuation must still
@@ -490,7 +506,8 @@ private func fragmentShardZeroForEvacuation(
     let smallFrame = reclaimTestBuffer(4096, fill: 0x5c)
     guard let small = segment.store(smallFrame, tagged: false, table: &continuationTable)
     else { Issue.record("small continuation distractor"); return }
-    #expect(segment.storageShard(of: small) == 2)
+    let observedNoncopyable493 = segment.storageShard(of: small) == 2
+    #expect(observedNoncopyable493)
     #expect(selectCompressedPoolEvacuationVictim(segment: segment).victim == 2)
 
     let second = executeEvacuationCompactionPass(
@@ -503,11 +520,15 @@ private func fragmentShardZeroForEvacuation(
     #expect(second.movement.moved == 1)
     #expect(second.movement.exhaustedVictim)
     #expect(second.continuationVictim == -1)
-    #expect(segment.shardUsedBytes(0) == 0)
-    #expect(segment.firstOccupant(ofShard: 0) == nil)
+    let observedNoncopyable506 = segment.shardUsedBytes(0) == 0
+    #expect(observedNoncopyable506)
+    let observedNoncopyable507 = segment.firstOccupant(ofShard: 0) == nil
+    #expect(observedNoncopyable507)
     for reference in victimRefs {
-      #expect(segment.references(reference) != nil)
-      #expect(segment.storageShard(of: reference) != 0)
+      let observedNoncopyable509 = segment.references(reference) != nil
+      #expect(observedNoncopyable509)
+      let observedNoncopyable510 = segment.storageShard(of: reference) != 0
+      #expect(observedNoncopyable510)
     }
   }
 }
@@ -541,7 +562,8 @@ private func fragmentShardZeroForEvacuation(
     #expect(report.movement.failed == 0)
     #expect(report.movement.exhaustedVictim)
     #expect(report.continuationVictim == -1)
-    #expect(segment.shardUsedBytes(0) == 0)
+    let observedNoncopyable544 = segment.shardUsedBytes(0) == 0
+    #expect(observedNoncopyable544)
   }
 }
 
@@ -557,7 +579,8 @@ private func fragmentShardZeroForEvacuation(
       else { Issue.record("segment"); return }
       var table = ReclaimTestTable()
       let frame = makeNoiseFrame(noiseBytes: 256, seed: 66)
-      #expect(segment.store(frame, tagged: false, table: &table) != nil)
+      let observedNoncopyable560 = segment.store(frame, tagged: false, table: &table) != nil
+      #expect(observedNoncopyable560)
 
       let selection = selectCompressedPoolEvacuationVictim(segment: segment)
       #expect(selection.victim == nil)

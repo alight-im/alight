@@ -77,8 +77,10 @@ private func makeBatchKey(_ seed: UInt8) -> [UInt8] {
                 + UInt64(secondPublication.publication.compressedBytes))
           // Publication is non-destructive: owner retargeting is what later
           // releases the compressed references, never write-out itself.
-          #expect(segment.codec(first) == .lz4Reclaim)
-          #expect(segment.codec(second) == .lz4Reclaim)
+          let observedNoncopyable80 = segment.codec(first) == .lz4Reclaim
+          #expect(observedNoncopyable80)
+          let observedNoncopyable81 = segment.codec(second) == .lz4Reclaim
+          #expect(observedNoncopyable81)
 
           // Authenticate, decrypt and decompress one publication end to end.
           var readScratch = [UInt8](
@@ -158,8 +160,10 @@ private func makeBatchKey(_ seed: UInt8) -> [UInt8] {
           // Nothing was retargeted in this test, so abort is exact and the
           // compressed block remains the only copy throughout.
           #expect(abandonSwapPublication(ledger: &ledger, publication: published.publication))
-          #expect(ledger.metadata(published.publication.slot) == nil)
-          #expect(segment.codec(published.source) == .lz4Reclaim)
+          let observedNoncopyable161 = ledger.metadata(published.publication.slot) == nil
+          #expect(observedNoncopyable161)
+          let observedNoncopyable162 = segment.codec(published.source) == .lz4Reclaim
+          #expect(observedNoncopyable162)
         }
       }
     }

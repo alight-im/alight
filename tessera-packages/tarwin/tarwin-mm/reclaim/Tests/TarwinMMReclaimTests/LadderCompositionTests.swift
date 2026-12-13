@@ -126,8 +126,10 @@ private func ladderCompressibleInput(_ memory: UnsafeMutablePointer<UInt8>) -> U
                   #expect(report.freePagesAfter == 56)
                   #expect(report.escalation == .keepReclaiming)
                   #expect(space.compressionReclaimCandidateCount() == objectCount - 32)
-                  #expect(directory.totalPages == 32)
-                  #expect(directory.record(poolIndex)?.pageCount == 32)
+                  let observedNoncopyable129 = directory.totalPages == 32
+                  #expect(observedNoncopyable129)
+                  let observedNoncopyable130 = directory.record(poolIndex)?.pageCount == 32
+                  #expect(observedNoncopyable130)
                 }
               }
             }
@@ -256,7 +258,8 @@ private func ladderCompressibleInput(_ memory: UnsafeMutablePointer<UInt8>) -> U
                   #expect(report.freePagesAfter == 34)
                   #expect(report.escalation == .escalateToJetsam)
                   #expect(space.compressionReclaimCandidateCount() == 0)
-                  #expect(directory.totalPages == UInt64(compressibleObjects))
+                  let observedNoncopyable259 = directory.totalPages == UInt64(compressibleObjects)
+                  #expect(observedNoncopyable259)
                 }
               }
             }

@@ -106,11 +106,11 @@ private final class WiredReclaimOwnership: @unchecked Sendable {
   private let transactionState: UnsafeMutablePointer<VirtFaultTransactionIndexState>
 
   init?(
-    poolBytes: Int, poolIdentity: UInt64,
+    poolBytes: Int, poolIdentity: UInt64, poolSegments: Int = 1,
     swapGeometry: SwapFileGeometry? = nil,
     swapPublisher: SwapSlotPublisher? = nil
   ) {
-    directoryRecords = .allocate(capacity: 1)
+    directoryRecords = .allocate(capacity: poolSegments)
     directoryRecords.initialize(repeating: SegmentRecord())
     backingScratch = .allocate(capacity: 16)
     backingScratch.initialize(repeating: nil)
@@ -129,8 +129,13 @@ private final class WiredReclaimOwnership: @unchecked Sendable {
     governorPointer = nil
 
     var directory = CompressedPoolDirectory(records: directoryRecords)
-    guard let segment = directory.register(capacity: UInt32(poolBytes)) else { return nil }
-    poolSegment = segment
+    var primarySegment = -1
+    for _ in 0..<poolSegments {
+      guard let segment = directory.register(capacity: UInt32(poolBytes)) else { return nil }
+      if primarySegment < 0 { primarySegment = segment }
+    }
+    guard primarySegment >= 0 else { return nil }
+    poolSegment = primarySegment
     self.poolIdentity = poolIdentity
     directoryPointer = .allocate(capacity: 1)
     directoryPointer.initialize(to: consume directory)
@@ -266,6 +271,71 @@ final class WiredPressurePassTests: XCTestCase {
     XCTAssertEqual(ownership.directoryPointer.pointee.record(ownership.poolSegment)?.pageCount, 1)
     // Restoration through the object space preserves the exact bytes.
     XCTAssertEqual(client.read(object, offset: 0, count: 512), compressibleWords(0x5150))
+  }
+
+  /// A pool of segments is not a set of interchangeable stores: the pass's
+  /// directory chooses the exact segment that can accept the frame, object
+  /// memory records that segment's identity in the compressed reference, and
+  /// the backing-transparent read restores through the same owner. The
+  /// primary already holds one compressed block and therefore lacks the free
+  /// capacity a worst-case untagged frame requires, so best-fit sends this
+  /// store to the secondary; a composition that still substituted the
+  /// primary could not validate or restore the block.
+  func testWiredPassRoutesCompressedBackingAcrossPoolSegments() {
+    guard let ownership = WiredReclaimOwnership(
+      poolBytes: 4096, poolIdentity: 41, poolSegments: 2)
+    else { return XCTFail("ownership fixture") }
+    let host = Host(compressedPoolSegments: 2)
+    // Fill the primary with one real compressed block. The pressure pass's
+    // aging publication will therefore see the primary as unable to accept a
+    // worst-case untagged frame while the identical secondary remains empty.
+    guard let filler = KernelMemorySpace<HostLock>.createObject(
+      UnsafePointer(host.memory), kind: .anonymous, pages: 1) ?? nil
+    else { return XCTFail("filler object") }
+    var fillerBytes = [UInt8](repeating: 0x5a, count: 64)
+    let fillerWritten = fillerBytes.withUnsafeBytes { bytes in
+      KernelMemorySpace<HostLock>.writeObject(
+        UnsafePointer(host.memory), object: filler, offset: 0, from: bytes,
+        machine: host.machine())
+    }
+    XCTAssertEqual(fillerWritten ?? nil, true)
+    let fillerCompressed: Bool?? = host.memory.pointee.serialized {
+      guard let providers = unsafe host.composition.pointee.backingProviders else { return false }
+      let scratch = UnsafeMutableBufferPointer(
+        start: providers.frameScratch.baseAddress,
+        count: unsafe host.composition.pointee.objects.pageSize)
+      return unsafe host.composition.pointee.objects.compressPage(
+        filler, page: 0, tagged: false, scratch: scratch,
+        pool: &providers.compressedPool.pointee, table: &providers.matchTable.pointee)
+    }
+    XCTAssertEqual(fillerCompressed ?? nil, true)
+    let watermarks = ReclaimWatermarks(critical: 8, warning: 16, target: 64)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1,
+      compressionColdness: 128, recompressionColdness: 0, swapColdness: 0,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    let original = compressibleWords(0x5251)
+    XCTAssertEqual(client.write(object, offset: 0, original), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(directed(host, client, base, .write, director: ownership.directorPointer.pointee), .resume)
+
+    let step = pressure.step()
+
+    XCTAssertEqual(step.pressure.work, .reclaimed(.compress))
+    guard let pass = step.measuredPass else { return XCTFail("no measured pass evidence") }
+    XCTAssertEqual(pass.compressed, 1)
+    guard let map = client.process.pointee.initialMap,
+      let mapped = host.memory.pointee.mappedPage(at: base, in: map),
+      let backing = host.composition.pointee.objects.backingIdentity(
+        of: mapped.object, page: mapped.page)
+    else { return XCTFail("compressed backing identity") }
+    XCTAssertEqual(backing.storage, .compressedBlock)
+    XCTAssertEqual(backing.compressed?.segmentIdentity, 42)
+    XCTAssertEqual(ownership.directoryPointer.pointee.record(ownership.poolSegment + 1)?.pageCount, 1)
+    XCTAssertEqual(client.read(object, offset: 0, count: 512), original)
   }
 
   /// Volatile memory is the ladder's first means in the wired composition:

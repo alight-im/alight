@@ -29,7 +29,18 @@ public typealias CompressedPoolAccounting = (
 /// at each operation would let backing references escape their owner.
 @safe
 public struct MemoryBackingProviders {
+  /// The first compressed segment wired into the composition. It remains
+  /// the producer used by the legacy bounded reclamation step and the
+  /// fallback for single-segment compositions.
   public let compressedPool: UnsafeMutablePointer<CompressedSegment>
+  /// The complete fixed compressed-pool population when the composition
+  /// owns more than one segment. Every record is pinned for the same
+  /// lifetime as `compressedPool`, and the primary segment itself must be
+  /// present exactly once; object operations route an existing compressed
+  /// reference by the identity embedded in that reference, while reclaim
+  /// execution joins the directory index to the same segment. Nil is exactly
+  /// the legacy one-segment composition.
+  public let compressedPools: CompressedPoolReferences?
   public let swapLedger: UnsafeMutablePointer<SwapLedger>
   public let swapKey: UnsafePointer<BootSwapKey>
   public let frameScratch: UnsafeMutableBufferPointer<UInt8>
@@ -81,11 +92,20 @@ public struct MemoryBackingProviders {
     unpinFilePage: FilePageUnpin? = nil,
     upgradeFilePage: FilePageUpgrade? = nil,
     writableTranslationsTrackDirty: Bool = false,
-    compressedPoolAccounting: CompressedPoolAccounting? = nil
+    compressedPoolAccounting: CompressedPoolAccounting? = nil,
+    compressedPools: CompressedPoolReferences? = nil
   ) {
     // Invariant: the caller keeps this storage allocated while the providers
     // are used; it is only stored here.
     unsafe self.compressedPool = compressedPool
+    if let compressedPools {
+      let primaryIdentity = unsafe compressedPool.pointee.identity  // Invariant: provider wiring pins the primary segment for the composition lifetime.
+      let populationPrimary = unsafe compressedPools.pool(forIdentity: primaryIdentity)
+      precondition(
+        unsafe populationPrimary == compressedPool,  // Invariant: both pointers are caller-pinned composition segment storage being compared only for exact identity.
+        "compressed pool population must contain the primary segment")
+    }
+    self.compressedPools = compressedPools
     // Invariant: the caller keeps this storage allocated while the providers
     // are used; it is only stored here.
     unsafe self.swapLedger = swapLedger
@@ -123,24 +143,55 @@ public struct MemoryBackingProviders {
 
 extension MemoryComposition {
   /// Republish the compressed pool's maintained totals after a mutation
-  /// window. There is deliberately no dirty bit: the publication is constant
-  /// time and absolute, so repeating unchanged evidence is harmless while
+  /// window. There is deliberately no dirty bit: publication is absolute and
+  /// bounded by the fixed compressed-segment population, never by compressed
+  /// blocks or memory history. Repeating unchanged evidence is harmless while
   /// trying to infer dirtiness per operation would recreate the fragile
   /// accounting edge this hook exists to close.
   private func noteCompressedPoolAccounting(_ providers: MemoryBackingProviders) {
     guard let accounting = providers.compressedPoolAccounting else { return }
-    let pool = unsafe providers.compressedPool  // Invariant: the compressed pool is composition-owned storage pinned for the composition's life, so the pointer is valid whenever this runs.
+    let primary = unsafe providers.compressedPool  // Invariant: the compressed pool is composition-owned storage pinned for the composition's life, so the pointer is valid whenever this runs.
+    let primaryIdentity = unsafe primary.pointee.identity  // Invariant: the pool storage outlives the composition; reading its maintained counters races with mutation windows only as torn evidence the accounting contract permits.
     accounting(
-      unsafe pool.pointee.identity,  // Invariant: the pool storage outlives the composition; reading its maintained counters races with mutation windows only as torn evidence the accounting contract permits.
-      UInt64(unsafe pool.pointee.usedBytes),  // Invariant: same pool lifetime; the read is of the composition's own pinned accounting words.
-      UInt64(unsafe pool.pointee.liveBlockCount))  // Invariant: same pool lifetime; the read is of the composition's own pinned accounting words.
+      primaryIdentity,
+      UInt64(unsafe primary.pointee.usedBytes),  // Invariant: same pool lifetime; the read is of the composition's own pinned accounting words.
+      UInt64(unsafe primary.pointee.liveBlockCount))  // Invariant: same pool lifetime; the read is of the composition's own pinned accounting words.
+    guard let population = providers.compressedPools else { return }
+    // The walk is over the fixed compressed-pool segment population, never
+    // over compressed blocks or memory history. Publishing every absolute
+    // record keeps multi-segment directory accounting synchronized after
+    // operations whose compressed references routed away from the primary.
+    for index in population.indices {
+      guard let reference = population.reference(index) else { continue }
+      let segment = unsafe reference.segment  // Invariant: population wiring pins this segment for the composition lifetime.
+      let identity = unsafe segment.pointee.identity  // Invariant: population wiring pins this segment for the composition lifetime.
+      if identity == primaryIdentity { continue }
+      accounting(
+        identity,
+        UInt64(unsafe segment.pointee.usedBytes),  // Invariant: same population-segment lifetime; the read is of maintained accounting words.
+        UInt64(unsafe segment.pointee.liveBlockCount))  // Invariant: same population-segment lifetime; the read is of maintained accounting words.
+    }
+  }
+
+  /// Exact compressed-segment ownership for one block identity. The primary
+  /// is checked first so a one-segment composition pays no population walk;
+  /// otherwise the fixed population table is scanned. Nil means the reference
+  /// does not belong to this composition and must fail closed rather than be
+  /// presented to storage that cannot validate it.
+  private func compressedPool(
+    forIdentity identity: UInt64, providers: MemoryBackingProviders
+  ) -> UnsafeMutablePointer<CompressedSegment>? {
+    let primary = unsafe providers.compressedPool  // Invariant: provider wiring pins the primary segment for the composition lifetime.
+    if unsafe primary.pointee.identity == identity { return unsafe primary }  // Invariant: same pinned primary lifetime.
+    return unsafe providers.compressedPools?.pool(forIdentity: identity)
   }
 
   /// Republish maintained compressed-pool totals for callers whose exact
   /// ownership composition reaches the object or address-space layer directly.
-  /// The publication is constant time and absolute; callers do not need to
-  /// know whether a particular fault, unmap or teardown fragment changed the
-  /// pool. nil backing ownership has no compressed pool to publish.
+  /// The publication is absolute and bounded by the fixed compressed-segment
+  /// population; callers do not need to know whether a particular fault,
+  /// unmap or teardown fragment changed the pool. nil backing ownership has
+  /// no compressed pool to publish.
   public func republishCompressedPoolAccounting() {
     guard let providers = backingProviders else { return }
     noteCompressedPoolAccounting(providers)
@@ -161,7 +212,8 @@ extension MemoryComposition {
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
       swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
       nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
-      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
+      compressedPools: providers.compressedPools)
   }
 
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
@@ -173,7 +225,8 @@ extension MemoryComposition {
     guard let providers = backingProviders else { return objects.clone(object) }
     return unsafe objects.clone(
       object, compressedPool: &providers.compressedPool.pointee,
-      swapLedger: &providers.swapLedger.pointee)
+      swapLedger: &providers.swapLedger.pointee,
+      compressedPools: providers.compressedPools)
   }
 
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
@@ -190,7 +243,8 @@ extension MemoryComposition {
     return unsafe objects.sliceCopyOnWrite(
       object, offset: offset, count: count,
       compressedPool: &providers.compressedPool.pointee,
-      swapLedger: &providers.swapLedger.pointee)
+      swapLedger: &providers.swapLedger.pointee,
+      compressedPools: providers.compressedPools)
   }
 
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
@@ -203,7 +257,8 @@ extension MemoryComposition {
     defer { noteCompressedPoolAccounting(providers) }
     return unsafe objects.resize(
       object, pages: pages, compressedPool: &providers.compressedPool.pointee,
-      swapLedger: &providers.swapLedger.pointee, unpinFilePage: providers.unpinFilePage)
+      swapLedger: &providers.swapLedger.pointee, unpinFilePage: providers.unpinFilePage,
+      compressedPools: providers.compressedPools)
   }
 
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
@@ -216,7 +271,8 @@ extension MemoryComposition {
     defer { noteCompressedPoolAccounting(providers) }
     return unsafe objects.destroy(
       object, compressedPool: &providers.compressedPool.pointee,
-      swapLedger: &providers.swapLedger.pointee, unpinFilePage: providers.unpinFilePage)
+      swapLedger: &providers.swapLedger.pointee, unpinFilePage: providers.unpinFilePage,
+      compressedPools: providers.compressedPools)
   }
 
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
@@ -233,7 +289,8 @@ extension MemoryComposition {
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
       swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
       nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
-      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
+      compressedPools: providers.compressedPools)
   }
 
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
@@ -264,7 +321,8 @@ extension MemoryComposition {
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
       swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
       nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
-      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
+      compressedPools: providers.compressedPools)
   }
 
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
@@ -281,11 +339,13 @@ extension MemoryComposition {
       return unsafe objects.decommit(
         object, pageRange: pageRange, compressedPool: &providers.compressedPool.pointee,
         swapLedger: &providers.swapLedger.pointee, pinFilePage: pinFilePage,
-        unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+        unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage,
+        compressedPools: providers.compressedPools)
     }
     return unsafe objects.decommit(
       object, pageRange: pageRange, compressedPool: &providers.compressedPool.pointee,
-      swapLedger: &providers.swapLedger.pointee)
+      swapLedger: &providers.swapLedger.pointee,
+      compressedPools: providers.compressedPools)
   }
 
   /// Resolve one object fault through the composition's complete backing
@@ -315,7 +375,8 @@ extension MemoryComposition {
       nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
       unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
       fileReadAhead: fileReadAhead, placement: placement,
-      writableTranslationsTrackDirty: providers.writableTranslationsTrackDirty)
+      writableTranslationsTrackDirty: providers.writableTranslationsTrackDirty,
+      compressedPools: providers.compressedPools)
   }
 
   /// Copy object bytes after validating their logical allocation tags,
@@ -341,7 +402,8 @@ extension MemoryComposition {
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
       swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
       nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
-      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
+      compressedPools: providers.compressedPools)
   }
 
   /// Copy into object bytes after validating their logical allocation tags,
@@ -367,7 +429,8 @@ extension MemoryComposition {
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
       swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
       nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
-      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
+      compressedPools: providers.compressedPools)
   }
 
   /// Pin pages for device access after restoring and privately materializing
@@ -388,7 +451,8 @@ extension MemoryComposition {
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
       swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
       nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
-      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
+      compressedPools: providers.compressedPools)
   }
 
   /// Select the coldest lz4-compressed page eligible for background zstd
@@ -402,6 +466,11 @@ extension MemoryComposition {
     coldThreshold: UInt8
   ) -> (handle: MemoryObjectHandle, page: Int)? {
     guard let providers = backingProviders else { return nil }
+    if let population = providers.compressedPools {
+      return objects.zstdRecompressionCandidateAcrossPool(
+        pool: unsafe providers.compressedPool.pointee, compressedPools: population,
+        coldThreshold: coldThreshold)
+    }
     return unsafe objects.zstdRecompressionCandidate(
       pool: providers.compressedPool.pointee, coldThreshold: coldThreshold)
   }
@@ -418,10 +487,15 @@ extension MemoryComposition {
   ) -> Bool {
     guard let providers = backingProviders else { return false }
     defer { noteCompressedPoolAccounting(providers) }
+    guard let backing = objects.backingIdentity(of: object, page: page),
+      backing.storage == .compressedBlock,
+      let compressed = backing.compressed,
+      let segment = unsafe compressedPool(forIdentity: compressed.segmentIdentity, providers: providers)
+    else { return false }
     return unsafe objects.recompressCompressedPage(
-      object, page: page, pool: &providers.compressedPool.pointee,
+      object, page: page, pool: &segment.pointee,
       scratch: providers.frameScratch, table: &providers.matchTable.pointee,
-      workspace: &providers.zstdWorkspace.pointee)
+      workspace: &providers.zstdWorkspace.pointee)  // Invariant: exact identity routing names composition-pinned segment storage for this serialized recompression.
   }
 
   /// Advance the shared coldness epoch for both sides of compressed-memory
@@ -435,7 +509,21 @@ extension MemoryComposition {
   public func ageMemoryColdness() -> Bool {
     guard let providers = backingProviders else { return false }
     objects.ageResidentPages()
-    unsafe providers.compressedPool.pointee.ageCompressedBlocks()
+    let primary = unsafe providers.compressedPool  // Invariant: provider wiring pins the primary segment for the composition lifetime.
+    let primaryIdentity = unsafe primary.pointee.identity  // Invariant: same pinned primary lifetime.
+    unsafe primary.pointee.ageCompressedBlocks()
+    guard let population = providers.compressedPools else { return true }
+    // Aging every fixed pool segment in the same memory-owner epoch keeps
+    // coldness comparable across segments. The walk is over pool records,
+    // never compressed blocks or unrelated memory.
+    for index in population.indices {
+      guard let reference = population.reference(index) else { continue }
+      let segment = unsafe reference.segment  // Invariant: population wiring pins this segment for the composition lifetime.
+      let identity = unsafe segment.pointee.identity  // Invariant: population wiring pins the segment for the composition lifetime.
+      if identity != primaryIdentity {
+        unsafe segment.pointee.ageCompressedBlocks()
+      }
+    }
     return true
   }
 
@@ -452,13 +540,16 @@ extension MemoryComposition {
   public func backgroundCompactionStep(coldThreshold: UInt8) -> BackgroundCompactionOutcome {
     guard let providers = backingProviders else { return .noComposition }
     defer { noteCompressedPoolAccounting(providers) }
-    guard let candidate = unsafe objects.zstdRecompressionCandidate(
-      pool: providers.compressedPool.pointee, coldThreshold: coldThreshold)
+    guard let candidate = zstdRecompressionCandidate(coldThreshold: coldThreshold),
+      let backing = objects.backingIdentity(of: candidate.handle, page: candidate.page),
+      backing.storage == .compressedBlock,
+      let compressed = backing.compressed,
+      let segment = unsafe compressedPool(forIdentity: compressed.segmentIdentity, providers: providers)
     else { return .noCandidate }
     return unsafe objects.recompressCompressedPage(
-      candidate.handle, page: candidate.page, pool: &providers.compressedPool.pointee,
+      candidate.handle, page: candidate.page, pool: &segment.pointee,
       scratch: providers.frameScratch, table: &providers.matchTable.pointee,
-      workspace: &providers.zstdWorkspace.pointee)
+      workspace: &providers.zstdWorkspace.pointee)  // Invariant: exact identity routing names composition-pinned segment storage for this serialized recompression.
       ? .recompressed : .failed
   }
 
@@ -523,6 +614,7 @@ extension MemoryComposition {
       swapOutput: providers.swapOutput,
       nonceScratch: providers.nonceScratch,
       table: &providers.matchTable.pointee,
+      compressedPools: providers.compressedPools,
       unpinFilePage: providers.unpinFilePage, revokeTranslations: revokeTranslations)
   }
 }

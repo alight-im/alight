@@ -176,7 +176,8 @@ private func withVictimDirectory(
                     // Victim accounting republished exact after the pass:
                     // the drained victim reads empty, and the directory's
                     // totals are the segments' real post-pass contents.
-                    #expect(directory.record(indexA)?.pageCount == 0)
+                    let observedNoncopyable179 = directory.record(indexA)?.pageCount == 0
+                    #expect(observedNoncopyable179)
                     let totalPages = directory.totalPages
                     #expect(totalPages == 1)
 

@@ -193,3 +193,131 @@ import Testing
   report.failed = 1
   #expect(!objectRecompressionBatchWorkRemains(report, budget: recompressionExecutionLimit()))
 }
+
+
+/// Pool-wide owner-aware batching converts cold blocks in their issuing
+/// segments. A batch that substituted the primary segment for secondary
+/// backing would fail exact compressed-identity validation before mutation;
+/// successful conversion of both owners therefore proves the routing join.
+@Test func objectRecompressionBatchRoutesPopulationSegmentsExactly() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 2)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 2 * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 2 * 4096)
+        guard let space = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+        else { Issue.record("space"); return }
+
+        var primaryBytes = [UInt8](repeating: 0, count: 4096)
+        var secondaryBytes = [UInt8](repeating: 0, count: 4096)
+        var primarySlots = [CompressedSlot](repeating: CompressedSlot(), count: 4)
+        var secondarySlots = [CompressedSlot](repeating: CompressedSlot(), count: 4)
+        let primaryPointer = UnsafeMutablePointer<CompressedSegment>.allocate(capacity: 1)
+        let secondaryPointer = UnsafeMutablePointer<CompressedSegment>.allocate(capacity: 1)
+        var initializedPrimary = false
+        var initializedSecondary = false
+        defer {
+          if initializedPrimary { primaryPointer.deinitialize(count: 1) }
+          if initializedSecondary { secondaryPointer.deinitialize(count: 1) }
+          primaryPointer.deallocate()
+          secondaryPointer.deallocate()
+        }
+        primaryBytes.withUnsafeMutableBufferPointer { primaryStorage in
+          secondaryBytes.withUnsafeMutableBufferPointer { secondaryStorage in
+            primarySlots.withUnsafeMutableBufferPointer { primarySlotBuffer in
+              secondarySlots.withUnsafeMutableBufferPointer { secondarySlotBuffer in
+                guard let primaryValue = CompressedSegment(
+                  identity: 1701, storage: primaryStorage, slots: primarySlotBuffer),
+                  let secondaryValue = CompressedSegment(
+                    identity: 1702, storage: secondaryStorage, slots: secondarySlotBuffer)
+                else { Issue.record("segments"); return }
+                primaryPointer.initialize(to: primaryValue)
+                initializedPrimary = true
+                secondaryPointer.initialize(to: secondaryValue)
+                initializedSecondary = true
+                var references = [
+                  CompressedPoolReference(directoryIndex: 0, segment: primaryPointer),
+                  CompressedPoolReference(directoryIndex: 1, segment: secondaryPointer),
+                ]
+                references.withUnsafeMutableBufferPointer { referenceBuffer in
+                  guard let population = CompressedPoolReferences(references: referenceBuffer)
+                  else { Issue.record("population"); return }
+                  guard let first = space.create(kind: .anonymous, pages: 1),
+                    let second = space.create(kind: .anonymous, pages: 1)
+                  else { Issue.record("create"); return }
+
+                  let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+                  let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+                  defer {
+                    inputMemory.deallocate()
+                    scratchMemory.deallocate()
+                  }
+                  for i in 0..<4096 { inputMemory[i] = i % 512 == 0 ? UInt8(i / 512) : 0x63 }
+                  let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
+                  let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+                  let firstWritten = space.write(first, offset: 0, from: input)
+                  let secondWritten = space.write(second, offset: 0, from: input)
+                  #expect(firstWritten)
+                  #expect(secondWritten)
+                  var table = ReclaimTestTable()
+                  let firstCompressed = space.compressPage(
+                    first, page: 0, tagged: false, scratch: scratch,
+                    pool: &primaryPointer.pointee, table: &table)
+                  let secondCompressed = space.compressPage(
+                    second, page: 0, tagged: false, scratch: scratch,
+                    pool: &secondaryPointer.pointee, table: &table)
+                  #expect(firstCompressed)
+                  #expect(secondCompressed)
+                  for _ in 0..<6 {
+                    primaryPointer.pointee.ageCompressedBlocks()
+                    secondaryPointer.pointee.ageCompressedBlocks()
+                  }
+
+                  var workspace = ZstdWorkspace()
+                  let report = executeObjectRecompressionBatch(
+                    space: space, pool: &primaryPointer.pointee,
+                    coldThreshold: machineColdnessThresholds().coldest,
+                    blocks: recompressionExecutionLimit(), scratch: scratch,
+                    table: &table, workspace: &workspace, compressedPools: population)
+
+                  #expect(report.attempted == 2)
+                  #expect(report.recompressed == 2)
+                  #expect(report.failed == 0)
+                  #expect(report.exhaustedCandidates)
+                  guard let firstReference = space.compressedReference(first, page: 0),
+                    let secondReference = space.compressedReference(second, page: 0)
+                  else { Issue.record("references"); return }
+                  #expect(firstReference.segmentIdentity == 1701)
+                  #expect(secondReference.segmentIdentity == 1702)
+                  let firstCodec = primaryPointer.pointee.codec(firstReference)
+                  let secondCodec = secondaryPointer.pointee.codec(secondReference)
+                  #expect(firstCodec == .zstdLevel1Background)
+                  #expect(secondCodec == .zstdLevel1Background)
+
+                  let firstDestroyed = space.destroy(
+                    first, compressedPool: &primaryPointer.pointee,
+                    compressedPools: population)
+                  let secondDestroyed = space.destroy(
+                    second, compressedPool: &primaryPointer.pointee,
+                    compressedPools: population)
+                  #expect(firstDestroyed)
+                  #expect(secondDestroyed)
+                  #expect(primaryPointer.pointee.usedBytes == 0)
+                  #expect(secondaryPointer.pointee.usedBytes == 0)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

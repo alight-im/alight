@@ -163,6 +163,56 @@ public struct MemoryBackingIdentity: Equatable, Sendable {
   }
 }
 
+/// Run one compressed-segment operation against the exact issuer of
+/// `reference`. The primary remains the fast path of the legacy one-segment
+/// API. Any other identity must resolve through the composition's fixed
+/// population; substituting a different segment is never valid because slot
+/// and mutation serial are meaningful only under the issuing identity. The
+/// answer is optional rather than a boolean confusion case: nil means the
+/// composition owns no issuer, while the operation's own result is preserved
+/// exactly when the issuer exists.
+// Invariant: `primary` is the caller's live segment for the duration of the
+// call; every population pointer names caller-pinned segment storage with
+// the same serialized lifetime. The operation runs synchronously inside
+// that lifetime and is never stored.
+private func withCompressedPool<Result>(
+  for reference: CompressedPage,
+  primary: inout CompressedSegment,
+  population: CompressedPoolReferences?,
+  operation: (inout CompressedSegment) -> Result
+) -> Result? {
+  if reference.segmentIdentity == primary.identity { return operation(&primary) }
+  guard let segment = unsafe population?.pool(forIdentity: reference.segmentIdentity) else { return nil }
+  return unsafe operation(&segment.pointee)  // Invariant: population lookup returns composition-pinned segment storage valid for this synchronous operation.
+}
+
+private func compressedReferenceValid(
+  _ reference: CompressedPage, primary: inout CompressedSegment,
+  population: CompressedPoolReferences?
+) -> Bool {
+  withCompressedPool(for: reference, primary: &primary, population: population) {
+    $0.codec(reference) != nil
+  } ?? false
+}
+
+private func retainCompressedReference(
+  _ reference: CompressedPage, primary: inout CompressedSegment,
+  population: CompressedPoolReferences?
+) -> Bool {
+  withCompressedPool(for: reference, primary: &primary, population: population) {
+    $0.retain(reference)
+  } ?? false
+}
+
+private func discardCompressedReference(
+  _ reference: CompressedPage, primary: inout CompressedSegment,
+  population: CompressedPoolReferences?
+) -> Bool {
+  withCompressedPool(for: reference, primary: &primary, population: population) {
+    $0.discard(reference)
+  } ?? false
+}
+
 public struct MemoryObjectRecord {
   fileprivate var kind = MemoryObjectKind.empty
   fileprivate var pages = 0
@@ -520,7 +570,9 @@ public struct MemoryObjectSpaceIndex {
   /// Pool cold-block selection is indexed separately by compressed access age.
   public fileprivate(set) var lastCompressedCandidateVisits = 0
   /// Cursor candidates examined by the most recent compressed owner or swap
-  /// retry scan. This count is capped independently of compressed-pool scale.
+  /// retry scan. The count is capped by the fixed retry quantum and, for a
+  /// pool-wide scan, the fixed segment population; it never grows with
+  /// compressed-storage capacity or history.
   public fileprivate(set) var lastCompressedCandidateAttempts = 0
   /// Exact compressed-owner references migrated by the most recent swap-out,
   /// and hash-chain nodes inspected while validating and retargeting them.
@@ -2708,12 +2760,17 @@ public struct MemoryObjectSpace: ~Copyable {
 
   public borrowing func destroy(
     _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment,
-    unpinFilePage: FilePageUnpin? = nil
+    unpinFilePage: FilePageUnpin? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     destroyInternal(
       handle,
-      validateCompressed: { pool.codec($0) != nil },
-      dropCompressed: { pool.discard($0) },
+      validateCompressed: { compressed in
+        compressedReferenceValid(compressed, primary: &pool, population: population)
+      },
+      dropCompressed: { compressed in
+        discardCompressedReference(compressed, primary: &pool, population: population)
+      },
       validateSwap: { _, _ in false },
       dropSwap: { _ in false },
       unpinFilePage: unpinFilePage
@@ -2725,12 +2782,17 @@ public struct MemoryObjectSpace: ~Copyable {
   /// is dropped, so a stale or reused slot can never be retired by mistake.
   public borrowing func destroy(
     _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment,
-    swapLedger ledger: inout SwapLedger, unpinFilePage: FilePageUnpin? = nil
+    swapLedger ledger: inout SwapLedger, unpinFilePage: FilePageUnpin? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     destroyInternal(
       handle,
-      validateCompressed: { pool.codec($0) != nil },
-      dropCompressed: { pool.discard($0) },
+      validateCompressed: { compressed in
+        compressedReferenceValid(compressed, primary: &pool, population: population)
+      },
+      dropCompressed: { compressed in
+        discardCompressedReference(compressed, primary: &pool, population: population)
+      },
       validateSwap: { slot, nonce in
         ledger.nonce(slot) == nonce && ledger.metadata(slot) != nil
       },
@@ -2922,12 +2984,17 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 
   public borrowing func clone(
-    _ parent: MemoryObjectHandle, compressedPool pool: inout CompressedSegment
+    _ parent: MemoryObjectHandle, compressedPool pool: inout CompressedSegment,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> MemoryObjectHandle? {
     cloneInternal(
       parent,
-      retainCompressed: { pool.retain($0) },
-      dropCompressed: { pool.discard($0) },
+      retainCompressed: { compressed in
+        retainCompressedReference(compressed, primary: &pool, population: population)
+      },
+      dropCompressed: { compressed in
+        discardCompressedReference(compressed, primary: &pool, population: population)
+      },
       retainSwap: { _ in false },
       dropSwap: { _ in false }
     )
@@ -2937,12 +3004,17 @@ public struct MemoryObjectSpace: ~Copyable {
   /// swap slots are retained exactly like shared compressed blocks.
   public borrowing func clone(
     _ parent: MemoryObjectHandle, compressedPool pool: inout CompressedSegment,
-    swapLedger ledger: inout SwapLedger
+    swapLedger ledger: inout SwapLedger,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> MemoryObjectHandle? {
     cloneInternal(
       parent,
-      retainCompressed: { pool.retain($0) },
-      dropCompressed: { pool.discard($0) },
+      retainCompressed: { compressed in
+        retainCompressedReference(compressed, primary: &pool, population: population)
+      },
+      dropCompressed: { compressed in
+        discardCompressedReference(compressed, primary: &pool, population: population)
+      },
       retainSwap: { ledger.retainSlot($0) },
       dropSwap: { ledger.retire($0) }
     )
@@ -2965,11 +3037,17 @@ public struct MemoryObjectSpace: ~Copyable {
   /// Snapshot a page window while retaining compressed and swapped backing.
   public borrowing func sliceCopyOnWrite(
     _ parent: MemoryObjectHandle, offset: Int, count: Int,
-    compressedPool pool: inout CompressedSegment, swapLedger ledger: inout SwapLedger
+    compressedPool pool: inout CompressedSegment, swapLedger ledger: inout SwapLedger,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> MemoryObjectHandle? {
     cloneWindow(
       parent, offset: offset, count: count,
-      retainCompressed: { pool.retain($0) }, dropCompressed: { pool.discard($0) },
+      retainCompressed: { compressed in
+        retainCompressedReference(compressed, primary: &pool, population: population)
+      },
+      dropCompressed: { compressed in
+        discardCompressedReference(compressed, primary: &pool, population: population)
+      },
       retainSwap: { ledger.retainSlot($0) }, dropSwap: { ledger.retire($0) })
   }
 
@@ -3439,7 +3517,8 @@ public struct MemoryObjectSpace: ~Copyable {
     writable: Bool = false,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
-    upgradeFilePage: FilePageUpgrade? = nil
+    upgradeFilePage: FilePageUpgrade? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     for page in pageRange {
       guard let location = backingLocation(object, page: page) else { return false }
@@ -3447,11 +3526,21 @@ public struct MemoryObjectSpace: ~Copyable {
       let backingPage = location.page
       let handle = MemoryObjectHandle(slot: backingObject, generation: objects[backingObject].generation)
       let entry = entries[location.index]
-      if entry.compressed != nil {
+      if let compressed = entry.compressed {
         let logical = Int(frameBytes(UInt64(pageSize), tagged: entry.compressedTagged))
         guard frameScratch.count >= logical else { return false }
         let frame = unsafe UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
-        guard unsafe decompressPage(handle, page: backingPage, scratch: frame, pool: &pool) else { return false }
+        let decompressed: Bool
+        if compressed.segmentIdentity == pool.identity {
+          decompressed = unsafe decompressPage(handle, page: backingPage, scratch: frame, pool: &pool)
+        } else if let segment = unsafe population?.pool(forIdentity: compressed.segmentIdentity) {
+          decompressed = unsafe decompressPage(
+            handle, page: backingPage, scratch: frame,
+            pool: &segment.pointee)  // Invariant: population lookup returns composition-pinned segment storage valid for this serialized restoration.
+        } else {
+          return false
+        }
+        guard decompressed else { return false }
       } else if entry.swapSlot >= 0 {
         guard let backing = unsafe swapInput(entry.swapSlot) else { return false }
         guard unsafe swapInPage(
@@ -3547,14 +3636,25 @@ public struct MemoryObjectSpace: ~Copyable {
   // answer for their own accesses.
   private func resolveCompressedPages(
     _ object: Int, pageRange: Range<Int>, scratch: UnsafeMutableBufferPointer<UInt8>,
-    pool: inout CompressedSegment
+    pool: inout CompressedSegment,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     for page in pageRange {
       guard let location = backingLocation(object, page: page) else { return false }
-      guard entries[location.index].compressed != nil else { continue }
+      guard let compressed = entries[location.index].compressed else { continue }
       let handle = MemoryObjectHandle(
         slot: location.object, generation: objects[location.object].generation)
-      guard unsafe decompressPage(handle, page: location.page, scratch: scratch, pool: &pool) else { return false }
+      let decompressed: Bool
+      if compressed.segmentIdentity == pool.identity {
+        decompressed = unsafe decompressPage(handle, page: location.page, scratch: scratch, pool: &pool)
+      } else if let segment = unsafe population?.pool(forIdentity: compressed.segmentIdentity) {
+        decompressed = unsafe decompressPage(
+          handle, page: location.page, scratch: scratch,
+          pool: &segment.pointee)  // Invariant: population lookup returns composition-pinned segment storage valid for this serialized restoration.
+      } else {
+        return false
+      }
+      guard decompressed else { return false }
     }
     return true
   }
@@ -4234,6 +4334,51 @@ public struct MemoryObjectSpace: ~Copyable {
     return nil
   }
 
+  /// Coldest zstd recompression candidate across a fixed multi-segment
+  /// compressed-pool population. `pool` remains the primary fast path, while
+  /// every other population segment is queried exactly once; candidate ages
+  /// are the segments' maintained coldness values, so the result is globally
+  /// coldest-first rather than wiring-order-first. The scan is over the fixed
+  /// segment population and the fixed per-segment candidate retry quantum,
+  /// never compressed-block or object history.
+  // Invariant: as for the single-segment candidate query above; population
+  // pointers name composition-pinned segment storage for this serialized
+  // query.
+  public borrowing func zstdRecompressionCandidateAcrossPool(
+    pool: borrowing CompressedSegment,
+    compressedPools population: CompressedPoolReferences,
+    coldThreshold: UInt8
+  ) -> (handle: MemoryObjectHandle, page: Int)? {
+    var best: (handle: MemoryObjectHandle, page: Int)?
+    var bestAge = 256
+    if let candidate = zstdRecompressionCandidate(pool: pool, coldThreshold: coldThreshold),
+      let backing = backingIdentity(of: candidate.handle, page: candidate.page),
+      let compressed = backing.compressed,
+      let age = pool.accessAge(compressed)
+    {
+      best = candidate
+      bestAge = Int(age)
+    }
+    let primaryIdentity = pool.identity
+    for index in population.indices {
+      guard let reference = population.reference(index) else { continue }
+      let segment = unsafe reference.segment  // Invariant: population wiring pins this segment for the composition lifetime.
+      let identity = unsafe segment.pointee.identity  // Invariant: population wiring pins this segment for the composition lifetime.
+      if identity == primaryIdentity { continue }
+      guard let candidate = unsafe zstdRecompressionCandidate(
+        pool: segment.pointee, coldThreshold: coldThreshold),
+        let backing = backingIdentity(of: candidate.handle, page: candidate.page),
+        let compressed = backing.compressed,
+        let age = unsafe segment.pointee.accessAge(compressed)
+      else { continue }
+      if best == nil || Int(age) < bestAge {
+        best = candidate
+        bestAge = Int(age)
+      }
+    }
+    return best
+  }
+
   /// Coldest compression candidate across the space: an exclusively owned,
   /// unpinned resident page of an anonymous or clone object whose access age
   /// is at most `coldThreshold`. The 256 age lists contain exactly that
@@ -4320,7 +4465,8 @@ public struct MemoryObjectSpace: ~Copyable {
     upgradeFilePage: FilePageUpgrade? = nil,
     fileReadAhead: FileReadAheadContext? = nil,
     placement: LargePagePlacement? = nil, preferredNode: Int? = nil,
-    writableTranslationsTrackDirty: Bool = false
+    writableTranslationsTrackDirty: Bool = false,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> ObjectFaultResolution {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
       let backing = faultBacking(handle, page: page),
@@ -4415,11 +4561,21 @@ public struct MemoryObjectSpace: ~Copyable {
       let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
       guard frameScratch.count >= logical else { return .exception }
       let frame = unsafe UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
-      guard
-        unsafe decompressPage(
+      guard let compressed = entries[backingIndex].compressed else { return .exception }
+      let decompressed: Bool
+      if compressed.segmentIdentity == pool.identity {
+        decompressed = unsafe decompressPage(
           backingHandle, page: backingPage, scratch: frame, pool: &pool, placement: placement,
           preferredNode: preferredNode)
-      else { return .exception }
+      } else if let segment = unsafe population?.pool(forIdentity: compressed.segmentIdentity) {
+        decompressed = unsafe decompressPage(
+          backingHandle, page: backingPage, scratch: frame,
+          pool: &segment.pointee, placement: placement,
+          preferredNode: preferredNode)  // Invariant: population lookup returns composition-pinned segment storage valid for this serialized fault.
+      } else {
+        return .exception
+      }
+      guard decompressed else { return .exception }
       return faultTranslation(object, writable: writable)
     case .swapIn:
       let slot = entries[backingIndex].swapSlot
@@ -4516,6 +4672,7 @@ public struct MemoryObjectSpace: ~Copyable {
     swapOutput: SwapFrameSink,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     table: inout H,
+    compressedPools population: CompressedPoolReferences? = nil,
     unpinFilePage: FilePageUnpin? = nil
   ) -> ReclaimMechanism {
     unsafe reclaimStep(
@@ -4523,7 +4680,8 @@ public struct MemoryObjectSpace: ~Copyable {
       compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
       frameScratch: frameScratch,
       compressedScratch: compressedScratch, swapOutput: swapOutput, nonceScratch: nonceScratch,
-      table: &table, unpinFilePage: unpinFilePage, revokeTranslations: { _, _ in true })
+      table: &table, compressedPools: population, unpinFilePage: unpinFilePage,
+      revokeTranslations: { _, _ in true })
   }
 
   /// The translation-free step with the exact policy ages of its two cold
@@ -4541,6 +4699,7 @@ public struct MemoryObjectSpace: ~Copyable {
     swapOutput: SwapFrameSink,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     table: inout H,
+    compressedPools population: CompressedPoolReferences? = nil,
     unpinFilePage: FilePageUnpin? = nil
   ) -> ReclaimMechanism {
     unsafe reclaimStep(
@@ -4548,7 +4707,80 @@ public struct MemoryObjectSpace: ~Copyable {
       compressionColdThreshold: compressionColdThreshold, swapColdThreshold: swapColdThreshold,
       frameScratch: frameScratch,
       compressedScratch: compressedScratch, swapOutput: swapOutput, nonceScratch: nonceScratch,
-      table: &table, unpinFilePage: unpinFilePage, revokeTranslations: { _, _ in true })
+      table: &table, compressedPools: population, unpinFilePage: unpinFilePage,
+      revokeTranslations: { _, _ in true })
+  }
+
+  /// One owner-backed compressed swap candidate retained for one bounded
+  /// reclaim step. Fixed inline storage is deliberate: selecting across a
+  /// multi-segment pool cannot allocate or leave mutable cursor state in the
+  /// segments while the memory lock is held.
+  private struct CompressedSwapOwnerCandidate {
+    var compressed: CompressedPage
+    var object: Int
+    var page: Int
+    var age: UInt8
+  }
+
+  /// Insert one owner candidate into the fixed coldest-first candidate set.
+  /// At most 64 candidates are retained because the reclaim rung itself can
+  /// attempt no more than 64 owners. Equal ages keep scan order; a candidate
+  /// warmer than the current 64th candidate cannot affect this bounded step.
+  private static func insertCompressedSwapOwnerCandidate(
+    _ candidate: CompressedSwapOwnerCandidate,
+    into candidates: inout InlineArray<64, CompressedSwapOwnerCandidate?>,
+    count: inout Int
+  ) {
+    if count < 64 {
+      var at = count
+      count += 1
+      while at > 0, let prior = candidates[at - 1], candidate.age < prior.age {
+        candidates[at] = candidates[at - 1]
+        at -= 1
+      }
+      candidates[at] = candidate
+      return
+    }
+    guard let last = candidates[63], candidate.age < last.age else { return }
+    var at = 63
+    while at > 0, let prior = candidates[at - 1], candidate.age < prior.age {
+      candidates[at] = candidates[at - 1]
+      at -= 1
+    }
+    candidates[at] = candidate
+  }
+
+  /// Collect owner-backed swap candidates of one segment into the fixed
+  /// coldest-first set. The segment's own age index supplies candidates
+  /// coldest-first and the scan keeps the original fixed 64-probe bound; it
+  /// never walks free compressed slots, object history or unrelated memory.
+  private borrowing func collectCompressedSwapOwnerCandidates(
+    segment: borrowing CompressedSegment,
+    coldThreshold: UInt8,
+    candidates: inout InlineArray<64, CompressedSwapOwnerCandidate?>,
+    count: inout Int,
+    candidateAttempts: inout Int,
+    ownerProbes: inout Int
+  ) {
+    var compressed = segment.swapCandidate(coldThreshold: coldThreshold)
+    var probesInSegment = 0
+    while let candidate = compressed, probesInSegment < 64 {
+      probesInSegment += 1
+      var probes = 0
+      let owner = unsafe compressedOwner(candidate, probes: &probes)  // Invariant: the compressed reference is live pool evidence in this serialized scan; owner lookup uses its fixed hash probes.
+      ownerProbes += probes
+      if let owner,
+        objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone,
+        let age = segment.accessAge(candidate)
+      {
+        Self.insertCompressedSwapOwnerCandidate(
+          CompressedSwapOwnerCandidate(
+            compressed: candidate, object: owner.object, page: owner.page, age: age),
+          into: &candidates, count: &count)
+      }
+      compressed = segment.swapCandidate(coldThreshold: coldThreshold, after: candidate)
+    }
+    candidateAttempts += probesInSegment
   }
 
   /// §13.10.3 one reclamation step in mechanism order: purge volatile pages
@@ -4565,7 +4797,11 @@ public struct MemoryObjectSpace: ~Copyable {
   /// `revokeTranslations` is asked before a frame is taken from a page that
   /// may be mapped: for the one page about to be compressed, and for the
   /// whole of a volatile object about to be discarded. A page it refuses is
-  /// passed over.
+  /// passed over. This bounded legacy mechanism still uses `compressedPool`
+  /// as the producer for new compressed blocks; `compressedPools` is the
+  /// fixed population used to validate/drop existing compressed references
+  /// and to select compressed swap victims globally coldest-first, always in
+  /// their exact issuing segments.
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
   // for this call by its contract, or this structure's own storage and
   // addresses inside it. They are formed, compared or handed on here, with
@@ -4580,6 +4816,7 @@ public struct MemoryObjectSpace: ~Copyable {
     swapOutput: SwapFrameSink,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     table: inout H,
+    compressedPools population: CompressedPoolReferences? = nil,
     unpinFilePage: FilePageUnpin? = nil,
     revokeTranslations: PageTranslationRevoke
   ) -> ReclaimMechanism {
@@ -4588,7 +4825,8 @@ public struct MemoryObjectSpace: ~Copyable {
       compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
       frameScratch: frameScratch,
       compressedScratch: compressedScratch, swapOutput: swapOutput, nonceScratch: nonceScratch,
-      table: &table, unpinFilePage: unpinFilePage, revokeTranslations: revokeTranslations)
+      table: &table, compressedPools: population, unpinFilePage: unpinFilePage,
+      revokeTranslations: revokeTranslations)
   }
 
   /// The translating kernel's step with the exact policy ages of resident
@@ -4604,6 +4842,7 @@ public struct MemoryObjectSpace: ~Copyable {
     swapOutput: SwapFrameSink,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     table: inout H,
+    compressedPools population: CompressedPoolReferences? = nil,
     unpinFilePage: FilePageUnpin? = nil,
     revokeTranslations: PageTranslationRevoke
   ) -> ReclaimMechanism {
@@ -4621,7 +4860,8 @@ public struct MemoryObjectSpace: ~Copyable {
       // avoidance independently of the machine's volatile population.
       if revokeTranslations(victim, 0..<objects[victim.slot].pages),
         discardVolatile(
-          victim, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpinFilePage) > 0
+          victim, compressedPool: &pool, swapLedger: &ledger,
+          unpinFilePage: unpinFilePage, compressedPools: population) > 0
       {
         index.pointee.lastVolatileObjectVisits = volatileVisits
         return .purgeVolatile
@@ -4691,34 +4931,60 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     index.pointee.lastCompressionCandidateVisits = compressionVisits
     if swapAllowed(device) {
-      // The compressed pool orders live blocks coldest-first through its age
-      // indexes; object memory contributes only exact owner-hash probes. Retry
-      // keeps the original fixed 64-candidate bound so one pressure step never
-      // grows with compressed-pool capacity or history.
+      // Every compressed segment orders live blocks coldest-first through its
+      // own age indexes; object memory contributes only exact owner-hash
+      // probes. The fixed inline merge below keeps the original 64-owner
+      // attempt bound while making the ordering global across the fixed pool
+      // population. Scanning never walks free compressed slots, object
+      // history or unrelated memory, and conversion is always submitted to
+      // the exact segment identity that issued the candidate.
       var ownerProbes = 0
-      var compressed = pool.swapCandidate(coldThreshold: swapColdThreshold)
+      var compressedCandidates = InlineArray<64, CompressedSwapOwnerCandidate?>(repeating: nil)
+      var compressedCandidateCount = 0
       var candidateAttempts = 0
-      index.pointee.lastCompressedCandidateAttempts = 0
-      while let candidate = compressed, candidateAttempts < 64 {
-        candidateAttempts += 1
-        index.pointee.lastCompressedCandidateAttempts = candidateAttempts
-        var probes = 0
-        let owner = unsafe compressedOwner(candidate, probes: &probes)
-        ownerProbes += probes
-        if let owner,
-          objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone
-        {
-          let handle = MemoryObjectHandle(
-            slot: owner.object, generation: objects[owner.object].generation)
-          if unsafe swapOutCompressedPage(
-            handle, page: owner.page, ledger: &ledger, key: key, pool: &pool,
-            compressedScratch: compressedScratch, swapOutput: swapOutput,
-            nonceScratch: nonceScratch) {
-            index.pointee.lastCompressedCandidateVisits = ownerProbes
-            return .swap
-          }
+      collectCompressedSwapOwnerCandidates(
+        segment: pool, coldThreshold: swapColdThreshold,
+        candidates: &compressedCandidates, count: &compressedCandidateCount,
+        candidateAttempts: &candidateAttempts, ownerProbes: &ownerProbes)
+      if let population {
+        let primaryIdentity = pool.identity
+        for populationIndex in population.indices {
+          guard let reference = population.reference(populationIndex) else { continue }
+          let segment = unsafe reference.segment  // Invariant: population wiring pins this segment for the composition lifetime.
+          if unsafe segment.pointee.identity == primaryIdentity { continue }  // Invariant: population wiring pins this segment for the composition lifetime.
+          unsafe collectCompressedSwapOwnerCandidates(
+            segment: segment.pointee, coldThreshold: swapColdThreshold,
+            candidates: &compressedCandidates, count: &compressedCandidateCount,
+            candidateAttempts: &candidateAttempts, ownerProbes: &ownerProbes)  // Invariant: population wiring pins this segment for the composition lifetime.
         }
-        compressed = pool.swapCandidate(coldThreshold: swapColdThreshold, after: candidate)
+      }
+      index.pointee.lastCompressedCandidateAttempts = candidateAttempts
+      var candidateIndex = 0
+      while candidateIndex < compressedCandidateCount {
+        guard let candidate = compressedCandidates[candidateIndex] else { break }
+        candidateIndex += 1
+        let handle = MemoryObjectHandle(
+          slot: candidate.object, generation: objects[candidate.object].generation)
+        let swapped: Bool
+        if candidate.compressed.segmentIdentity == pool.identity {
+          swapped = unsafe swapOutCompressedPage(
+            handle, page: candidate.page, ledger: &ledger, key: key, pool: &pool,
+            compressedScratch: compressedScratch, swapOutput: swapOutput,
+            nonceScratch: nonceScratch)
+        } else if let population,
+          let segment = unsafe population.pool(forIdentity: candidate.compressed.segmentIdentity)
+        {
+          swapped = unsafe swapOutCompressedPage(
+            handle, page: candidate.page, ledger: &ledger, key: key,
+            pool: &segment.pointee, compressedScratch: compressedScratch,
+            swapOutput: swapOutput, nonceScratch: nonceScratch)  // Invariant: exact population lookup returns composition-pinned segment storage for this serialized swap.
+        } else {
+          swapped = false
+        }
+        if swapped {
+          index.pointee.lastCompressedCandidateVisits = ownerProbes
+          return .swap
+        }
       }
       index.pointee.lastCompressedCandidateVisits = ownerProbes
     }
@@ -5082,7 +5348,8 @@ public struct MemoryObjectSpace: ~Copyable {
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
-    upgradeFilePage: FilePageUpgrade? = nil
+    upgradeFilePage: FilePageUpgrade? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), validRange(object, offset: offset, count: output.count)
     else { return false }
@@ -5094,7 +5361,7 @@ public struct MemoryObjectSpace: ~Copyable {
         ledger: &ledger, key: key, swapInput: swapInput,
         compressedScratch: compressedScratch, nonceScratch: nonceScratch,
         pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
-        upgradeFilePage: upgradeFilePage)
+        upgradeFilePage: upgradeFilePage, compressedPools: population)
       else { return false }
     }
     return unsafe read(handle, offset: offset, into: output)
@@ -5118,7 +5385,8 @@ public struct MemoryObjectSpace: ~Copyable {
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
-    upgradeFilePage: FilePageUpgrade? = nil
+    upgradeFilePage: FilePageUpgrade? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), validRange(object, offset: offset, count: input.count)
     else { return false }
@@ -5131,7 +5399,7 @@ public struct MemoryObjectSpace: ~Copyable {
         ledger: &ledger, key: key, swapInput: swapInput,
         compressedScratch: compressedScratch, nonceScratch: nonceScratch,
         writable: true, pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
-        upgradeFilePage: upgradeFilePage)
+        upgradeFilePage: upgradeFilePage, compressedPools: population)
       else { return false }
     }
     return unsafe write(handle, offset: offset, from: input)
@@ -5160,7 +5428,8 @@ public struct MemoryObjectSpace: ~Copyable {
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
-    upgradeFilePage: FilePageUpgrade? = nil
+    upgradeFilePage: FilePageUpgrade? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), validRange(object, offset: offset, count: output.count)
     else { return false }
@@ -5172,7 +5441,7 @@ public struct MemoryObjectSpace: ~Copyable {
         ledger: &ledger, key: key, swapInput: swapInput,
         compressedScratch: compressedScratch, nonceScratch: nonceScratch,
         pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
-        upgradeFilePage: upgradeFilePage)
+        upgradeFilePage: upgradeFilePage, compressedPools: population)
       else { return false }
     }
     guard memoryTagsValid(object, offset: offset, count: output.count, tag: tag)
@@ -5202,7 +5471,8 @@ public struct MemoryObjectSpace: ~Copyable {
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
-    upgradeFilePage: FilePageUpgrade? = nil
+    upgradeFilePage: FilePageUpgrade? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), validRange(object, offset: offset, count: input.count)
     else { return false }
@@ -5215,7 +5485,7 @@ public struct MemoryObjectSpace: ~Copyable {
           ledger: &ledger, key: key, swapInput: swapInput,
           compressedScratch: compressedScratch, nonceScratch: nonceScratch,
           writable: true, pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
-          upgradeFilePage: upgradeFilePage)
+          upgradeFilePage: upgradeFilePage, compressedPools: population)
       else { return false }
     }
     guard memoryTagsValid(object, offset: offset, count: input.count, tag: tag)
@@ -5243,7 +5513,8 @@ public struct MemoryObjectSpace: ~Copyable {
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
-    upgradeFilePage: FilePageUpgrade? = nil
+    upgradeFilePage: FilePageUpgrade? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
       pageRange.lowerBound >= 0,
@@ -5253,7 +5524,7 @@ public struct MemoryObjectSpace: ~Copyable {
         ledger: &ledger, key: key, swapInput: swapInput,
         compressedScratch: compressedScratch, nonceScratch: nonceScratch,
         writable: true, pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
-        upgradeFilePage: upgradeFilePage)
+        upgradeFilePage: upgradeFilePage, compressedPools: population)
     else { return false }
     return pin(handle, pageRange: pageRange)
   }
@@ -5268,14 +5539,17 @@ public struct MemoryObjectSpace: ~Copyable {
   // answer for their own accesses.
   public borrowing func read(
     _ handle: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer,
-    scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment
+    scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), validRange(object, offset: offset, count: output.count)
     else { return false }
     if output.count != 0 {
       let first = offset / pageSize
       let last = (offset + output.count - 1) / pageSize
-      guard unsafe resolveCompressedPages(object, pageRange: first..<(last + 1), scratch: scratch, pool: &pool)
+      guard unsafe resolveCompressedPages(
+          object, pageRange: first..<(last + 1), scratch: scratch, pool: &pool,
+          compressedPools: population)
       else { return false }
     }
     return unsafe read(handle, offset: offset, into: output)
@@ -5291,7 +5565,8 @@ public struct MemoryObjectSpace: ~Copyable {
   // answer for their own accesses.
   public borrowing func write(
     _ handle: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer,
-    scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment
+    scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), validRange(object, offset: offset, count: input.count)
     else { return false }
@@ -5299,7 +5574,9 @@ public struct MemoryObjectSpace: ~Copyable {
       let first = offset / pageSize
       let last = (offset + input.count - 1) / pageSize
       guard permitsWriting(handle, pageRange: first..<(last + 1)),
-        unsafe resolveCompressedPages(object, pageRange: first..<(last + 1), scratch: scratch, pool: &pool)
+        unsafe resolveCompressedPages(
+          object, pageRange: first..<(last + 1), scratch: scratch, pool: &pool,
+          compressedPools: population)
       else { return false }
     }
     return unsafe write(handle, offset: offset, from: input)
@@ -5349,7 +5626,8 @@ public struct MemoryObjectSpace: ~Copyable {
   /// then dropped exactly once.
   public borrowing func resize(
     _ handle: MemoryObjectHandle, pages count: Int, compressedPool pool: inout CompressedSegment,
-    unpinFilePage: FilePageUnpin? = nil
+    unpinFilePage: FilePageUnpin? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
       count >= 0, count <= pageCapacity, !fileBacked(object),
@@ -5366,7 +5644,7 @@ public struct MemoryObjectSpace: ~Copyable {
       for page in count..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
         if entry.swapSlot >= 0 { return false }
-        if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
+        if let compressed = entry.compressed, !compressedReferenceValid(compressed, primary: &pool, population: population) { return false }
         if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
       }
       if leaseBlocking(object, pageRange: count..<objects[object].pages, unpinFilePage: unpinFilePage) {
@@ -5379,7 +5657,7 @@ public struct MemoryObjectSpace: ~Copyable {
         let index = entryIndex(object, page: page)
         let entry = entries[index]
         if entry.page >= 0 { releasePage(entry.page) }
-        if let compressed = entry.compressed { _ = pool.discard(compressed) }
+        if let compressed = entry.compressed { _ = discardCompressedReference(compressed, primary: &pool, population: population) }
         replaceBackingEntry(index, with: MemoryObjectPage())
       }
     }
@@ -5393,7 +5671,8 @@ public struct MemoryObjectSpace: ~Copyable {
   /// resident page is released and dropped exactly once.
   public borrowing func resize(
     _ handle: MemoryObjectHandle, pages count: Int, compressedPool pool: inout CompressedSegment,
-    swapLedger ledger: inout SwapLedger, unpinFilePage: FilePageUnpin? = nil
+    swapLedger ledger: inout SwapLedger, unpinFilePage: FilePageUnpin? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
       count >= 0, count <= pageCapacity, !fileBacked(object),
@@ -5409,7 +5688,7 @@ public struct MemoryObjectSpace: ~Copyable {
     if count < objects[object].pages {
       for page in count..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
-        if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
+        if let compressed = entry.compressed, !compressedReferenceValid(compressed, primary: &pool, population: population) { return false }
         if entry.swapSlot >= 0,
           ledger.nonce(entry.swapSlot) != entry.swapNonce || ledger.metadata(entry.swapSlot) == nil
         { return false }
@@ -5425,7 +5704,7 @@ public struct MemoryObjectSpace: ~Copyable {
         let index = entryIndex(object, page: page)
         let entry = entries[index]
         if entry.page >= 0 { releasePage(entry.page) }
-        if let compressed = entry.compressed { _ = pool.discard(compressed) }
+        if let compressed = entry.compressed { _ = discardCompressedReference(compressed, primary: &pool, population: population) }
         if entry.swapSlot >= 0 { _ = ledger.retire(entry.swapSlot) }
         replaceBackingEntry(index, with: MemoryObjectPage())
       }
@@ -5511,7 +5790,8 @@ public struct MemoryObjectSpace: ~Copyable {
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
-    upgradeFilePage: FilePageUpgrade? = nil
+    upgradeFilePage: FilePageUpgrade? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle),
       pageRange.lowerBound >= 0, pageRange.upperBound <= objects[object].pages,
@@ -5520,7 +5800,8 @@ public struct MemoryObjectSpace: ~Copyable {
         object, pageRange: pageRange, frameScratch: frameScratch, pool: &pool,
         ledger: &ledger, key: key, swapInput: swapInput,
         compressedScratch: compressedScratch, nonceScratch: nonceScratch,
-        pinFilePage: pinFilePage, unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+        pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
+        upgradeFilePage: upgradeFilePage, compressedPools: population)
     else { return false }
     return commit(handle, pageRange: pageRange)
   }
@@ -5628,7 +5909,8 @@ public struct MemoryObjectSpace: ~Copyable {
   /// and compressed references released.
   public borrowing func decommit(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>, compressedPool pool: inout CompressedSegment,
-    unpinFilePage: FilePageUnpin? = nil
+    unpinFilePage: FilePageUnpin? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
       objects[object].kind != .contiguous, objects[object].kind != .physical,
@@ -5642,7 +5924,7 @@ public struct MemoryObjectSpace: ~Copyable {
       else { return false }
       let entry = entries[location.index]
       if entry.swapSlot >= 0 { return false }
-      if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
+      if let compressed = entry.compressed, !compressedReferenceValid(compressed, primary: &pool, population: population) { return false }
       if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
     }
     if leaseBlocking(object, pageRange: pageRange, unpinFilePage: unpinFilePage) { return false }
@@ -5652,7 +5934,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let index = location.index
       let entry = entries[index]
       if entry.page >= 0 { releasePage(entry.page) }
-      if let compressed = entry.compressed { _ = pool.discard(compressed) }
+      if let compressed = entry.compressed { _ = discardCompressedReference(compressed, primary: &pool, population: population) }
       replaceBackingEntry(index, with: decommittedPage(location.object))
     }
     if let backing = backingLocation(object, page: pageRange.lowerBound) {
@@ -5667,7 +5949,8 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func decommit(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>,
     compressedPool pool: inout CompressedSegment, swapLedger ledger: inout SwapLedger,
-    unpinFilePage: FilePageUnpin? = nil
+    unpinFilePage: FilePageUnpin? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
       objects[object].kind != .contiguous, objects[object].kind != .physical,
@@ -5680,7 +5963,7 @@ public struct MemoryObjectSpace: ~Copyable {
         objects[location.object].kind != .file
       else { return false }
       let entry = entries[location.index]
-      if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
+      if let compressed = entry.compressed, !compressedReferenceValid(compressed, primary: &pool, population: population) { return false }
       if entry.swapSlot >= 0,
         ledger.nonce(entry.swapSlot) != entry.swapNonce || ledger.metadata(entry.swapSlot) == nil
       { return false }
@@ -5693,7 +5976,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let index = location.index
       let entry = entries[index]
       if entry.page >= 0 { releasePage(entry.page) }
-      if let compressed = entry.compressed { _ = pool.discard(compressed) }
+      if let compressed = entry.compressed { _ = discardCompressedReference(compressed, primary: &pool, population: population) }
       if entry.swapSlot >= 0 { _ = ledger.retire(entry.swapSlot) }
       replaceBackingEntry(index, with: decommittedPage(location.object))
     }
@@ -5716,7 +5999,8 @@ public struct MemoryObjectSpace: ~Copyable {
     _ handle: MemoryObjectHandle, pageRange: Range<Int>,
     compressedPool pool: inout CompressedSegment, swapLedger ledger: inout SwapLedger,
     pinFilePage: @escaping FilePagePin, unpinFilePage: @escaping FilePageUnpin,
-    upgradeFilePage: @escaping FilePageUpgrade
+    upgradeFilePage: @escaping FilePageUpgrade,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
       pageRange.lowerBound >= 0, pageRange.upperBound <= objects[object].pages,
@@ -5727,7 +6011,7 @@ public struct MemoryObjectSpace: ~Copyable {
         objects[location.object].kind != .contiguous, objects[location.object].kind != .physical
       else { return false }
       let entry = entries[location.index]
-      if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
+      if let compressed = entry.compressed, !compressedReferenceValid(compressed, primary: &pool, population: population) { return false }
       if entry.swapSlot >= 0,
         ledger.nonce(entry.swapSlot) != entry.swapNonce || ledger.metadata(entry.swapSlot) == nil
       { return false }
@@ -5762,7 +6046,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let index = location.index
       let entry = entries[index]
       if entry.page >= 0 { releasePage(entry.page) }
-      if let compressed = entry.compressed { _ = pool.discard(compressed) }
+      if let compressed = entry.compressed { _ = discardCompressedReference(compressed, primary: &pool, population: population) }
       if entry.swapSlot >= 0 { _ = ledger.retire(entry.swapSlot) }
       replaceBackingEntry(index, with: decommittedPage(location.object))
     }
@@ -5839,12 +6123,15 @@ public struct MemoryObjectSpace: ~Copyable {
   // answer for their own accesses.
   public borrowing func pin(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>,
-    scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment
+    scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
       pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound,
-      unsafe resolveCompressedPages(object, pageRange: pageRange, scratch: scratch, pool: &pool)
+      unsafe resolveCompressedPages(
+        object, pageRange: pageRange, scratch: scratch, pool: &pool,
+        compressedPools: population)
     else { return false }
     return pin(handle, pageRange: pageRange)
   }
@@ -6218,12 +6505,17 @@ public struct MemoryObjectSpace: ~Copyable {
 
   public borrowing func discardVolatile(
     _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment,
-    unpinFilePage: FilePageUnpin? = nil
+    unpinFilePage: FilePageUnpin? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Int {
     discardVolatileInternal(
       handle,
-      validateCompressed: { pool.codec($0) != nil },
-      dropCompressed: { pool.discard($0) },
+      validateCompressed: { compressed in
+        compressedReferenceValid(compressed, primary: &pool, population: population)
+      },
+      dropCompressed: { compressed in
+        discardCompressedReference(compressed, primary: &pool, population: population)
+      },
       validateSwap: { _, _ in false },
       dropSwap: { _ in false },
       unpinFilePage: unpinFilePage
@@ -6232,12 +6524,17 @@ public struct MemoryObjectSpace: ~Copyable {
 
   public borrowing func discardVolatile(
     _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment,
-    swapLedger ledger: inout SwapLedger, unpinFilePage: FilePageUnpin? = nil
+    swapLedger ledger: inout SwapLedger, unpinFilePage: FilePageUnpin? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> Int {
     discardVolatileInternal(
       handle,
-      validateCompressed: { pool.codec($0) != nil },
-      dropCompressed: { pool.discard($0) },
+      validateCompressed: { compressed in
+        compressedReferenceValid(compressed, primary: &pool, population: population)
+      },
+      dropCompressed: { compressed in
+        discardCompressedReference(compressed, primary: &pool, population: population)
+      },
       validateSwap: { slot, nonce in
         ledger.nonce(slot) == nonce && ledger.metadata(slot) != nil
       },

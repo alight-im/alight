@@ -112,6 +112,10 @@ public struct KernelMemoryPressureState: ~Copyable {
   /// selecting a newer low-utilization shard and never emptying either one.
   var evacuationWorkPending = false
   var evacuationVictim = -1
+  /// Issuing segment identity of `evacuationVictim`; zero only while no
+  /// evacuation continuation is pending. A shard number alone is ambiguous in
+  /// a multi-segment compressed pool.
+  var evacuationVictimSegmentIdentity: UInt64 = 0
   /// The last free-memory byte count sampled through
   /// `KernelMemoryPressure.sampleFreeMemory`. This word is written only
   /// while the memory lock serializes the sampling edge; it is not pressure
@@ -257,6 +261,9 @@ public struct KernelMemoryPressureStep: Equatable, Sendable {
   /// The byte shard being emptied by `evacuation`, or nil when no evacuation
   /// ran. A continuation keeps the same victim until it is empty or blocked.
   public let evacuationVictim: Int?
+  /// Exact compressed-pool segment identity containing `evacuationVictim`.
+  /// The shard number is not self-describing in a multi-segment pool.
+  public let evacuationSegmentIdentity: UInt64?
   /// Whether a full victim-evacuation quantum ended with unattempted movable
   /// occupants still in the victim. Capacity-blocked or failed movement is not
   /// treated as immediately repeatable work.
@@ -311,6 +318,69 @@ private func compressedPoolEvacuationVictim(
   }
   guard shardCount > 1 else { return nil }
   return victim >= 0 ? victim : nil
+}
+
+/// One segment's evacuation candidate with the free storage its evacuation
+/// would repay. `compressedPoolEvacuationVictim` has already applied the
+/// at-or-below-half utilization threshold inside that segment.
+private func compressedPoolEvacuationCandidate(
+  pool: borrowing CompressedSegment
+) -> (shard: Int, free: UInt64)? {
+  guard let shard = compressedPoolEvacuationVictim(pool: pool),
+    let free = pool.shardFreeBytes(shard), free >= 0
+  else { return nil }
+  return (shard, UInt64(free))
+}
+
+/// Greatest-repayment evacuation victim across the fixed compressed-pool
+/// population. Selection scans fixed segment records and each segment's fixed
+/// shard geometry/heap metadata only. Ties keep wiring order, with the primary
+/// first, so continuation and reporting are deterministic rather than a scan
+/// of compressed-block history.
+@safe
+private func compressedPoolPopulationEvacuationVictim(
+  primary: borrowing CompressedSegment,
+  primaryIdentity: UInt64,
+  population: CompressedPoolReferences?
+) -> (segmentIdentity: UInt64, shard: Int)? {
+  var best: (segmentIdentity: UInt64, shard: Int, free: UInt64)? = nil
+  if let candidate = compressedPoolEvacuationCandidate(pool: primary) {
+    best = (primaryIdentity, candidate.shard, candidate.free)
+  }
+  guard let population else {
+    guard let best else { return nil }
+    return (best.segmentIdentity, best.shard)
+  }
+  for index in population.indices {
+    guard let reference = population.reference(index) else { continue }
+    let segment = unsafe reference.segment  // Invariant: population wiring pins this segment for the composition lifetime.
+    let identity = unsafe segment.pointee.identity  // Invariant: population wiring pins this segment for the composition lifetime.
+    if identity == primaryIdentity { continue }
+    guard let candidate = unsafe compressedPoolEvacuationCandidate(pool: segment.pointee)
+    else { continue }
+    if let current = best {
+      if candidate.free > current.free {
+        best = (identity, candidate.shard, candidate.free)
+      }
+    } else {
+      best = (identity, candidate.shard, candidate.free)
+    }
+  }
+  guard let best else { return nil }
+  return (best.segmentIdentity, best.shard)
+}
+
+/// The exact composition segment that issued `identity`. Missing identity is
+/// invariant failure evidence: maintenance never substitutes another segment
+/// because compressed-page ownership is part of the backing identity.
+@safe
+private func compressedPoolSegment(
+  forIdentity identity: UInt64,
+  primary: UnsafeMutablePointer<CompressedSegment>,
+  population: CompressedPoolReferences?
+) -> UnsafeMutablePointer<CompressedSegment>? {
+  if unsafe primary.pointee.identity == identity { return unsafe primary }  // Invariant: the composition pins the primary segment for its lifetime.
+  return unsafe population?.pool(forIdentity: identity)
 }
 
 /// The kernel's memory-pressure thread over `KernelMemorySpace` (Tarwin
@@ -1160,17 +1230,21 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     var compactionWorkRemains = false
     var evacuation: KernelMemoryEvacuationReport? = nil
     var evacuationVictim: Int? = nil
+    var evacuationSegmentIdentity: UInt64? = nil
     var evacuationWorkRemains = false
     let continueCompaction = unsafe state.pointee.compactionWorkPending
     let continueEvacuation = unsafe state.pointee.evacuationWorkPending
     let continuedEvacuationVictim = unsafe state.pointee.evacuationVictim
+    let continuedEvacuationVictimSegmentIdentity = unsafe state.pointee
+      .evacuationVictimSegmentIdentity
     compactionWorkRemains = continueCompaction
     evacuationWorkRemains = continueEvacuation
     if takeEpoch || continueCompaction || continueEvacuation {
       let maintenance: (
         aged: Bool, outcome: BackgroundCompactionOutcome?,
         report: ObjectRecompressionBatchReport?, workPending: Bool,
-        evacuation: CompressedShardEvacuationReport?, evacuationVictim: Int, evacuationPending: Bool
+        evacuation: CompressedShardEvacuationReport?, evacuationVictim: Int,
+        evacuationSegmentIdentity: UInt64, evacuationPending: Bool
       )? = unsafe memory.pointee.serialized {
         // The epoch's access collection and halving completed before the
         // reclaim rung above. Maintenance in this second serialization only
@@ -1182,6 +1256,7 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
         var workPending = false
         var evacuationReport: CompressedShardEvacuationReport? = nil
         var evacuationVictim = -1
+        var evacuationSegmentIdentity: UInt64 = 0
         var evacuationPending = false
         var blocksRemaining = recompressionExecutionLimit()
         var mayEvacuate = true
@@ -1199,7 +1274,8 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
               blocks: recompressionExecutionLimit(),
               scratch: providers.frameScratch,
               table: &providers.matchTable.pointee,
-              workspace: &providers.zstdWorkspace.pointee)
+              workspace: &providers.zstdWorkspace.pointee,
+              compressedPools: providers.compressedPools)
             if batch.recompressed != 0 {
               outcome = .recompressed
             } else if batch.failed != 0 {
@@ -1228,20 +1304,31 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
           let providers = unsafe memory.pointee.memory.backingProviders
         {
           let victim: Int
+          let victimIdentity: UInt64
           if continueEvacuation {
             victim = continuedEvacuationVictim
-          } else if let selected = unsafe compressedPoolEvacuationVictim(
-            pool: providers.compressedPool.pointee)
+            victimIdentity = continuedEvacuationVictimSegmentIdentity
+          } else if let selected = unsafe compressedPoolPopulationEvacuationVictim(
+            primary: providers.compressedPool.pointee,
+            primaryIdentity: providers.compressedPool.pointee.identity,
+            population: providers.compressedPools)
           {
-            victim = selected
+            victim = selected.shard
+            victimIdentity = selected.segmentIdentity
           } else {
             victim = -1
+            victimIdentity = 0
           }
-          if victim >= 0 {
-            let moved = unsafe providers.compressedPool.pointee.evacuateShard(
-              victim: victim, blocks: blocksRemaining)
+          if victim >= 0,
+            let segment = unsafe compressedPoolSegment(
+              forIdentity: victimIdentity, primary: providers.compressedPool,
+              population: providers.compressedPools)
+          {
+            let moved = unsafe segment.pointee.evacuateShard(
+              victim: victim, blocks: blocksRemaining)  // Invariant: exact ownership lookup returns composition-pinned segment storage for this serialized movement.
             evacuationReport = moved
             evacuationVictim = victim
+            evacuationSegmentIdentity = victimIdentity
             let effective = blocksRemaining < compactionExecutionLimit()
               ? blocksRemaining : compactionExecutionLimit()
             // Only a clean full-budget pass continues immediately: moved
@@ -1263,6 +1350,7 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
         return (
           aged: didAge, outcome: outcome, report: batchReport, workPending: workPending,
           evacuation: evacuationReport, evacuationVictim: evacuationVictim,
+          evacuationSegmentIdentity: evacuationSegmentIdentity,
           evacuationPending: evacuationPending)
       }
       if let maintenance {
@@ -1275,9 +1363,13 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
         unsafe state.pointee.evacuationWorkPending = maintenance.evacuationPending
         unsafe state.pointee.evacuationVictim = maintenance.evacuationPending
           ? maintenance.evacuationVictim : -1
+        unsafe state.pointee.evacuationVictimSegmentIdentity = maintenance.evacuationPending
+          ? maintenance.evacuationSegmentIdentity : 0
         if let moved = maintenance.evacuation {
           evacuation = KernelMemoryEvacuationReport(moved)
           evacuationVictim = maintenance.evacuationVictim >= 0 ? maintenance.evacuationVictim : nil
+          evacuationSegmentIdentity = maintenance.evacuationSegmentIdentity == 0
+            ? nil : maintenance.evacuationSegmentIdentity
         }
         // Recompression changes the compressed-size term of the footprint of
         // every process that maps the page (section 13.13). Victim evacuation
@@ -1309,6 +1401,7 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       footprintLimitScanPending: loweredLimit.pending,
       compactionWorkRemains: compactionWorkRemains,
       evacuation: evacuation, evacuationVictim: evacuationVictim,
+      evacuationSegmentIdentity: evacuationSegmentIdentity,
       evacuationWorkRemains: evacuationWorkRemains,
       measuredPass: measuredSummary)
   }

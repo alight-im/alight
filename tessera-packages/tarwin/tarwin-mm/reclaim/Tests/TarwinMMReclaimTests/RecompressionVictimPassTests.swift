@@ -57,10 +57,14 @@ private func victimEvidence(
     #expect(report.exhaustedVictims)
     #expect(!report.victimRepeated)
     #expect(!recompressionVictimPassWorkRemains(report, budget: 3))
-    #expect(directory.record(coldest)?.coldestLZ4Age == 255)
-    #expect(directory.record(warmer)?.coldestLZ4Age == 255)
-    #expect(directory.record(coldest)?.liveBytes == 800)
-    #expect(directory.record(warmer)?.liveBytes == 800)
+    let observedNoncopyable60 = directory.record(coldest)?.coldestLZ4Age == 255
+    #expect(observedNoncopyable60)
+    let observedNoncopyable61 = directory.record(warmer)?.coldestLZ4Age == 255
+    #expect(observedNoncopyable61)
+    let observedNoncopyable62 = directory.record(coldest)?.liveBytes == 800
+    #expect(observedNoncopyable62)
+    let observedNoncopyable63 = directory.record(warmer)?.liveBytes == 800
+    #expect(observedNoncopyable63)
   }
 }
 
@@ -166,9 +170,12 @@ private func victimEvidence(
         #expect(report.segmentsAged == 1)
         #expect(report.coldestAge == 127)
         #expect(report.coldestLZ4Age == 255)
-        #expect(directory.record(segmentIndex)?.coldestAge == 127)
-        #expect(directory.record(segmentIndex)?.coldestLZ4Age == 255)
-        #expect(directory.pickRecompressionVictim(thresholds: machineColdnessThresholds()) == nil)
+        let observedNoncopyable169 = directory.record(segmentIndex)?.coldestAge == 127
+        #expect(observedNoncopyable169)
+        let observedNoncopyable170 = directory.record(segmentIndex)?.coldestLZ4Age == 255
+        #expect(observedNoncopyable170)
+        let observedNoncopyable171 = directory.pickRecompressionVictim(thresholds: machineColdnessThresholds()) == nil
+        #expect(observedNoncopyable171)
       }
     }
   }

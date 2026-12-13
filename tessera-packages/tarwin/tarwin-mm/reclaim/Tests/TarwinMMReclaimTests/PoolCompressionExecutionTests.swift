@@ -118,12 +118,17 @@ private func makeBatchInput(_ memory: UnsafeMutablePointer<UInt8>) -> UnsafeRawB
                       // small adequate segment; once its free space fell
                       // below the worst-case bound the rest went to the
                       // large one.
-                      #expect(directory.record(indexA)?.pageCount == 1)
-                      #expect(directory.record(indexB)?.pageCount == 2)
+                      let observedNoncopyable121 = directory.record(indexA)?.pageCount == 1
+                      #expect(observedNoncopyable121)
+                      let observedNoncopyable122 = directory.record(indexB)?.pageCount == 2
+                      #expect(observedNoncopyable122)
                       // Absolute accounting exactly matches segment reality.
-                      #expect(directory.record(indexA)?.liveBytes == UInt32(poolA.usedBytes))
-                      #expect(directory.record(indexB)?.liveBytes == UInt32(poolB.usedBytes))
-                      #expect(directory.totalPages == 3)
+                      let observedNoncopyable124 = directory.record(indexA)?.liveBytes == UInt32(poolA.usedBytes)
+                      #expect(observedNoncopyable124)
+                      let observedNoncopyable125 = directory.record(indexB)?.liveBytes == UInt32(poolB.usedBytes)
+                      #expect(observedNoncopyable125)
+                      let observedNoncopyable126 = directory.totalPages == 3
+                      #expect(observedNoncopyable126)
                       #expect(
                         directory.totalLiveBytes
                           == UInt64(poolA.usedBytes) + UInt64(poolB.usedBytes))
@@ -220,8 +225,10 @@ private func makeBatchInput(_ memory: UnsafeMutablePointer<UInt8>) -> UnsafeRawB
                   directory.noteStored(
                     indexB, liveBytes: UInt32(poolB.usedBytes),
                     pageCount: compressedSegmentPageCount(poolB))
-                  #expect(directory.pickStoreSegment(pageBytes: 4096) == nil)
-                  #expect(directory.pickOverflowStoreSegment() == indexB)
+                  let observedNoncopyable223 = directory.pickStoreSegment(pageBytes: 4096) == nil
+                  #expect(observedNoncopyable223)
+                  let observedNoncopyable224 = directory.pickOverflowStoreSegment() == indexB
+                  #expect(observedNoncopyable224)
 
                   let report = executePoolCompressionBatch(
                     space: space, directory: &directory,
@@ -240,9 +247,12 @@ private func makeBatchInput(_ memory: UnsafeMutablePointer<UInt8>) -> UnsafeRawB
                   #expect(report.overflowStores == 1)
                   #expect(!report.poolCapacityExhausted)
                   // The fullest-free segment received the page.
-                  #expect(directory.record(indexB)?.pageCount == 2)
-                  #expect(directory.record(indexA)?.pageCount == 2)
-                  #expect(directory.record(indexB)?.liveBytes == UInt32(poolB.usedBytes))
+                  let observedNoncopyable243 = directory.record(indexB)?.pageCount == 2
+                  #expect(observedNoncopyable243)
+                  let observedNoncopyable244 = directory.record(indexA)?.pageCount == 2
+                  #expect(observedNoncopyable244)
+                  let observedNoncopyable245 = directory.record(indexB)?.liveBytes == UInt32(poolB.usedBytes)
+                  #expect(observedNoncopyable245)
                 }
               }
             }
@@ -381,7 +391,8 @@ private func makeBatchInput(_ memory: UnsafeMutablePointer<UInt8>) -> UnsafeRawB
               #expect(!report.exhaustedCandidates)
               #expect(!report.poolCapacityExhausted)
               #expect(space.pageCompressed(object, page: 0) != true)
-              #expect(directory.record(segment)?.pageCount == 0)
+              let observedNoncopyable384 = directory.record(segment)?.pageCount == 0
+              #expect(observedNoncopyable384)
             }
           }
         }

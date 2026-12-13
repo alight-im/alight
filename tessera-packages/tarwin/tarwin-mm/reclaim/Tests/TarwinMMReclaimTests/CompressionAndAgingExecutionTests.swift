@@ -142,7 +142,8 @@ import Testing
               #expect(!report.exhaustedCandidates)
               let stillResident = space.pageCompressed(object, page: 0)
               #expect(stillResident != true)
-              #expect(directory.record(poolSegment)?.pageCount == 0)
+              let observedNoncopyable145 = directory.record(poolSegment)?.pageCount == 0
+              #expect(observedNoncopyable145)
               #expect(compressionBatchWorkRemains(report, budget: compressionBatchExecutionLimit()) == false)
             }
           }
@@ -194,12 +195,14 @@ import Testing
                 directory: &directory)
               #expect(first.pageCount == 1)
               #expect(first.coldestAge == 127)
-              #expect(directory.record(poolSegment)?.coldestAge == 127)
+              let observedNoncopyable197 = directory.record(poolSegment)?.coldestAge == 127
+              #expect(observedNoncopyable197)
               let second = executeAgingEpoch(
                 space: space, segment: &pool, segmentIndex: poolSegment,
                 directory: &directory)
               #expect(second.coldestAge == 63)
-              #expect(directory.record(poolSegment)?.coldestAge == 63)
+              let observedNoncopyable202 = directory.record(poolSegment)?.coldestAge == 63
+              #expect(observedNoncopyable202)
             }
           }
         }

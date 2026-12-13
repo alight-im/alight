@@ -86,9 +86,12 @@ private func rungCompressibleInput(_ memory: UnsafeMutablePointer<UInt8>) -> Uns
                   #expect(!report.poolCapacityExhausted)
                   #expect(revocations == count)
                   #expect(memoryIndex.compressionCandidateCount == 0)
-                  #expect(directory.totalPages == UInt64(count))
-                  #expect(directory.record(poolIndex)?.pageCount == UInt32(count))
-                  #expect(directory.record(poolIndex)?.liveBytes == UInt32(pool.usedBytes))
+                  let observedNoncopyable89 = directory.totalPages == UInt64(count)
+                  #expect(observedNoncopyable89)
+                  let observedNoncopyable90 = directory.record(poolIndex)?.pageCount == UInt32(count)
+                  #expect(observedNoncopyable90)
+                  let observedNoncopyable91 = directory.record(poolIndex)?.liveBytes == UInt32(pool.usedBytes)
+                  #expect(observedNoncopyable91)
                 }
               }
             }

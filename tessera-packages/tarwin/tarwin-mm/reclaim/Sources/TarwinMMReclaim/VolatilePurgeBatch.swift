@@ -69,7 +69,9 @@ public struct VolatilePurgeBatchReport: Equatable, Sendable {
 /// batch. Volatile discard can retire compressed blocks as well as resident
 /// frames, and absolute publication keeps the directory exact even when a
 /// later object in the batch refuses after earlier compressed blocks were
-/// dropped.
+/// dropped. The supplied pool remains the legacy primary; when a population
+/// is present, each compressed reference is discarded through the exact
+/// segment identity that issued it rather than through pool position.
 public func executeVolatilePurgeBatch(
   space: borrowing MemoryObjectSpace,
   pages: UInt64,
@@ -77,6 +79,7 @@ public func executeVolatilePurgeBatch(
   poolSegment: Int,
   directory: inout CompressedPoolDirectory,
   ledger: inout SwapLedger,
+  compressedPools population: CompressedPoolReferences? = nil,
   unpinFilePage: FilePageUnpin?,
   revokeTranslations: PageTranslationRevoke
 ) -> VolatilePurgeBatchReport {
@@ -112,7 +115,7 @@ public func executeVolatilePurgeBatch(
     }
     let discarded = space.discardVolatile(
       candidate, compressedPool: &pool, swapLedger: &ledger,
-      unpinFilePage: unpinFilePage)
+      unpinFilePage: unpinFilePage, compressedPools: population)
     guard discarded != 0 else {
       report.discardRefusals += 1
       if space.volatileReclaimCandidateCount() > 1,
@@ -133,6 +136,17 @@ public func executeVolatilePurgeBatch(
       && (report.revocationRefusals != 0 || report.discardRefusals != 0))
   _ = noteCompressedSegmentAccounting(
     directory: &directory, segmentIndex: poolSegment, segment: pool)
+  if let population {
+    let primaryIdentity = pool.identity
+    for index in population.indices {
+      guard let reference = population.reference(index) else { continue }
+      let segment = unsafe reference.segment  // Invariant: population wiring pins this segment for the composition lifetime.
+      guard unsafe segment.pointee.identity != primaryIdentity else { continue }  // Invariant: population records name caller-pinned segment storage for the batch.
+      _ = unsafe noteCompressedSegmentAccounting(
+        directory: &directory, segmentIndex: reference.directoryIndex,
+        segment: segment.pointee)  // Invariant: same caller-pinned segment lifetime; accounting reads its maintained totals.
+    }
+  }
   return report
 }
 

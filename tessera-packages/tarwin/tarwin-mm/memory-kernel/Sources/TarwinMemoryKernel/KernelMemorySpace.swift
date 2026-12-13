@@ -1177,7 +1177,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
         unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
         fileReadAhead: fileReadAhead, preferredNode: attemptNode,
-        writableTranslationsTrackDirty: providers.writableTranslationsTrackDirty)
+        writableTranslationsTrackDirty: providers.writableTranslationsTrackDirty,
+        compressedPools: providers.compressedPools)
       // The fault path resolves through the address-space layer directly, so
       // republish the pool's constant-time absolute accounting here rather
       // than letting restoration be the one compressed-pool mutation the
@@ -1927,7 +1928,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
         unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
-        fileReadAhead: fileReadAhead)
+        fileReadAhead: fileReadAhead, compressedPools: providers.compressedPools)
       if resolution.permission == .mapWritable {
         // This legacy service answers the device context directly rather
         // than publishing through `UserTranslations.publish`, so the CPU-table

@@ -166,7 +166,8 @@ private func writeVolatilePage(
     #expect(
       noteCompressedSegmentAccounting(
         directory: &directory, segmentIndex: poolSegment, segment: pool))
-    #expect(directory.totalPages == 1)
+    let observedNoncopyable169 = directory.totalPages == 1
+    #expect(observedNoncopyable169)
 
     let report = executeVolatilePurgeBatch(
       space: space, pages: 1, pool: &pool, poolSegment: poolSegment,
@@ -179,10 +180,14 @@ private func writeVolatilePage(
     #expect(report.objectsDiscarded == 1)
     #expect(report.pagesDiscarded == 1)
     #expect(report.exhaustedCandidates)
-    #expect(directory.totalPages == 0)
-    #expect(directory.totalLiveBytes == 0)
-    #expect(directory.record(poolSegment)?.pageCount == 0)
-    #expect(directory.record(poolSegment)?.liveBytes == 0)
+    let observedNoncopyable182 = directory.totalPages == 0
+    #expect(observedNoncopyable182)
+    let observedNoncopyable183 = directory.totalLiveBytes == 0
+    #expect(observedNoncopyable183)
+    let observedNoncopyable184 = directory.record(poolSegment)?.pageCount == 0
+    #expect(observedNoncopyable184)
+    let observedNoncopyable185 = directory.record(poolSegment)?.liveBytes == 0
+    #expect(observedNoncopyable185)
     #expect(space.pageCompressed(object, page: 0) == false)
     #expect(space.markPurgeable(object, volatile: false) == false)
   }

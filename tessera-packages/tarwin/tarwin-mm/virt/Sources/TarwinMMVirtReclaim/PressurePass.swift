@@ -75,11 +75,13 @@ public func virtReclaimAvailability(
 /// pass-local state: a cursor names one backing's transfer, so reuse across
 /// mechanisms is impossible by construction and nothing survives the pass.
 ///
-/// `purgePool` is the compressed-pool segment volatile discard retires
-/// compressed backing through, exactly as the unjoined purge batch requires;
-/// compression and swap victim selection remain pool-wide through
-/// `withPoolSegment`. `backingScratch` is caller-pinned per-page backing
-/// snapshot storage for the largest volatile object the pass may select.
+/// `purgePool` remains the primary legacy compressed-pool segment. Volatile
+/// discard starts there for exact one-segment compatibility, while an
+/// optional compressed-pool population routes every block to the segment
+/// identity that issued it; compression and swap victim selection remain
+/// pool-wide through `withPoolSegment`. `backingScratch` is caller-pinned
+/// per-page backing snapshot storage for the largest volatile object the
+/// pass may select.
 ///
 /// The pass runs entirely inside the caller's memory-owner serialization.
 /// No step sleeps, allocates or re-enters the pass.
@@ -109,6 +111,7 @@ private func executeVirtPressurePassCore<H: MatchTable>(
   swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
   extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
   swapPublisher: SwapSlotPublisher? = nil,
+  compressedPools population: CompressedPoolReferences? = nil,
   measureFreePages: () -> UInt64
 ) -> ReclaimPassReport {
   var revocationCursor = VirtTranslationRevocationCursor()
@@ -140,7 +143,7 @@ private func executeVirtPressurePassCore<H: MatchTable>(
               unpinFilePage: unpinFilePage,
               backingScratch: backingScratch,
               director: director, revocationCursor: &revocationCursor,
-              invalidate: invalidate)
+              invalidate: invalidate, compressedPools: population)
             return virtVolatilePurgeStepResult(batch, ask: pages)
           case .evictCleanFile:
             let batch = executeVirtCleanFileEvictionBatch(
@@ -262,6 +265,7 @@ public func executeVirtPressurePass<H: MatchTable>(
   swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
   extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
   swapPublisher: SwapSlotPublisher? = nil,
+  compressedPools population: CompressedPoolReferences? = nil,
   measureFreePages: () -> UInt64
 ) -> ReclaimPassReport {
   unsafe executeVirtPressurePassCore(
@@ -276,7 +280,7 @@ public func executeVirtPressurePass<H: MatchTable>(
     invalidate: invalidate,
     consumeAgingEpoch: { _ in },
     swapFileGovernor: swapFileGovernor, extendSwapFile: extendSwapFile,
-    swapPublisher: swapPublisher,
+    swapPublisher: swapPublisher, compressedPools: population,
     measureFreePages: measureFreePages)
 }
 
@@ -395,6 +399,7 @@ public func executeVirtPressureMaintenancePass<H: MatchTable>(
   swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
   extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
   swapPublisher: SwapSlotPublisher? = nil,
+  compressedPools population: CompressedPoolReferences? = nil,
   measureFreePages: () -> UInt64
 ) -> VirtPressureMaintenanceReport {
   // Work on local copies of the state's two halves while their non-escaping
@@ -421,7 +426,7 @@ public func executeVirtPressureMaintenancePass<H: MatchTable>(
       sharedAging = aging
     },
     swapFileGovernor: swapFileGovernor, extendSwapFile: extendSwapFile,
-    swapPublisher: swapPublisher,
+    swapPublisher: swapPublisher, compressedPools: population,
     measureFreePages: measureFreePages)
 
   let recompression = unsafe executeVirtRecompressionMaintenanceWithAging(

@@ -370,7 +370,8 @@ public func executeVirtVolatilePurgeBatch(
   backingScratch: UnsafeMutableBufferPointer<MemoryBackingIdentity?>,
   director: borrowing VirtFaultDirector,
   revocationCursor: inout VirtTranslationRevocationCursor,
-  invalidate: (VirtShareEntry) -> Bool
+  invalidate: (VirtShareEntry) -> Bool,
+  compressedPools population: CompressedPoolReferences? = nil
 ) -> VirtVolatilePurgeBatchReport {
   var report = VirtVolatilePurgeBatchReport()
   let indexedObjects = UInt64(space.volatileReclaimCandidateCount())
@@ -452,7 +453,7 @@ public func executeVirtVolatilePurgeBatch(
 
     let discarded = space.discardVolatile(
       candidate, compressedPool: &pool, swapLedger: &ledger,
-      unpinFilePage: unpinFilePage)
+      unpinFilePage: unpinFilePage, compressedPools: population)
 
     var finishRefused = false
     for page in 0..<info.pages {
@@ -503,6 +504,17 @@ public func executeVirtVolatilePurgeBatch(
         || report.objectsBlocked != 0 || report.oversizedObjects != 0))
   _ = noteCompressedSegmentAccounting(
     directory: &directory, segmentIndex: poolSegment, segment: pool)
+  if let population {
+    let primaryIdentity = pool.identity
+    for index in population.indices {
+      guard let reference = population.reference(index) else { continue }
+      let segment = unsafe reference.segment  // Invariant: population wiring pins this segment for the composition lifetime.
+      guard unsafe segment.pointee.identity != primaryIdentity else { continue }  // Invariant: population records name caller-pinned segment storage for the batch.
+      _ = unsafe noteCompressedSegmentAccounting(
+        directory: &directory, segmentIndex: reference.directoryIndex,
+        segment: segment.pointee)  // Invariant: same caller-pinned segment lifetime; accounting reads its maintained totals.
+    }
+  }
   return report
 }
 

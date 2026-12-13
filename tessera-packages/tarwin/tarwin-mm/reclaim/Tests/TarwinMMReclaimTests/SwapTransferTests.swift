@@ -106,9 +106,11 @@ private func makeSwapFrame() -> ReclaimTestBytes {
             #expect(restored.data == frame.data)
             // Reading did not retire the only copy; successful installation's
             // second half does.
-            #expect(ledger.metadata(publication.slot) != nil)
+            let observedNoncopyable109 = ledger.metadata(publication.slot) != nil
+            #expect(observedNoncopyable109)
             #expect(releaseSwapSlotAfterRestore(ledger: &ledger, slot: publication.slot))
-            #expect(ledger.metadata(publication.slot) == nil)
+            let observedNoncopyable111 = ledger.metadata(publication.slot) == nil
+            #expect(observedNoncopyable111)
 
             // Reuse the same single slot for a frame with the same extent.
             // The stale publication evidence must still not be able to retire
@@ -132,9 +134,11 @@ private func makeSwapFrame() -> ReclaimTestBytes {
             #expect(second.slot == publication.slot)
             #expect(second.compressedBytes == publication.compressedBytes)
             #expect(abandonSwapPublication(ledger: &ledger, publication: publication) == false)
-            #expect(ledger.metadata(second.slot) != nil)
+            let observedNoncopyable135 = ledger.metadata(second.slot) != nil
+            #expect(observedNoncopyable135)
             #expect(abandonSwapPublication(ledger: &ledger, publication: second))
-            #expect(ledger.metadata(second.slot) == nil)
+            let observedNoncopyable137 = ledger.metadata(second.slot) == nil
+            #expect(observedNoncopyable137)
           }
         }
       }
@@ -198,7 +202,8 @@ private func makeSwapFrame() -> ReclaimTestBytes {
             }
             #expect(outcomeAfterTamper == .unreadableOrTampered)
             #expect(restored.data.allSatisfy { $0 == 0xaa })
-            #expect(ledger.metadata(publication.slot) != nil)
+            let observedNoncopyable201 = ledger.metadata(publication.slot) != nil
+            #expect(observedNoncopyable201)
           }
         }
       }
@@ -274,7 +279,8 @@ private func makeSwapFrame() -> ReclaimTestBytes {
             #expect(commits == [publication])
             #expect(commitCounts == [publication.compressedBytes])
             #expect(stagingTails == [0xcc])
-            #expect(ledger.activeSlotCount() == 1)
+            let observedNoncopyable277 = ledger.activeSlotCount() == 1
+            #expect(observedNoncopyable277)
 
             // The durable extent receives ciphertext, not the compressed
             // plaintext still visible in the memory owner's scratch.
@@ -336,8 +342,10 @@ private func makeSwapFrame() -> ReclaimTestBytes {
         }
         #expect(outcome == nil)
         #expect(commitCalls == 0)
-        #expect(ledger.activeSlotCount() == 0)
-        #expect(ledger.metadata(0) == nil)
+        let observedNoncopyable339 = ledger.activeSlotCount() == 0
+        #expect(observedNoncopyable339)
+        let observedNoncopyable340 = ledger.metadata(0) == nil
+        #expect(observedNoncopyable340)
       }
     }
   }
@@ -406,10 +414,12 @@ private func makeSwapFrame() -> ReclaimTestBytes {
               Issue.record("retry publish")
               return
             }
-            #expect(ledger.activeSlotCount() == 1)
+            let observedNoncopyable409 = ledger.activeSlotCount() == 1
+            #expect(observedNoncopyable409)
             #expect(publication.slot == attempts[0].slot)
             #expect(publication.nonce != attempts[0].nonce)
-            #expect(ledger.metadata(publication.slot)?.compressedBytes == publication.compressedBytes)
+            let observedNoncopyable412 = ledger.metadata(publication.slot)?.compressedBytes == publication.compressedBytes
+            #expect(observedNoncopyable412)
 
             var readScratch = [UInt8](repeating: 0, count: publication.compressedBytes)
             var restored = reclaimTestBuffer(4096)

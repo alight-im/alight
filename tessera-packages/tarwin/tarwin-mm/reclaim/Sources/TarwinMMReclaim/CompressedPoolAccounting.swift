@@ -24,7 +24,10 @@ import TarwinMM
 ///
 /// The adapter performs no allocation and no scan. It is one identity check
 /// and one absolute `noteStored` update, so it satisfies the provider edge's
-/// bounded serialized callback contract.
+/// bounded serialized callback contract. It is exact only for the legacy
+/// one-segment composition: a multi-segment pool must use the population
+/// overload below, or every nonprimary segment's publication is ignored as
+/// unknown identity evidence.
 public func compressedPoolDirectoryAccounting(
   directory: UnsafeMutablePointer<CompressedPoolDirectory>,
   directorySegment: Int,
@@ -36,5 +39,29 @@ public func compressedPoolDirectoryAccounting(
     else { return }
     unsafe directory.pointee.noteStored(  // Invariant: directory is the pinned compressed-pool directory, alive for the pool lifetime; noteStored writes its own accounting words.
       directorySegment, liveBytes: UInt32(liveBytes), pageCount: UInt32(liveBlocks))
+  }
+}
+
+/// Return the provider-accounting edge for a multi-segment compressed pool.
+/// The population is the same fixed ownership table backing operations use:
+/// each published stable identity resolves to exactly one directory index,
+/// and unknown identities are ignored rather than being allowed to corrupt
+/// whichever record happened to be first. The callback scans only the fixed
+/// segment population and writes one absolute record; it never scans blocks,
+/// objects or memory history.
+///
+/// `directory` and every record in `population` must remain pinned and
+/// serialized with the memory owner for every use of the returned closure,
+/// exactly as the provider and directory contracts require.
+public func compressedPoolDirectoryAccounting(
+  directory: UnsafeMutablePointer<CompressedPoolDirectory>,
+  population: CompressedPoolReferences
+) -> CompressedPoolAccounting {
+  { segment, liveBytes, liveBlocks in
+    guard liveBytes <= UInt64(UInt32.max), liveBlocks <= UInt64(UInt32.max),
+      let reference = population.reference(forIdentity: segment)
+    else { return }
+    unsafe directory.pointee.noteStored(  // Invariant: directory is the pinned compressed-pool directory, alive for the pool lifetime; noteStored writes its own accounting words.
+      reference.directoryIndex, liveBytes: UInt32(liveBytes), pageCount: UInt32(liveBlocks))
   }
 }

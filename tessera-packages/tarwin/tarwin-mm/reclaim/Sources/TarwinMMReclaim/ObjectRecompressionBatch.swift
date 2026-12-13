@@ -47,7 +47,11 @@ public struct ObjectRecompressionBatchReport: Equatable, Sendable {
 /// Recompression is maintenance rather than use. tarwin-mm's conversion
 /// carries the source block's age to the replacement, so a batch cannot make
 /// long-unused memory hot merely by shrinking it, and the swap ordering that
-/// later reads the age index remains honest.
+/// later reads the age index remains honest. When the fixed compressed-pool
+/// population is present, candidate selection is globally coldest-first
+/// across that population and conversion runs in the exact segment identity
+/// that issued each block; the supplied pool remains the primary and the
+/// producer for legacy one-segment wiring, never a substitute owner.
 // Invariant: scratch is the caller's pinned storage for this pass. tarwin-mm
 // slices it to the exact tagged or untagged logical frame of each conversion;
 // reuse begins only after that conversion has either retargeted its object
@@ -59,22 +63,47 @@ public func executeObjectRecompressionBatch<H: MatchTable>(
   blocks: UInt32,
   scratch: UnsafeMutableBufferPointer<UInt8>,
   table: inout H,
-  workspace: inout ZstdWorkspace
+  workspace: inout ZstdWorkspace,
+  compressedPools population: CompressedPoolReferences? = nil
 ) -> ObjectRecompressionBatchReport {
   var report = ObjectRecompressionBatchReport()
   let limit = blocks < recompressionExecutionLimit() ? blocks : recompressionExecutionLimit()
   while report.attempted < limit {
-    guard let candidate = space.zstdRecompressionCandidate(
-      pool: pool, coldThreshold: coldThreshold)
-    else {
+    let candidate: (handle: MemoryObjectHandle, page: Int)?
+    if let population {
+      candidate = space.zstdRecompressionCandidateAcrossPool(
+        pool: pool, compressedPools: population, coldThreshold: coldThreshold)
+    } else {
+      candidate = space.zstdRecompressionCandidate(
+        pool: pool, coldThreshold: coldThreshold)
+    }
+    guard let candidate else {
       report.exhaustedCandidates = true
       break
     }
     report.attempted += 1
-    if unsafe space.recompressCompressedPage(
-      candidate.handle, page: candidate.page, pool: &pool, scratch: scratch,
-      table: &table, workspace: &workspace)
+    guard let backing = space.backingIdentity(of: candidate.handle, page: candidate.page),
+      backing.storage == .compressedBlock,
+      let compressed = backing.compressed
+    else {
+      report.failed += 1
+      break
+    }
+    let converted: Bool
+    if compressed.segmentIdentity == pool.identity {
+      converted = unsafe space.recompressCompressedPage(
+        candidate.handle, page: candidate.page, pool: &pool, scratch: scratch,
+        table: &table, workspace: &workspace)
+    } else if let population,
+      let segment = unsafe population.pool(forIdentity: compressed.segmentIdentity)
     {
+      converted = unsafe space.recompressCompressedPage(
+        candidate.handle, page: candidate.page, pool: &segment.pointee,
+        scratch: scratch, table: &table, workspace: &workspace)  // Invariant: population lookup returns composition-pinned segment storage valid for this serialized conversion.
+    } else {
+      converted = false
+    }
+    if converted {
       report.recompressed += 1
     } else {
       report.failed += 1

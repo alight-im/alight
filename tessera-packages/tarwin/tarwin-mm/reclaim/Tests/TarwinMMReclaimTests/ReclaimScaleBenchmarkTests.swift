@@ -685,6 +685,163 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
     return Double(best)
   }
 
+  /// Populate unrelated resident memory, then purge one volatile object whose
+  /// compressed backing belongs to the second segment of a two-segment pool.
+  /// Setup is outside the timed region. Exact segment routing must cost only
+  /// the fixed pool population and the victim object, never unrelated object
+  /// history.
+  private func measureRoutedVolatilePurgeBatch(nonvolatilePopulation: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      let objectCount = nonvolatilePopulation + 1
+      var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
+      var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: objectCount)
+      var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: objectCount + 1)
+      var memoryIndex = MemoryObjectSpaceIndex()
+      let backingMemory = UnsafeMutableRawPointer.allocate(
+        byteCount: (objectCount + 1) * 4096, alignment: 4096)
+      defer { backingMemory.deallocate() }
+      var elapsed: UInt64?
+      var discardedPages: UInt64 = 0
+      objectSlots.withUnsafeMutableBufferPointer { objects in
+        entrySlots.withUnsafeMutableBufferPointer { entries in
+          pageSlots.withUnsafeMutableBufferPointer { pages in
+            let bytes = UnsafeMutableRawBufferPointer(
+              start: backingMemory, count: (objectCount + 1) * 4096)
+            guard let space = MemoryObjectSpace(
+              objects: objects, entries: entries, pages: pages, bytes: bytes,
+              index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+            else {
+              XCTFail("object space")
+              return
+            }
+            for index in 0..<nonvolatilePopulation {
+              guard let object = space.create(kind: .anonymous, pages: 1)
+              else {
+                XCTFail("nonvolatile object creation")
+                return
+              }
+              var byte = UInt8(index & 0xff)
+              guard withUnsafeBytes(of: &byte, { space.write(object, offset: 0, from: $0) })
+              else {
+                XCTFail("nonvolatile object write")
+                return
+              }
+            }
+            guard let victim = space.create(kind: .anonymous, pages: 1)
+            else {
+              XCTFail("volatile object creation")
+              return
+            }
+            var victimByte = UInt8(0x5c)
+            guard withUnsafeBytes(of: &victimByte, { space.write(victim, offset: 0, from: $0) }),
+              space.markPurgeable(victim, volatile: true) == true
+            else {
+              XCTFail("volatile object setup")
+              return
+            }
+
+            var primaryBytes = [UInt8](repeating: 0, count: 4096)
+            var secondaryBytes = [UInt8](repeating: 0, count: 4096)
+            var primarySlots = [CompressedSlot](repeating: CompressedSlot(), count: 4)
+            var secondarySlots = [CompressedSlot](repeating: CompressedSlot(), count: 4)
+            var directorySlots = [SegmentRecord](repeating: SegmentRecord(), count: 2)
+            var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 2)
+            primaryBytes.withUnsafeMutableBufferPointer { primaryStorage in
+              secondaryBytes.withUnsafeMutableBufferPointer { secondaryStorage in
+                primarySlots.withUnsafeMutableBufferPointer { primarySlotBuffer in
+                  secondarySlots.withUnsafeMutableBufferPointer { secondarySlotBuffer in
+                    directorySlots.withUnsafeMutableBufferPointer { directoryBuffer in
+                      swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+                        let primaryPointer = UnsafeMutablePointer<CompressedSegment>.allocate(capacity: 1)
+                        let secondaryPointer = UnsafeMutablePointer<CompressedSegment>.allocate(capacity: 1)
+                        guard let primaryValue = CompressedSegment(
+                          identity: 10_100 + UInt64(nonvolatilePopulation),
+                          storage: primaryStorage, slots: primarySlotBuffer),
+                          let secondaryValue = CompressedSegment(
+                            identity: 20_200 + UInt64(nonvolatilePopulation),
+                            storage: secondaryStorage, slots: secondarySlotBuffer)
+                        else {
+                          primaryPointer.deallocate()
+                          secondaryPointer.deallocate()
+                          XCTFail("compressed pool segments")
+                          return
+                        }
+                        primaryPointer.initialize(to: primaryValue)
+                        secondaryPointer.initialize(to: secondaryValue)
+                        defer {
+                          primaryPointer.deinitialize(count: 1)
+                          secondaryPointer.deinitialize(count: 1)
+                          primaryPointer.deallocate()
+                          secondaryPointer.deallocate()
+                        }
+                        var directory = CompressedPoolDirectory(records: directoryBuffer)
+                        guard let primaryIndex = directory.register(capacity: 4096),
+                          let secondaryIndex = directory.register(capacity: 4096)
+                        else {
+                          XCTFail("pool registration")
+                          return
+                        }
+                        var scratchArray = [UInt8](repeating: 0, count: 4096)
+                        var table = ReclaimTestTable()
+                        let victimCompressed = scratchArray.withUnsafeMutableBufferPointer { scratch in
+                          space.compressPage(
+                            victim, page: 0, tagged: false, scratch: scratch,
+                            pool: &secondaryPointer.pointee, table: &table)
+                        }
+                        guard victimCompressed else {
+                          XCTFail("secondary-segment compression")
+                          return
+                        }
+                        var references = [
+                          CompressedPoolReference(
+                            directoryIndex: primaryIndex, segment: primaryPointer),
+                          CompressedPoolReference(
+                            directoryIndex: secondaryIndex, segment: secondaryPointer),
+                        ]
+                        references.withUnsafeMutableBufferPointer { referenceBuffer in
+                          guard let population = CompressedPoolReferences(
+                            references: referenceBuffer)
+                          else {
+                            XCTFail("pool population")
+                            return
+                          }
+                          var ledger = SwapLedger(slots: swapSlotBuffer)
+                          let start = Self.nanoseconds()
+                          let report = executeVolatilePurgeBatch(
+                            space: space, pages: 1, pool: &primaryPointer.pointee,
+                            poolSegment: primaryIndex,
+                            directory: &directory, ledger: &ledger,
+                            compressedPools: population, unpinFilePage: nil
+                          ) { _, _ in true }
+                          elapsed = Self.nanoseconds() - start
+                          discardedPages = report.pagesDiscarded
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      guard let elapsed, discardedPages == 1 else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testRoutedVolatilePurgeCostDoesNotGrowWithUnrelatedNonvolatileMemory() {
+    _ = measureRoutedVolatilePurgeBatch(nonvolatilePopulation: 100)
+    let small = measureRoutedVolatilePurgeBatch(nonvolatilePopulation: 100)
+    let large = measureRoutedVolatilePurgeBatch(nonvolatilePopulation: 400)
+    print(
+      "routed volatile purge batch: \(small) ns beside 100 nonvolatile objects, "
+        + "\(large) ns beside 400")
+    XCTAssertLessThan(large, small * 6)
+  }
+
   func testVolatilePurgeBatchCostDoesNotGrowWithUnrelatedNonvolatileMemory() {
     _ = measureVolatilePurgeBatch(nonvolatilePopulation: 100)
     let small = measureVolatilePurgeBatch(nonvolatilePopulation: 100)
@@ -1634,5 +1791,147 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
         + "\(large) ns beside 1024")
     XCTAssertLessThan(large, small * 6)
   }
+
+
+  /// Measure the same bounded owner-aware batch when ownership spans two
+  /// fixed compressed-pool segments. Population, compression and aging are
+  /// outside the timed region. The measured join may scan the fixed segment
+  /// population, but never the number of unrelated compressed owners beside
+  /// the 32 conversions it performs.
+  private func measureRoutedObjectRecompressionBatch(population: Int, shards: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: population)
+      var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: population)
+      var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+      var memoryIndex = MemoryObjectSpaceIndex()
+      let backingMemory = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
+      defer { backingMemory.deallocate() }
+      var elapsed: UInt64?
+      var converted: UInt32 = 0
+      objectSlots.withUnsafeMutableBufferPointer { objects in
+        entrySlots.withUnsafeMutableBufferPointer { entries in
+          pageSlots.withUnsafeMutableBufferPointer { pages in
+            let bytes = UnsafeMutableRawBufferPointer(start: backingMemory, count: 4 * 4096)
+            guard let space = MemoryObjectSpace(
+              objects: objects, entries: entries, pages: pages, bytes: bytes,
+              index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+            else { XCTFail("object space"); return }
+            var primaryStorageArray = [UInt8](repeating: 0, count: shards * 4096)
+            var secondaryStorageArray = [UInt8](repeating: 0, count: shards * 4096)
+            var primarySlotArray = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+            var secondarySlotArray = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+            var primaryShardArray = [CompressedSegmentShard](
+              repeating: CompressedSegmentShard(), count: shards)
+            var secondaryShardArray = [CompressedSegmentShard](
+              repeating: CompressedSegmentShard(), count: shards)
+            var primaryPositionArray = [Int](repeating: 0, count: shards)
+            var secondaryPositionArray = [Int](repeating: 0, count: shards)
+            let primaryPointer = UnsafeMutablePointer<CompressedSegment>.allocate(capacity: 1)
+            let secondaryPointer = UnsafeMutablePointer<CompressedSegment>.allocate(capacity: 1)
+            var primaryInitialized = false
+            var secondaryInitialized = false
+            defer {
+              if primaryInitialized { primaryPointer.deinitialize(count: 1) }
+              if secondaryInitialized { secondaryPointer.deinitialize(count: 1) }
+              primaryPointer.deallocate()
+              secondaryPointer.deallocate()
+            }
+            primaryStorageArray.withUnsafeMutableBufferPointer { primaryStorage in
+              secondaryStorageArray.withUnsafeMutableBufferPointer { secondaryStorage in
+                primarySlotArray.withUnsafeMutableBufferPointer { primarySlots in
+                  secondarySlotArray.withUnsafeMutableBufferPointer { secondarySlots in
+                    primaryShardArray.withUnsafeMutableBufferPointer { primaryShards in
+                      secondaryShardArray.withUnsafeMutableBufferPointer { secondaryShards in
+                        primaryPositionArray.withUnsafeMutableBufferPointer { primaryPositions in
+                          secondaryPositionArray.withUnsafeMutableBufferPointer { secondaryPositions in
+                            guard let primaryValue = CompressedSegment(
+                              identity: 11300, storage: primaryStorage, slots: primarySlots,
+                              shards: primaryShards, shardPositions: primaryPositions),
+                              let secondaryValue = CompressedSegment(
+                                identity: 11301, storage: secondaryStorage, slots: secondarySlots,
+                                shards: secondaryShards, shardPositions: secondaryPositions)
+                            else { XCTFail("segments"); return }
+                    primaryPointer.initialize(to: primaryValue)
+                    primaryInitialized = true
+                    secondaryPointer.initialize(to: secondaryValue)
+                    secondaryInitialized = true
+                    var referenceArray = [
+                      CompressedPoolReference(directoryIndex: 0, segment: primaryPointer),
+                      CompressedPoolReference(directoryIndex: 1, segment: secondaryPointer),
+                    ]
+                    referenceArray.withUnsafeMutableBufferPointer { references in
+                      guard let populationReferences = CompressedPoolReferences(references: references)
+                      else { XCTFail("population"); return }
+                      var table = ReclaimTestTable()
+                      var scratchArray = [UInt8](repeating: 0, count: 4096)
+                      let populated = scratchArray.withUnsafeMutableBufferPointer { scratch -> Bool in
+                        for index in 0..<population {
+                          guard let object = space.create(kind: .anonymous, pages: 1)
+                          else { XCTFail("object creation"); return false }
+                          var byte = UInt8(index & 0xff)
+                          let written = withUnsafeBytes(of: &byte) {
+                            space.write(object, offset: 0, from: $0)
+                          }
+                          guard written else { XCTFail("object write"); return false }
+                          let compressed: Bool
+                          if index & 1 == 0 {
+                            compressed = space.compressPage(
+                              object, page: 0, tagged: false, scratch: scratch,
+                              pool: &primaryPointer.pointee, table: &table)
+                          } else {
+                            compressed = space.compressPage(
+                              object, page: 0, tagged: false, scratch: scratch,
+                              pool: &secondaryPointer.pointee, table: &table)
+                          }
+                          guard compressed else { XCTFail("object compression"); return false }
+                        }
+                        return true
+                      }
+                      guard populated else { return }
+                      for _ in 0..<6 {
+                        primaryPointer.pointee.ageCompressedBlocks()
+                        secondaryPointer.pointee.ageCompressedBlocks()
+                      }
+                      var workspace = ZstdWorkspace()
+                      scratchArray.withUnsafeMutableBufferPointer { scratch in
+                        let start = Self.nanoseconds()
+                        let report = executeObjectRecompressionBatch(
+                          space: space, pool: &primaryPointer.pointee,
+                          coldThreshold: machineColdnessThresholds().coldest,
+                          blocks: recompressionExecutionLimit(), scratch: scratch,
+                          table: &table, workspace: &workspace,
+                          compressedPools: populationReferences)
+                        elapsed = Self.nanoseconds() - start
+                        converted = report.recompressed
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+            }
+          }
+        }
+      }
+      guard let elapsed, converted == recompressionExecutionLimit() else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testRoutedOwnerAwareRecompressionBatchCostDoesNotGrowWithUnrelatedCompressedMemory() {
+    _ = measureRoutedObjectRecompressionBatch(population: 100, shards: 4)
+    let small = measureRoutedObjectRecompressionBatch(population: 100, shards: 4)
+    let large = measureRoutedObjectRecompressionBatch(population: 400, shards: 16)
+    print(
+      "routed owner-aware recompression batch of 32: \(small) ns beside 100 compressed pages, "
+        + "\(large) ns beside 400")
+    XCTAssertLessThan(large, small * 6)
+  }
+
 
 }

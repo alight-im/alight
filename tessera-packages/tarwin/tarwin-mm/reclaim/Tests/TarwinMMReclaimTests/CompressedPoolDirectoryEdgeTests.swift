@@ -21,7 +21,8 @@ private func edgeThresholds() -> ColdnessThresholds {
 @Test func overflowStoreIsTheFullestFreeActiveSegment() {
   withEdgeDirectory(4) { directory in
     // No segment at all: no overflow store.
-    #expect(directory.pickOverflowStoreSegment() == nil)
+    let observedDirectory24 = directory.pickOverflowStoreSegment() == nil
+    #expect(observedDirectory24)
     guard let a = directory.register(capacity: 4096),
       let b = directory.register(capacity: 4096),
       let c = directory.register(capacity: 8192)
@@ -30,15 +31,18 @@ private func edgeThresholds() -> ColdnessThresholds {
     directory.noteStored(b, liveBytes: 2048, pageCount: 2)
     directory.noteStored(c, liveBytes: 1024, pageCount: 1)
     // c has 7 KiB free against a's 3 KiB and b's 2 KiB.
-    #expect(directory.pickOverflowStoreSegment() == c)
+    let observedDirectory33 = directory.pickOverflowStoreSegment() == c
+    #expect(observedDirectory33)
     // Equal free space ties toward the lowest index.
     directory.noteStored(c, liveBytes: 4096 + 1024, pageCount: 5)
-    #expect(directory.pickOverflowStoreSegment() == a)
+    let observedDirectory36 = directory.pickOverflowStoreSegment() == a
+    #expect(observedDirectory36)
     // A completely full active segment is no overflow candidate at all.
     directory.noteStored(a, liveBytes: 4096, pageCount: 8)
     directory.noteStored(b, liveBytes: 4096, pageCount: 8)
     directory.noteStored(c, liveBytes: 8192, pageCount: 9)
-    #expect(directory.pickOverflowStoreSegment() == nil)
+    let observedDirectory41 = directory.pickOverflowStoreSegment() == nil
+    #expect(observedDirectory41)
     // Sealed segments are out of the store rotation, however much room
     // they report: sealing is exactly the removal of a segment from store
     // placement, and the overflow path is a store placement.
@@ -46,8 +50,10 @@ private func edgeThresholds() -> ColdnessThresholds {
     #expect(d != nil)
     if let d {
       directory.noteStored(b, liveBytes: 0, pageCount: 0)
-      #expect(directory.seal(b))
-      #expect(directory.pickOverflowStoreSegment() == d)
+      let observedDirectory49 = directory.seal(b)
+      #expect(observedDirectory49)
+      let observedDirectory50 = directory.pickOverflowStoreSegment() == d
+      #expect(observedDirectory50)
     }
   }
 }
@@ -64,35 +70,45 @@ private func edgeThresholds() -> ColdnessThresholds {
     let thresholds = edgeThresholds()
     // Empty pool records are never victims even though a fresh record's
     // zero age would satisfy the candidate predicate.
-    #expect(directory.pickRecompressionVictim(thresholds: thresholds) == nil)
+    let observedDirectory67 = directory.pickRecompressionVictim(thresholds: thresholds) == nil
+    #expect(observedDirectory67)
     for segment in [a, b, c] {
       directory.noteStored(segment, liveBytes: 512, pageCount: 1)
     }
     directory.noteColdestLZ4Age(a, age: 10)
     directory.noteColdestLZ4Age(b, age: 2)
     directory.noteColdestLZ4Age(c, age: 1)
-    #expect(directory.pickRecompressionVictim(thresholds: thresholds) == c)
+    let observedDirectory74 = directory.pickRecompressionVictim(thresholds: thresholds) == c
+    #expect(observedDirectory74)
     // Exactly at the coldest threshold is still a candidate; one above is
     // not, so the threshold is an inclusive boundary.
     directory.noteColdestLZ4Age(c, age: 3)
-    #expect(directory.pickRecompressionVictim(thresholds: thresholds) == b)
+    let observedDirectory78 = directory.pickRecompressionVictim(thresholds: thresholds) == b
+    #expect(observedDirectory78)
     directory.noteColdestLZ4Age(b, age: 4)
-    #expect(directory.pickRecompressionVictim(thresholds: thresholds) == c)
+    let observedDirectory80 = directory.pickRecompressionVictim(thresholds: thresholds) == c
+    #expect(observedDirectory80)
     directory.noteColdestLZ4Age(c, age: 4)
-    #expect(directory.pickRecompressionVictim(thresholds: thresholds) == nil)
+    let observedDirectory82 = directory.pickRecompressionVictim(thresholds: thresholds) == nil
+    #expect(observedDirectory82)
     // Equal coldest ages tie toward the lowest index.
     directory.noteColdestLZ4Age(a, age: 2)
     directory.noteColdestLZ4Age(b, age: 2)
     directory.noteColdestLZ4Age(c, age: 2)
-    #expect(directory.pickRecompressionVictim(thresholds: thresholds) == a)
+    let observedDirectory87 = directory.pickRecompressionVictim(thresholds: thresholds) == a
+    #expect(observedDirectory87)
     // A segment being compacted or already swapped is never a
     // recompression victim, even when it is the coldest.
     directory.noteColdestLZ4Age(a, age: 0)
-    #expect(directory.beginCompaction(a, epoch: 7))
-    #expect(directory.pickRecompressionVictim(thresholds: thresholds) == b)
+    let observedDirectory91 = directory.beginCompaction(a, epoch: 7)
+    #expect(observedDirectory91)
+    let observedDirectory92 = directory.pickRecompressionVictim(thresholds: thresholds) == b
+    #expect(observedDirectory92)
     directory.noteColdestLZ4Age(b, age: 0)
-    #expect(directory.noteSwapped(b))
-    #expect(directory.pickRecompressionVictim(thresholds: thresholds) == c)
+    let observedDirectory94 = directory.noteSwapped(b)
+    #expect(observedDirectory94)
+    let observedDirectory95 = directory.pickRecompressionVictim(thresholds: thresholds) == c
+    #expect(observedDirectory95)
   }
 }
 
@@ -107,36 +123,53 @@ private func edgeThresholds() -> ColdnessThresholds {
     directory.noteStored(a, liveBytes: 512, pageCount: 1)
     directory.noteStored(b, liveBytes: 512, pageCount: 1)
     // Out-of-range and free slots refuse every transition.
-    #expect(directory.beginCompaction(9, epoch: 1) == false)
-    #expect(directory.noteSwapped(9) == false)
-    #expect(directory.seal(9) == false)
+    let observedDirectory110 = directory.beginCompaction(9, epoch: 1) == false
+    #expect(observedDirectory110)
+    let observedDirectory111 = directory.noteSwapped(9) == false
+    #expect(observedDirectory111)
+    let observedDirectory112 = directory.seal(9) == false
+    #expect(observedDirectory112)
     // Active segments may compact; compacting ones may not compact again,
     // and a swapped segment may not compact either.
-    #expect(directory.beginCompaction(a, epoch: 5))
-    #expect(directory.record(a)?.state == .compacting)
-    #expect(directory.record(a)?.lastVictimEpoch == 5)
-    #expect(directory.beginCompaction(a, epoch: 6) == false)
+    let observedDirectory115 = directory.beginCompaction(a, epoch: 5)
+    #expect(observedDirectory115)
+    let observedDirectory116 = directory.record(a)?.state == .compacting
+    #expect(observedDirectory116)
+    let observedDirectory117 = directory.record(a)?.lastVictimEpoch == 5
+    #expect(observedDirectory117)
+    let observedDirectory118 = directory.beginCompaction(a, epoch: 6) == false
+    #expect(observedDirectory118)
     // Sealing is one-way out of the active rotation and idempotent only in
     // effect: the second seal reports false because the segment is no
     // longer active, so callers cannot mistake a no-op for a transition.
-    #expect(directory.seal(b))
-    #expect(directory.record(b)?.state == .sealed)
-    #expect(directory.seal(b) == false)
+    let observedDirectory122 = directory.seal(b)
+    #expect(observedDirectory122)
+    let observedDirectory123 = directory.record(b)?.state == .sealed
+    #expect(observedDirectory123)
+    let observedDirectory124 = directory.seal(b) == false
+    #expect(observedDirectory124)
     // A sealed segment may still compact or swap; the store rotation alone
     // is what sealing closes.
-    #expect(directory.beginCompaction(b, epoch: 6))
+    let observedDirectory127 = directory.beginCompaction(b, epoch: 6)
+    #expect(observedDirectory127)
     // noteSwapped refuses a compacting segment: its blocks are in motion,
     // so publishing it as swapped would orphan the migration.
-    #expect(directory.noteSwapped(b) == false)
+    let observedDirectory130 = directory.noteSwapped(b) == false
+    #expect(observedDirectory130)
     // And a sealed segment that is not being compacted swaps exactly.
     guard let c = directory.register(capacity: 4096) else { Issue.record(); return }
     directory.noteStored(c, liveBytes: 512, pageCount: 1)
-    #expect(directory.seal(c))
-    #expect(directory.noteSwapped(c))
-    #expect(directory.record(c)?.state == .swapped)
+    let observedDirectory134 = directory.seal(c)
+    #expect(observedDirectory134)
+    let observedDirectory135 = directory.noteSwapped(c)
+    #expect(observedDirectory135)
+    let observedDirectory136 = directory.record(c)?.state == .swapped
+    #expect(observedDirectory136)
     // Swapped is terminal for these transitions.
-    #expect(directory.noteSwapped(c) == false)
-    #expect(directory.beginCompaction(c, epoch: 8) == false)
+    let observedDirectory138 = directory.noteSwapped(c) == false
+    #expect(observedDirectory138)
+    let observedDirectory139 = directory.beginCompaction(c, epoch: 8) == false
+    #expect(observedDirectory139)
   }
 }
 
@@ -152,12 +185,15 @@ private func edgeThresholds() -> ColdnessThresholds {
     // index wins the first round.
     directory.noteStored(a, liveBytes: 500, pageCount: 1)
     directory.noteStored(b, liveBytes: 500, pageCount: 1)
-    #expect(directory.pickCompactionVictim() == a)
+    let observedDirectory155 = directory.pickCompactionVictim() == a
+    #expect(observedDirectory155)
     // Once `a` carries a newer victim epoch than `b`, the same utilization
     // picks `b` instead.
-    #expect(directory.beginCompaction(a, epoch: 4))
+    let observedDirectory158 = directory.beginCompaction(a, epoch: 4)
+    #expect(observedDirectory158)
     // `a` is compacting and excluded entirely; `b` is the only candidate.
-    #expect(directory.pickCompactionVictim() == b)
+    let observedDirectory160 = directory.pickCompactionVictim() == b
+    #expect(observedDirectory160)
   }
 }
 
@@ -172,10 +208,12 @@ private func edgeThresholds() -> ColdnessThresholds {
     // `a` is entirely empty, `b` nearly full; utilization alone would pick
     // `a`, but an empty segment has nothing to migrate.
     directory.noteStored(b, liveBytes: 4000, pageCount: 4)
-    #expect(directory.pickCompactionVictim() == b)
+    let observedDirectory175 = directory.pickCompactionVictim() == b
+    #expect(observedDirectory175)
     // With every segment empty there is no victim at all.
     directory.noteStored(b, liveBytes: 0, pageCount: 0)
-    #expect(directory.pickCompactionVictim() == nil)
+    let observedDirectory178 = directory.pickCompactionVictim() == nil
+    #expect(observedDirectory178)
     _ = a
   }
 }
@@ -197,16 +235,22 @@ private func edgeThresholds() -> ColdnessThresholds {
     directory.noteColdestAge(b, age: 4)
     directory.noteColdestAge(c, age: 1)
     // a and c reach the inclusive threshold; b does not.
-    #expect(directory.swappablePages(thresholds: thresholds) == 10)
+    let observedDirectory200 = directory.swappablePages(thresholds: thresholds) == 10
+    #expect(observedDirectory200)
     // A compacting segment's pages are excluded while its blocks move.
-    #expect(directory.beginCompaction(c, epoch: 2))
-    #expect(directory.swappablePages(thresholds: thresholds) == 3)
+    let observedDirectory202 = directory.beginCompaction(c, epoch: 2)
+    #expect(observedDirectory202)
+    let observedDirectory203 = directory.swappablePages(thresholds: thresholds) == 3
+    #expect(observedDirectory203)
     // Retiring the empty remainder of the pool changes nothing it does not
     // own; the estimate is over exactly the live candidate records.
     directory.noteStored(a, liveBytes: 0, pageCount: 0)
-    #expect(directory.swappablePages(thresholds: thresholds) == 0)
-    #expect(directory.retire(a))
-    #expect(directory.swappablePages(thresholds: thresholds) == 0)
+    let observedDirectory207 = directory.swappablePages(thresholds: thresholds) == 0
+    #expect(observedDirectory207)
+    let observedDirectory208 = directory.retire(a)
+    #expect(observedDirectory208)
+    let observedDirectory209 = directory.swappablePages(thresholds: thresholds) == 0
+    #expect(observedDirectory209)
     _ = b
   }
 }
@@ -224,14 +268,20 @@ private func edgeThresholds() -> ColdnessThresholds {
     directory.noteStored(7, liveBytes: 5000, pageCount: 9)
     // Slot 1 is still free; a report naming it must not move the totals.
     directory.noteStored(1, liveBytes: 5000, pageCount: 9)
-    #expect(directory.totalLiveBytes == 100)
-    #expect(directory.totalPages == 2)
-    #expect(directory.record(1) == nil)
+    let observedDirectory227 = directory.totalLiveBytes == 100
+    #expect(observedDirectory227)
+    let observedDirectory228 = directory.totalPages == 2
+    #expect(observedDirectory228)
+    let observedDirectory229 = directory.record(1) == nil
+    #expect(observedDirectory229)
     // Retiring a free or out-of-range slot is refused, and a live segment
     // with compressed pages still outstanding can never retire.
-    #expect(directory.retire(9) == false)
-    #expect(directory.retire(1) == false)
-    #expect(directory.retire(a) == false)
+    let observedDirectory232 = directory.retire(9) == false
+    #expect(observedDirectory232)
+    let observedDirectory233 = directory.retire(1) == false
+    #expect(observedDirectory233)
+    let observedDirectory234 = directory.retire(a) == false
+    #expect(observedDirectory234)
   }
 }
 
@@ -248,18 +298,25 @@ private func edgeThresholds() -> ColdnessThresholds {
     directory.noteStored(b, liveBytes: 512, pageCount: 2)
     directory.noteColdestAge(a, age: 1)
     directory.noteColdestAge(b, age: 2)
-    #expect(directory.pickSwapVictim(thresholds: thresholds) == a)
+    let observedDirectory251 = directory.pickSwapVictim(thresholds: thresholds) == a
+    #expect(observedDirectory251)
     // Sealing the coldest segment does not protect it from swap: nothing
     // new is stored there, but its cold blocks are exactly what section
     // 13.7 writes out.
-    #expect(directory.seal(a))
-    #expect(directory.pickSwapVictim(thresholds: thresholds) == a)
+    let observedDirectory255 = directory.seal(a)
+    #expect(observedDirectory255)
+    let observedDirectory256 = directory.pickSwapVictim(thresholds: thresholds) == a
+    #expect(observedDirectory256)
     // Once it is written out it is no longer a victim; the next coldest
     // candidate takes its place.
-    #expect(directory.noteSwapped(a))
-    #expect(directory.pickSwapVictim(thresholds: thresholds) == b)
+    let observedDirectory259 = directory.noteSwapped(a)
+    #expect(observedDirectory259)
+    let observedDirectory260 = directory.pickSwapVictim(thresholds: thresholds) == b
+    #expect(observedDirectory260)
     // And with b in motion there is no victim at all.
-    #expect(directory.beginCompaction(b, epoch: 3))
-    #expect(directory.pickSwapVictim(thresholds: thresholds) == nil)
+    let observedDirectory262 = directory.beginCompaction(b, epoch: 3)
+    #expect(observedDirectory262)
+    let observedDirectory263 = directory.pickSwapVictim(thresholds: thresholds) == nil
+    #expect(observedDirectory263)
   }
 }

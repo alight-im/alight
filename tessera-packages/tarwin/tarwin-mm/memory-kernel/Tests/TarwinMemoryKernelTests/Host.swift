@@ -524,6 +524,7 @@ final class Host: @unchecked Sendable {
     shares: Int = 64, mappingsPerSpace: Int = 16, threads: Int = 8, userWords: Int = 2048,
     tableFrames tableFrameCount: Int = 64, publishes: Bool = true,
     compressedSlots compressedSlotCount: Int = 4, compressedShards compressedShardCount: Int = 1,
+    compressedPoolSegments: Int = 1,
     compressedPoolAccounting: CompressedPoolAccounting? = nil, filePager: TestFilePager? = nil,
     dirtyTracking: Bool = false, twoMemoryNodes: Bool = false, deviceFrames: Int = 0,
     publishedSwapSlots: Int? = nil
@@ -641,6 +642,7 @@ final class Host: @unchecked Sendable {
         internalObjects: slab(MemoryComposition.InternalObject.self, objectCount),
         backingProviders: backingProviders(
           compressedSlots: compressedSlotCount, compressedShards: compressedShardCount,
+          compressedPoolSegments: compressedPoolSegments,
           compressedPoolAccounting: compressedPoolAccounting, filePager: filePager,
           dirtyTracking: dirtyTracking, publishedSwapSlots: publishedSwapSlots)))
     let translationRecords = slab(AddressTranslationRecord.self, processes)
@@ -679,14 +681,16 @@ final class Host: @unchecked Sendable {
   /// the production components over host memory.
   private func backingProviders(
     compressedSlots compressedSlotCount: Int, compressedShards compressedShardCount: Int,
-    compressedPoolAccounting: CompressedPoolAccounting?, filePager: TestFilePager?,
-    dirtyTracking: Bool, publishedSwapSlots: Int?
+    compressedPoolSegments: Int, compressedPoolAccounting: CompressedPoolAccounting?,
+    filePager: TestFilePager?, dirtyTracking: Bool, publishedSwapSlots: Int?
   ) -> MemoryBackingProviders {
     let page = Int(Host.pageSize)
     let swapPages = 4
-    let poolBytes = slab(UInt8.self, page * compressedShardCount)
+    precondition(compressedPoolSegments > 0, "compressed pool population must not be empty")
+    let bytesPerPoolSegment = page * compressedShardCount
+    let poolBytes = slab(UInt8.self, bytesPerPoolSegment * compressedPoolSegments)
     poolBytes.initialize(repeating: 0)
-    let compressedSlots = slab(CompressedSlot.self, compressedSlotCount)
+    let compressedSlots = slab(CompressedSlot.self, compressedSlotCount * compressedPoolSegments)
     compressedSlots.initialize(repeating: CompressedSlot())
     let swapSlots = slab(SwapSlot.self, swapPages)
     swapSlots.initialize(repeating: SwapSlot())
@@ -702,25 +706,64 @@ final class Host: @unchecked Sendable {
     nonceScratch.initialize(repeating: 0)
     let tableEntries = slab(UInt16.self, 4096)
     tableEntries.initialize(repeating: 0)
-    let pool = slab(CompressedSegment.self, 1)
-    if compressedShardCount == 1 {
-      pool.baseAddress!.initialize(
-        to: CompressedSegment(identity: 41, storage: poolBytes, slots: compressedSlots)!)
-    } else {
+    let pool = slab(CompressedSegment.self, compressedPoolSegments)
+    let shardCount = compressedShardCount * compressedPoolSegments
+    let shards = slab(CompressedSegmentShard.self, shardCount)
+    shards.initialize(repeating: CompressedSegmentShard())
+    let positions = slab(Int.self, shardCount)
+    positions.initialize(repeating: 0)
+    let victimPositions = slab(Int.self, shardCount)
+    victimPositions.initialize(repeating: 0)
+    let targetBucketCount = page + 1
+    let targetHeads = slab(Int.self, targetBucketCount * compressedPoolSegments)
+    targetHeads.initialize(repeating: -1)
+    if compressedShardCount != 1 {
       precondition(compressedSlotCount == compressedShardCount * 64)
-      let shards = slab(CompressedSegmentShard.self, compressedShardCount)
-      shards.initialize(repeating: CompressedSegmentShard())
-      let positions = slab(Int.self, compressedShardCount)
-      positions.initialize(repeating: 0)
-      let victimPositions = slab(Int.self, compressedShardCount)
-      victimPositions.initialize(repeating: 0)
-      let targetHeads = slab(Int.self, page + 1)
-      targetHeads.initialize(repeating: -1)
-      pool.baseAddress!.initialize(
-        to: CompressedSegment(
-          identity: 41, storage: poolBytes, slots: compressedSlots,
-          shards: shards, shardPositions: positions, victimPositions: victimPositions,
-          targetHeads: targetHeads)!)
+    }
+    for segmentIndex in 0..<compressedPoolSegments {
+      let storage = UnsafeMutableBufferPointer(
+        start: poolBytes.baseAddress! + segmentIndex * bytesPerPoolSegment,
+        count: bytesPerPoolSegment)
+      let slots = UnsafeMutableBufferPointer(
+        start: compressedSlots.baseAddress! + segmentIndex * compressedSlotCount,
+        count: compressedSlotCount)
+      if compressedShardCount == 1 {
+        pool.initializeElement(
+          at: segmentIndex,
+          to: CompressedSegment(
+            identity: 41 + UInt64(segmentIndex), storage: storage, slots: slots)!)
+      } else {
+        let shardSlice = UnsafeMutableBufferPointer(
+          start: shards.baseAddress! + segmentIndex * compressedShardCount,
+          count: compressedShardCount)
+        let positionSlice = UnsafeMutableBufferPointer(
+          start: positions.baseAddress! + segmentIndex * compressedShardCount,
+          count: compressedShardCount)
+        let victimPositionSlice = UnsafeMutableBufferPointer(
+          start: victimPositions.baseAddress! + segmentIndex * compressedShardCount,
+          count: compressedShardCount)
+        let targetSlice = UnsafeMutableBufferPointer(
+          start: targetHeads.baseAddress! + segmentIndex * targetBucketCount,
+          count: targetBucketCount)
+        pool.initializeElement(
+          at: segmentIndex,
+          to: CompressedSegment(
+            identity: 41 + UInt64(segmentIndex), storage: storage, slots: slots,
+            shards: shardSlice, shardPositions: positionSlice,
+            victimPositions: victimPositionSlice, targetHeads: targetSlice)!)
+      }
+    }
+    var compressedPopulation: CompressedPoolReferences? = nil
+    if compressedPoolSegments != 1 {
+      let references = slab(CompressedPoolReference.self, compressedPoolSegments)
+      for segmentIndex in 0..<compressedPoolSegments {
+        references.initializeElement(
+          at: segmentIndex,
+          to: CompressedPoolReference(
+            directoryIndex: segmentIndex, segment: pool.baseAddress! + segmentIndex))
+      }
+      compressedPopulation = CompressedPoolReferences(references: references)
+      precondition(compressedPopulation != nil, "host compressed pool population must validate")
     }
     let ledger = slab(SwapLedger.self, 1)
     ledger.baseAddress!.initialize(to: SwapLedger(slots: swapSlots, publishedSlots: publishedSwapSlots))
@@ -749,7 +792,7 @@ final class Host: @unchecked Sendable {
       matchTable: table.baseAddress!, zstdWorkspace: workspace.baseAddress!,
       pinFilePage: filePager?.pinPage, unpinFilePage: filePager?.unpinPage,
       upgradeFilePage: filePager?.upgradePage, writableTranslationsTrackDirty: dirtyTracking,
-      compressedPoolAccounting: compressedPoolAccounting)
+      compressedPoolAccounting: compressedPoolAccounting, compressedPools: compressedPopulation)
   }
 
   /// A page fault of a thread of `process`, as its trap handler takes it.

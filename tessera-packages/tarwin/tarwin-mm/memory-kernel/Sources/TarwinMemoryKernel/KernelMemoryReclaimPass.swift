@@ -20,12 +20,18 @@ import TarwinMMVirtReclaim
 /// backing providers require.
 ///
 /// `directory` is the compressed-pool directory the provider accounting edge
-/// (`compressedPoolDirectoryAccounting`) mirrors the pool's maintained totals
-/// into after every mutation; `poolSegment` is that segment's record index in
-/// the directory and `poolIdentity` its stable `CompressedSegment` identity.
-/// The kernel composition of this train owns one compressed pool segment, so
-/// the pool access closure admits exactly that segment and refuses any other
-/// index rather than aliasing foreign compressed storage.
+/// (`compressedPoolDirectoryAccounting`) mirrors every pool segment's
+/// maintained totals into after mutation; `poolSegment` is the primary
+/// segment's record index in the directory and `poolIdentity` its stable
+/// `CompressedSegment` identity. When backing providers carry a compressed
+/// pool population, the pool access closure resolves the directory's index
+/// through that fixed ownership table. Otherwise the legacy one-segment
+/// composition admits exactly `poolSegment` after checking `poolIdentity`
+/// and refuses any other index rather than aliasing foreign compressed
+/// storage. A multi-segment composition must use the population form of
+/// `compressedPoolDirectoryAccounting`; the single-identity adapter is exact
+/// only for the legacy one-segment composition and otherwise drops every
+/// nonprimary segment's absolute totals.
 ///
 /// `state` is the pass's own aging clock and maintenance continuation. It is
 /// pinned because epoch ownership and victim continuation span steps, and it
@@ -239,10 +245,18 @@ extension KernelMemorySpace {
         backingScratch: ownership.backingScratch,
         unpinFilePage: providers.unpinFilePage,
         withPoolSegment: { index, body in
-          // This composition owns exactly one compressed pool segment. The
-          // directory index and the pool identity are wired together at
-          // construction, so admitting any other index here would alias
-          // compressed storage the composition does not own.
+          // The directory's choice is only an index; ownership is the
+          // composition's pinned population table. Multi-segment wiring
+          // resolves that index to exactly the segment whose identity will
+          // issue and later validate the compressed blocks. Legacy wiring
+          // keeps the original single segment and rejects every other index
+          // rather than aliasing storage the composition does not own.
+          if let population = providers.compressedPools,
+            let segment = unsafe population.pool(atDirectoryIndex: index)
+          {
+            unsafe body(&segment.pointee)  // Invariant: population lookup returns composition-pinned segment storage alive for the serialized pass.
+            return true
+          }
           guard index == ownership.poolSegment,
             unsafe providers.compressedPool.pointee.identity == ownership.poolIdentity  // Invariant: the compressed pool is composition-pinned storage, alive for the kernel lifetime; the identity and body access its live words.
           else { return false }
@@ -280,6 +294,7 @@ extension KernelMemorySpace {
         swapFileGovernor: ownership.swapFileGovernor,
         extendSwapFile: ownership.extendSwapFile,
         swapPublisher: ownership.swapPublisher,
+        compressedPools: providers.compressedPools,
         measureFreePages: { compositionFreeOrdinaryPages() })
       // The pass executor mutates the pool and object space directly. Its
       // compression, purge and swap mechanisms cannot use the composition

@@ -1110,7 +1110,8 @@ public struct UserAddressSpace: ~Copyable {
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
     upgradeFilePage: FilePageUpgrade? = nil,
-    fileReadAhead: FileReadAheadContext? = nil
+    fileReadAhead: FileReadAheadContext? = nil,
+    compressedPools population: CompressedPoolReferences? = nil
   ) -> ObjectFaultResolution {
     guard space.pageSize == Int(pageSize),
       let info = lookup(address, write: write, execute: execute)
@@ -1123,7 +1124,8 @@ public struct UserAddressSpace: ~Copyable {
       ledger: &ledger, key: key, swapInput: swapInput,
       compressedScratch: compressedScratch, nonceScratch: nonceScratch,
       pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
-      upgradeFilePage: upgradeFilePage, fileReadAhead: fileReadAhead)
+      upgradeFilePage: upgradeFilePage, fileReadAhead: fileReadAhead,
+      compressedPools: population)
   }
 
   /// §13.2/§13.5 transparent large-page promotion decision for the faulting
