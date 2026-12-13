@@ -116,6 +116,212 @@ final class KernelProtectedPageTableTests: XCTestCase {
     XCTAssertEqual(port.refusedStores, 0)
   }
 
+  func testX64UserRootBranchValidationUsesExactProtectedTableSlot() throws {
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 2))
+    let (port, data) = (fixture.port, fixture.data)
+    port.run(cpu: 0) {
+      let table: UInt64 = 0x4000_0000
+      let userBranch = table | 7
+      let importedKernelBranch = table | 3
+      let pageTableRole: (UInt64, UInt64) -> PageRole? = { _, _ in .pageTable }
+
+      // Slot 3 is in the lower user half of a four-level root. Only the
+      // user-constructed P+RW+U branch may be published there; the imported
+      // kernel vocabulary would detach every user translation beneath it.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          3, value: userBranch, architecture: .x64, depthFromLeaf: 3, space: .user,
+          targetRole: pageTableRole),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          3, value: importedKernelBranch, architecture: .x64, depthFromLeaf: 3,
+          space: .user, targetRole: pageTableRole),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(3), userBranch)
+
+      // Slot 256 is the first imported upper-half slot. Only the kernel-half
+      // P+RW branch may be published there; the user-permissive form would
+      // make the kernel hierarchy user reachable.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          256, value: importedKernelBranch, architecture: .x64, depthFromLeaf: 3,
+          space: .user, targetRole: pageTableRole),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          256, value: userBranch, architecture: .x64, depthFromLeaf: 3, space: .user,
+          targetRole: pageTableRole),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(256), importedKernelBranch)
+
+      // The region offset is positional evidence modulo one architectural
+      // table page: slot 3 or 256 in a later root table has exactly the same
+      // half meaning. Using the raw region offset instead would fail or
+      // misclassify every root after the first page.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          512 + 3, value: userBranch, architecture: .x64, depthFromLeaf: 3,
+          space: .user, targetRole: pageTableRole),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          512 + 3, value: importedKernelBranch, architecture: .x64, depthFromLeaf: 3,
+          space: .user, targetRole: pageTableRole),
+        .invalid)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          512 + 256, value: importedKernelBranch, architecture: .x64, depthFromLeaf: 3,
+          space: .user, targetRole: pageTableRole),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          512 + 256, value: userBranch, architecture: .x64, depthFromLeaf: 3,
+          space: .user, targetRole: pageTableRole),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(512 + 3), userBranch)
+      XCTAssertEqual(data.readPageTableEntry(512 + 256), importedKernelBranch)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+  }
+
+  func testX64LA57UserRootBranchValidationUsesExactProtectedTableSlot() throws {
+    let format = ProtectedPageTableFormat.x64(la57: true, page1GiB: false)
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 1, pageTableFormat: format))
+    let (port, data) = (fixture.port, fixture.data)
+    port.run(cpu: 0) {
+      let table: UInt64 = 0x4000_0000
+      let userBranch = table | 7
+      let importedKernelBranch = table | 3
+      let pageTableRole: (UInt64, UInt64) -> PageRole? = { _, _ in .pageTable }
+
+      // LA57 moves the root to depth four. The installed machine-format
+      // evidence must reach the production entry point with the position:
+      // depth three is an ordinary user-table branch there, while depth four
+      // keeps the lower/imported-upper 256-slot split.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          3, value: userBranch, architecture: .x64, depthFromLeaf: 3,
+          space: .user, targetRole: pageTableRole),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          4, value: userBranch, architecture: .x64, depthFromLeaf: 4,
+          space: .user, targetRole: pageTableRole),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          4, value: importedKernelBranch, architecture: .x64, depthFromLeaf: 4,
+          space: .user, targetRole: pageTableRole),
+        .invalid)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          256, value: importedKernelBranch, architecture: .x64, depthFromLeaf: 4,
+          space: .user, targetRole: pageTableRole),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          256, value: userBranch, architecture: .x64, depthFromLeaf: 4,
+          space: .user, targetRole: pageTableRole),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(4), userBranch)
+      XCTAssertEqual(data.readPageTableEntry(256), importedKernelBranch)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+  }
+
+  func testAarch64ContiguousHintValidationUsesExactProtectedTableSlot() throws {
+    let fixture = try XCTUnwrap(Fixture(pageWordCount: 2048, pageTablePages: 2))
+    let (port, data) = (fixture.port, fixture.data)
+    port.run(cpu: 0) {
+      let base: UInt64 = 0x4000_0000
+      let contiguousBit = UInt64(1) << 52
+      let first = aarch64Entry(address: base) | contiguousBit
+      let fourth = aarch64Entry(address: base + 3 * UInt64(16_384)) | contiguousBit
+
+      // The constructor publishes a 2 MiB-aligned contiguous extent as 128
+      // adjacent final-table entries. Frame zero belongs in slot zero and the
+      // fourth frame in slot three; the same hardware word in a different
+      // slot is a misplaced hint claim, not another spelling of that extent.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: first, architecture: .aarch64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1, value: first, architecture: .aarch64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          3, value: fourth, architecture: .aarch64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          4, value: fourth, architecture: .aarch64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(0), first)
+      XCTAssertEqual(data.readPageTableEntry(1), 0)
+      XCTAssertEqual(data.readPageTableEntry(3), fourth)
+      XCTAssertEqual(data.readPageTableEntry(4), 0)
+
+      // In a later table page the same slot evidence is modulo one 2048-entry
+      // architectural table page. Using the raw protected-region offset
+      // directly would reject every entry after the first page instead of
+      // describing its slot in the table that owns it.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          2048 + 3, value: fourth, architecture: .aarch64, depthFromLeaf: 0,
+          space: .user, targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          2048 + 4, value: fourth, architecture: .aarch64, depthFromLeaf: 0,
+          space: .user, targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(2048 + 3), fourth)
+      XCTAssertEqual(data.readPageTableEntry(2048 + 4), 0)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+  }
+
+  func testPageTableWritesRequireTheArchitecturalTablePageSize() throws {
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 1))
+    let (port, data) = (fixture.port, fixture.data)
+    port.run(cpu: 0) {
+      // The fixture's 512-word pages are exact x64/rv64 table pages but only
+      // a quarter of Tarwin's 16 KiB aarch64 table page. Positional evidence
+      // cannot be reinvented inside the wrong storage granularity.
+      let x64Data = x64Entry(address: 0x4000_0000, writable: true, user: true)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: x64Data, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      let rv64Data = rv64Entry(
+        address: 0x4000_0000, readable: true, writable: true, user: true) | 0xC0
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          2, value: rv64Data, architecture: .rv64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1, value: aarch64Entry(address: 0x4000_0000), architecture: .aarch64,
+          depthFromLeaf: 0, space: .user, targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(1), 0)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+  }
+
   func testProtectedDataWithoutAPageTableRegionRefusesEveryEntryWrite() throws {
     let fixture = try XCTUnwrap(Fixture())
     fixture.port.run(cpu: 0) {
@@ -317,7 +523,8 @@ final class KernelProtectedPageTableTests: XCTestCase {
     let width40 = try XCTUnwrap(Aarch64PageTableAddressing(physicalAddressBits: 40))
     let format = ProtectedPageTableFormat.aarch64(
       lpa2: false, permissionIndirection: false, addressing: width40)
-    let fixture = try XCTUnwrap(Fixture(pageTablePages: 1, pageTableFormat: format))
+    let fixture = try XCTUnwrap(
+      Fixture(pageWordCount: 2048, pageTablePages: 1, pageTableFormat: format))
     let (port, data) = (fixture.port, fixture.data)
     let firstAbove32Bit = aarch64Entry(address: 0x1_0000_0000)
     let firstAbove40Bit = aarch64Entry(address: UInt64(1) << 40)
@@ -343,7 +550,7 @@ final class KernelProtectedPageTableTests: XCTestCase {
       XCTAssertFalse(port.aliasOpen)
     }
 
-    let baseFixture = try XCTUnwrap(Fixture(pageTablePages: 1))
+    let baseFixture = try XCTUnwrap(Fixture(pageWordCount: 2048, pageTablePages: 1))
     baseFixture.port.run(cpu: 0) {
       XCTAssertEqual(
         baseFixture.data.writeProtectedPageTableEntry(

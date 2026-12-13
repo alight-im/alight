@@ -689,12 +689,18 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   /// `format` is explicit machine translation-format evidence under which the
   /// hardware word is decoded. Passing nil uses the evidence installed at
   /// construction, and when neither exists admits only the architecture's
-  /// unconditional base profile. The write itself takes no table-allocation
-  /// lock: independent entries on different CPUs may change at once, as
-  /// memory management requires at scale. The per-CPU writer still makes a
-  /// nested protected write on the same CPU `busy`, and the memory manager
-  /// remains responsible for serializing ownership of each translation table
-  /// and for withdrawing translations before it changes a target page's role.
+  /// unconditional base profile. The protected-region offset also supplies
+  /// the entry's exact slot inside its table page to validation; on x64 that
+  /// position distinguishes a lower-half user root branch from an imported
+  /// upper-half kernel branch, and on aarch64 it binds a contiguous hint to
+  /// its frame position inside the 128-entry group. The speculation-masked
+  /// alias index is never used as that architectural evidence. The write
+  /// itself takes no table-allocation lock: independent entries on different
+  /// CPUs may change at once, as memory management requires at scale. The
+  /// per-CPU writer still makes a nested protected write on the same CPU
+  /// `busy`, and the memory manager remains responsible for serializing
+  /// ownership of each translation table and for withdrawing translations
+  /// before it changes a target page's role.
   public func writeProtectedPageTableEntry(
     _ word: Int, value: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
     space: PageTableSpace,
@@ -702,6 +708,22 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     format: ProtectedPageTableFormat?
   ) -> GatedWriteOutcome {
     guard word >= 0, word < layout.pageTableWordCount else { return .invalid }
+    // The region offset also names the entry's slot inside its table page.
+    // Root validation uses that exact position to distinguish a lower-half
+    // user branch from an imported upper-half kernel branch, and contiguous-
+    // hint validation uses it to agree with the frame's position in its
+    // group. The speculative masked index must not be used as this
+    // architectural evidence.
+    let tableEntryCount = Int(pageTableByteCount(architecture) / 8)
+    // Positional evidence is exact only when one protected-storage page is
+    // one architectural table page. Tarwin's port pages already have that
+    // size on every supported machine — 4 KiB on x64/rv64 and 16 KiB on
+    // aarch64 — so a mismatched composition is malformed machine evidence,
+    // not a smaller or larger table format to infer a slot within. Like the
+    // region bounds this is static malformed-write evidence, so it is
+    // refused before masking interrupts or opening the writer's gate state.
+    guard tableEntryCount == port.pageWordCount else { return .invalid }
+    let entryIndex = UInt16(word % tableEntryCount)
     let safeWord = speculationSafeIndex(word, bound: layout.pageTableWordCount)
     let interrupts = port.maskInterrupts()
     guard let cpu = port.currentCPU(), cpu >= 0, cpu < writers.count else {
@@ -717,6 +739,7 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       value, architecture: architecture, depthFromLeaf: depthFromLeaf, space: space,
       targetRole: targetRole,
       format: activeFormat,
+      entryIndex: entryIndex,
       maskInterrupts: { pageTablePages.maskInterrupts() },
       openAlias: { pageTablePages.openAlias(forWord: safeWord) },
       store: { pageTablePages.store(safeWord, $0) },

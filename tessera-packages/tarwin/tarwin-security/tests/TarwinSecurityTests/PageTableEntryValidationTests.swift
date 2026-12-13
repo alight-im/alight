@@ -44,11 +44,12 @@ private func rv(
 
 private func allowed(
   _ word: UInt64, _ architecture: CpuArchitecture, depth: UInt8 = 0,
-  space: PageTableSpace, role: PageRole?, format: ProtectedPageTableFormat? = nil
+  space: PageTableSpace, role: PageRole?, format: ProtectedPageTableFormat? = nil,
+  entryIndex: UInt16? = nil
 ) -> Bool {
   pageTableEntryWriteAllowed(
     word, architecture: architecture, depthFromLeaf: depth, space: space,
-    targetRole: { _, _ in role }, format: format)
+    targetRole: { _, _ in role }, format: format, entryIndex: entryIndex)
 }
 
 /// The exact final-level aarch64 GCS leaf constructors of the guarded
@@ -1338,9 +1339,47 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertFalse(allowed(userTable, .x64, depth: 1, space: .kernel, role: .pageTable))
     // Four-level root depth is 3. There the imported upper-half kernel
     // branches are exact publication state even though the root's own flag
-    // constructor is the user vocabulary.
+    // constructor is the user vocabulary. Without positional evidence the
+    // word-local decode keeps that union for compatibility with inspection.
     XCTAssertTrue(allowed(userTable, .x64, depth: 3, space: .user, role: .pageTable))
     XCTAssertTrue(allowed(kernelTable, .x64, depth: 3, space: .user, role: .pageTable))
+
+    // Exact root-slot evidence separates the two halves. Slots 0...255 are
+    // lower-half user branches and must carry the user constructor flags;
+    // slots 256...511 are imported kernel-half branches and must carry the
+    // kernel flags. The upper-half refusal is security significant rather
+    // than tidiness: a user-permissive imported branch would make the kernel
+    // half's hierarchy user reachable, while a kernel-only lower branch would
+    // detach the process's mappings through foreign hierarchy state.
+    XCTAssertTrue(
+      allowed(
+        userTable, .x64, depth: 3, space: .user, role: .pageTable, entryIndex: 0))
+    XCTAssertTrue(
+      allowed(
+        userTable, .x64, depth: 3, space: .user, role: .pageTable, entryIndex: 255))
+    XCTAssertFalse(
+      allowed(
+        userTable, .x64, depth: 3, space: .user, role: .pageTable, entryIndex: 256))
+    XCTAssertFalse(
+      allowed(
+        userTable, .x64, depth: 3, space: .user, role: .pageTable, entryIndex: 511))
+    XCTAssertFalse(
+      allowed(
+        kernelTable, .x64, depth: 3, space: .user, role: .pageTable, entryIndex: 0))
+    XCTAssertFalse(
+      allowed(
+        kernelTable, .x64, depth: 3, space: .user, role: .pageTable, entryIndex: 255))
+    XCTAssertTrue(
+      allowed(
+        kernelTable, .x64, depth: 3, space: .user, role: .pageTable, entryIndex: 256))
+    XCTAssertTrue(
+      allowed(
+        kernelTable, .x64, depth: 3, space: .user, role: .pageTable, entryIndex: 511))
+    // Positional evidence is itself exact. An x64 table has 512 entries, so
+    // index 512 cannot be the slot whose word is being written.
+    XCTAssertFalse(
+      allowed(
+        kernelTable, .x64, depth: 3, space: .user, role: .pageTable, entryIndex: 512))
 
     // The x64 walker sets the accessed bit in paging-structure entries it
     // uses. Imported or copied live state may therefore carry it, just as
@@ -1365,6 +1404,20 @@ final class PageTableEntryValidationTests: XCTestCase {
       allowed(kernelTable, .x64, depth: 4, space: .user, role: .pageTable, format: la57))
     XCTAssertTrue(
       allowed(userTable, .x64, depth: 3, space: .user, role: .pageTable, format: la57))
+    // LA57 moves the boundary to depth 4 but not the 256-slot split: each
+    // half still has exactly half of the root's nine-bit index space.
+    XCTAssertFalse(
+      allowed(
+        kernelTable, .x64, depth: 4, space: .user, role: .pageTable,
+        format: la57, entryIndex: 0))
+    XCTAssertTrue(
+      allowed(
+        kernelTable, .x64, depth: 4, space: .user, role: .pageTable,
+        format: la57, entryIndex: 256))
+    XCTAssertFalse(
+      allowed(
+        userTable, .x64, depth: 4, space: .user, role: .pageTable,
+        format: la57, entryIndex: 256))
 
     // Spaceless inspection has no target-half evidence at all. It therefore
     // still decodes either produced branch vocabulary even below the root;
@@ -1398,7 +1451,8 @@ final class PageTableEntryValidationTests: XCTestCase {
       X64PageTableAddressing(
         hostAddressBits: 48, amdEncryptedDataAddressBits: 43, amdEncryptionBitPosition: 46))
     let encryptedFormat = ProtectedPageTableFormat.x64(
-      la57: false, page1GiB: false, addressing: encrypted)
+      la57: false, page1GiB: false, addressing: encrypted,
+      protectedMemoryEncryption: .amdEncrypted)
     let encryptedTable = userTable | (UInt64(1) << 46)
     XCTAssertFalse(allowed(encryptedTable, .x64, depth: 1, space: .user, role: .pageTable))
     XCTAssertTrue(
@@ -2404,6 +2458,29 @@ final class PageTableEntryValidationTests: XCTestCase {
     let guarded = ProtectedPageTableFormat.aarch64(lpa2: false, permissionIndirection: true)
     XCTAssertTrue(
       allowed(contiguous, .aarch64, space: .user, role: .anonymous, format: guarded))
+
+    // Exact positional evidence binds a hinted leaf to its place in the
+    // 128-entry group. The constructor inserts a 2 MiB-aligned physical and
+    // virtual extent together, so the 16 KiB frame number and final-table
+    // slot agree modulo 128. A mismatch is not a weaker spelling of the same
+    // extent: it is an isolated or wrongly placed hint claim. Legacy and
+    // inspection-shaped calls without the slot keep the union behavior above.
+    let contiguousBase: UInt64 = 0x4000_0000
+    let firstHint = arm(address: contiguousBase, userAccess: true) | (UInt64(1) << 52)
+    XCTAssertTrue(
+      allowed(firstHint, .aarch64, space: .user, role: .anonymous, entryIndex: 0))
+    XCTAssertFalse(
+      allowed(firstHint, .aarch64, space: .user, role: .anonymous, entryIndex: 1))
+    let fourthHint = arm(address: contiguousBase + 3 * UInt64(16_384), userAccess: true)
+      | (UInt64(1) << 52)
+    XCTAssertTrue(
+      allowed(fourthHint, .aarch64, space: .user, role: .anonymous, entryIndex: 3))
+    XCTAssertTrue(
+      allowed(fourthHint, .aarch64, space: .user, role: .anonymous, entryIndex: 131))
+    XCTAssertFalse(
+      allowed(fourthHint, .aarch64, space: .user, role: .anonymous, entryIndex: 4))
+    XCTAssertFalse(
+      allowed(fourthHint, .aarch64, space: .user, role: .anonymous, entryIndex: 2048))
     XCTAssertFalse(
       allowed(
         kernelData | (UInt64(1) << 52), .aarch64,
@@ -2893,10 +2970,10 @@ final class PageTableEntryValidationTests: XCTestCase {
 
   func testValidationCostDoesNotGrowWithTheNumberOfEntriesWritten() throws {
     // Repository performance rule: one store's validation is a fixed decode
-    // and one role lookup, including a branch's exact protected-memory
-    // encryption comparison. Compare the per-entry cost of a small and a
-    // large mixed leaf/branch batch; a per-entry cost that grew with history
-    // would show here.
+    // and one role lookup, including a root branch's exact slot vocabulary
+    // and protected-memory encryption comparison. Compare the per-entry cost
+    // of a small and a large mixed leaf/branch batch; a per-entry cost that
+    // grew with history would show here.
     let addressing = try XCTUnwrap(
       X64PageTableAddressing(
         hostAddressBits: 48, amdEncryptedDataAddressBits: 43,
@@ -2922,11 +2999,11 @@ final class PageTableEntryValidationTests: XCTestCase {
           }
           if pageTableEntryWriteAllowed(
             word, architecture: .x64,
-            depthFromLeaf: branch ? 1 : 0, space: .user,
+            depthFromLeaf: branch ? 3 : 0, space: .user,
             targetRole: { physical, _ in
               ((physical >> 12) & 15) == 0 ? .pageTable : .anonymous
             },
-            format: format)
+            format: format, entryIndex: 3)
           {
             admitted += 1
           }

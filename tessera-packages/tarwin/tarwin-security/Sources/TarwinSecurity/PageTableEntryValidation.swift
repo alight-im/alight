@@ -588,7 +588,7 @@ private func aarch64EncodedOutputBits(_ output: UInt64, lpa2: Bool) -> UInt64 {
 /// machine evidence both remain malformed.
 private func decodeAArch64(
   _ word: UInt64, _ depth: UInt8, space: PageTableSpace?,
-  format: ProtectedPageTableFormat
+  format: ProtectedPageTableFormat, entryIndex: UInt16?
 ) -> DecodedPageTableEntry? {
   guard depth <= 3 else { return nil }
   guard bit(word, 0) else { return word == 0 ? .notPresent : nil }
@@ -831,12 +831,18 @@ private func decodeAArch64(
   // The contiguous bit is Tarwin's 128-entry user small-page TLB hint. It is
   // not a block attribute and is never part of a kernel translation; either
   // use would make one isolated store claim membership in a group shape no
-  // Tarwin constructor publishes. Group alignment and uniform membership are
-  // properties of the whole extent and remain the translation composition's
-  // responsibility: this word-local gate can enforce only the bit's exact
-  // leaf placement and owner.
+  // Tarwin constructor publishes. Exact slot evidence also binds the leaf's
+  // position inside that hint group: insertion walks a 2 MiB-aligned virtual
+  // base and a 2 MiB-aligned physical base together, so the leaf's 16 KiB
+  // frame number and its final-table slot have the same value modulo 128.
+  // Uniform membership of the whole extent remains the translation
+  // composition's responsibility; without slot evidence this word-local gate
+  // keeps the bit's prior leaf placement and owner checks.
   if bit(word, 52) {
     guard depth == 0, userAccessible else { return nil }
+    if let entryIndex {
+      guard (output >> 14) & 0x7F == UInt64(entryIndex % 128) else { return nil }
+    }
   }
   // In the 48-bit descriptor format bits [9:8] are the leaf's shareability,
   // not benign attributes. Tarwin's constructors use inner-shareable normal
@@ -907,18 +913,19 @@ private func x64ProtectedMemoryEncryptionMatches(
 /// accessed bit is different: the walker sets it in entries it uses, and a
 /// frozen-half copy or live-table edit may therefore carry either value even
 /// though constructors publish it clear. Imported kernel-half branches keep
-/// their kernel flags
-/// even when physically copied into a user root. Only the root can contain
-/// those imported branches: lower-level user tables are built entirely with
-/// the user-table flags. Because a word-local write to a user root does not
-/// say whether the slot is in the lower or imported upper half, `.user` at
-/// root depth admits the union of those two produced vocabularies; below the
-/// root it admits exactly the user vocabulary. `.kernel` is the kernel
-/// template/transition vocabulary alone.
+/// their kernel flags even when physically copied into a user root. Only the
+/// root can contain those imported branches: lower-level user tables are
+/// built entirely with the user-table flags. At the root the exact slot
+/// decides the vocabulary: indices 0...255 are lower-half user branches and
+/// indices 256...511 are imported upper-half kernel branches. When slot
+/// evidence is absent, root write validation admits only the union of those
+/// two produced vocabularies; below the root it admits exactly the user
+/// vocabulary. `.kernel` is the
+/// kernel template/transition vocabulary alone.
 @_semantics("tarwin.context.any")
 private func x64PublishedTable(
   _ word: UInt64, physicalAddress: UInt64, space: PageTableSpace?,
-  importedKernelBranchesPossible: Bool
+  root: Bool, entryIndex: UInt16?
 ) -> DecodedPageTableEntry? {
   let flags = word & 0xFFF
   // Hierarchical NX is a real permission control and bits 52:58 are
@@ -929,9 +936,19 @@ private func x64PublishedTable(
   let constructorFlags = flags & ~UInt64(0x20)
   if space == .kernel {
     guard constructorFlags == 3 else { return nil }
-  } else if importedKernelBranchesPossible || space == nil {
-    // User roots and inspection without a target half decode the union of
-    // the lower-half user vocabulary and imported upper-half kernel flags.
+  } else if space == .user, root, let entryIndex {
+    // Both paging widths use nine root index bits and give each half exactly
+    // 256 root slots. The slot is therefore exact half evidence independent
+    // of LA57: lower slots hold only the user-constructed vocabulary, while
+    // upper slots hold only kernel-half branches imported into the root.
+    guard entryIndex < 512 else { return nil }
+    let importedKernelBranch = entryIndex >= 256
+    guard constructorFlags == (importedKernelBranch ? 3 : 7) else { return nil }
+  } else if root || space == nil {
+    // Inspection, or a legacy write call without slot evidence, cannot tell
+    // a lower-half root slot from an imported upper-half one. It decodes the
+    // union of the two produced root vocabularies. Exact production writes
+    // pass the slot and never use this weaker edge.
     guard constructorFlags == 3 || constructorFlags == 7 else { return nil }
   } else {
     // No user-table constructor or upper-half import publishes kernel-only
@@ -946,7 +963,8 @@ private func x64PublishedTable(
 /// x64 paging entry. Depth 0 is the page table, 1 the page directory, 2 the
 /// directory-pointer table, 3 and (only in LA57) 4 the upper levels.
 private func decodeX64(
-  _ word: UInt64, _ depth: UInt8, space: PageTableSpace?, format: ProtectedPageTableFormat
+  _ word: UInt64, _ depth: UInt8, space: PageTableSpace?, format: ProtectedPageTableFormat,
+  entryIndex: UInt16?
 ) -> DecodedPageTableEntry? {
   guard depth <= (format.x64LA57 ? 4 : 3) else { return nil }
   guard bit(word, 0) else { return word == 0 ? .notPresent : nil }
@@ -973,7 +991,7 @@ private func decodeX64(
       guard protectionKeyBits == 0 else { return nil }
       return x64PublishedTable(
         word, physicalAddress: output, space: space,
-        importedKernelBranchesPossible: false)
+        root: false, entryIndex: entryIndex)
     }
     guard depth == 1 || format.x64Page1GiB else { return nil }
     byteCount = depth == 1 ? 2 << 20 : 1 << 30
@@ -983,9 +1001,10 @@ private func decodeX64(
   default:
     // The page-size bit is reserved in the upper levels.
     guard !large, protectionKeyBits == 0 else { return nil }
+    let root = depth == (format.x64LA57 ? 4 : 3)
     return x64PublishedTable(
       word, physicalAddress: output, space: space,
-      importedKernelBranchesPossible: depth == (format.x64LA57 ? 4 : 3))
+      root: root, entryIndex: entryIndex)
   }
   let user = bit(word, 2)
   if protectionKeyBits != 0 {
@@ -1226,16 +1245,31 @@ private func decodeRV64(
 /// `format` must describe the same architecture as `architecture`; a mismatch
 /// is malformed evidence and refuses the write. Omitting it selects the
 /// unconditional base profile documented on `ProtectedPageTableFormat`.
+/// `entryIndex` is the exact slot of the entry inside its table page when the
+/// caller knows it. It is positional write evidence, most importantly in an
+/// x64 user root whose lower and imported upper halves produce different
+/// branch vocabularies and in an aarch64 final table whose contiguous hint
+/// agrees with the physical frame number modulo its 128-entry group.
+/// Omitting it retains the union form needed by inspection. An out-of-range
+/// index is malformed positional evidence.
 public func decodePageTableEntry(
   _ word: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
   space: PageTableSpace? = nil,
-  format: ProtectedPageTableFormat? = nil
+  format: ProtectedPageTableFormat? = nil,
+  entryIndex: UInt16? = nil
 ) -> DecodedPageTableEntry? {
   let activeFormat = format ?? .base(for: architecture)
   guard activeFormat.matches(architecture) else { return nil }
+  if let entryIndex {
+    guard UInt64(entryIndex) < pageTableByteCount(architecture) / 8 else { return nil }
+  }
   switch architecture {
-  case .aarch64: return decodeAArch64(word, depthFromLeaf, space: space, format: activeFormat)
-  case .x64: return decodeX64(word, depthFromLeaf, space: space, format: activeFormat)
+  case .aarch64:
+    return decodeAArch64(
+      word, depthFromLeaf, space: space, format: activeFormat, entryIndex: entryIndex)
+  case .x64:
+    return decodeX64(
+      word, depthFromLeaf, space: space, format: activeFormat, entryIndex: entryIndex)
   case .rv64: return decodeRV64(word, depthFromLeaf, format: activeFormat)
   }
 }
@@ -1264,17 +1298,25 @@ public func decodePageTableEntry(
 /// constructors' non-global hot-plug lifetime. Every x64 leaf or branch that
 /// names protected record or translation-table memory carries the exact
 /// memory-encryption context of that protected memory; the metadata is part
-/// of the memory's identity, not an optional access attribute.
+/// of the memory's identity, not an optional access attribute. `entryIndex`
+/// is the exact slot inside the table page when the writing composition knows
+/// it; protected-data production writes always supply it. In particular an
+/// x64 user root's lower slots and imported kernel-half slots have different
+/// exact branch vocabularies, and an aarch64 contiguous hint's frame number
+/// has exact positional agreement with its final-table slot. Omitting the
+/// evidence keeps the weaker union only for legacy or inspection-shaped
+/// callers.
 public func pageTableEntryWriteAllowed(
   _ word: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
   space: PageTableSpace,
   targetRole: (_ physicalAddress: UInt64, _ byteCount: UInt64) -> PageRole?,
-  format: ProtectedPageTableFormat? = nil
+  format: ProtectedPageTableFormat? = nil,
+  entryIndex: UInt16? = nil
 ) -> Bool {
   guard
     let decoded = decodePageTableEntry(
       word, architecture: architecture, depthFromLeaf: depthFromLeaf,
-      space: space, format: format)
+      space: space, format: format, entryIndex: entryIndex)
   else { return false }
   let activeFormat = format ?? .base(for: architecture)
   switch decoded {
@@ -1571,12 +1613,17 @@ extension GatedWriter {
   /// its hardware encoding inside the masked, alias-open window, and `store`
   /// receives exactly the validated word, so the checked value and the
   /// written value cannot differ. `format` is the machine translation-format
-  /// evidence used for that validation.
+  /// evidence used for that validation. `entryIndex` is the exact slot of the
+  /// entry inside its table page when the caller knows it; positional
+  /// evidence distinguishes x64 root halves and binds aarch64 contiguous
+  /// hints to their group position, while omitting it keeps the inspection
+  /// union described on `pageTableEntryWriteAllowed`.
   public mutating func writePageTableEntry<InterruptState>(
     _ word: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
     space: PageTableSpace,
     targetRole: (_ physicalAddress: UInt64, _ byteCount: UInt64) -> PageRole?,
     format: ProtectedPageTableFormat? = nil,
+    entryIndex: UInt16? = nil,
     maskInterrupts: () -> InterruptState,
     openAlias: () -> Bool,
     store: (UInt64) -> Bool,
@@ -1587,7 +1634,7 @@ extension GatedWriter {
       validate: {
         pageTableEntryWriteAllowed(
           word, architecture: architecture, depthFromLeaf: depthFromLeaf,
-          space: space, targetRole: targetRole, format: format)
+          space: space, targetRole: targetRole, format: format, entryIndex: entryIndex)
       },
       maskInterrupts: maskInterrupts,
       openAlias: openAlias,
