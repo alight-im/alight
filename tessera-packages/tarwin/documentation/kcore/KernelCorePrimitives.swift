@@ -138,6 +138,20 @@ enum KernelCorePrimitives {
         KernelRemoteCallFanout is the multi-target operation over those queues: one CPU asks an exact set of processors to each run one routine once and learns exactly when every one of them has. The fanout owns one pinned request slot per processor, so no unrelated remote-call user can occupy its slots, and one control word admits exactly one operation at a time. Target validation is exact before any mutation — the bitmap is the machine's width in words, names no processor beyond it and names at least one — and a refused operation posts nothing. The evidence bitmaps distinguish a post the target's queue accepted from one that also needs the inter-processor signal because the queue was empty; completion is exact because a slot goes idle only after its routine returns. The fanout never sends signals and never spins: doorbells are the architecture's, and a waiting initiator must keep answering calls made to its own processor, which only the composition can arrange.
         """#)
 
+        DocText("Exact-generation CPU rendezvous").docHeading(1).tocID("cpu-rendezvous")
+
+        DocText(#"""
+        KernelCPURendezvous is the machine-independent state machine for operations that must publish one machine-visible transition and then prove that every captured processor repaired its CPU-local state for exactly that generation. The primitive carries no clock, power, diagnostic or architecture policy. Publication, local repair, doorbell delivery, waiting and deadlines stay in the composition because only that composition knows what machine operation is safe.
+        """#)
+
+        DocText(#"""
+        One reservation word admits one externally serialized generation. Odd tickets are servable generations; even values are idle or explicit cancellation. Explicit targets are validated and copied into caller-pinned scratch before publication; publication runs before any per-CPU mailbox request, and the initiating target performs its local half before remote delivery is accepted. Completion therefore means acknowledgment after CPU-local repair for every captured target, never merely accepted delivery. Target service itself samples the mailbox, runs the composition's idempotent CPU-local closure and attempts exact acknowledgment only after that closure returns; local refusal leaves the ticket outstanding and cancellation or supersession is reported separately. The mailbox is evidence rather than a service-in-progress mutex: the composition owes non-reentrant delivery on one CPU or a CPU-local half safe under the concurrency its delivery path permits. A composition that needs stronger remote execution evidence must make its target service routine produce it.
+        """#)
+
+        DocText(#"""
+        The failure boundary is explicit. A repairable generation that fails before activation retires its ticket as uncertainty and withdraws every exact mailbox request before the reservation is released; a target already inside its local half can finish, but the stale acknowledgment cannot become evidence. An irreversible generation activates before delivery, so a refused doorbell remains active and retry scans exactly the captured entries still owing that ticket. Abandonment first preserves a generation that is already complete. Otherwise it withdraws the exact ticket while the reservation remains held, so stale target service cannot satisfy a later repair generation. Explicit target capture makes start, polling, retry, progress and abandonment cost the target population rather than machine width. Diagnostic progress counts captured entries without performing the terminal transition, so deadline policy can observe a stuck generation without accidentally completing or cancelling it.
+        """#)
+
         DocText("Intrusive multi-producer queues").docHeading(1).tocID("intrusive-mpsc")
 
         DocText(#"""

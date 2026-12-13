@@ -10,6 +10,8 @@ private final class Guarded: @unchecked Sendable {
   var counter = 0
 }
 
+private struct ScopedSpinFailure: Error {}
+
 private final class FairnessProbe: @unchecked Sendable {
   let lock = KernelSpinLock()
   // Written only under `lock`; the test reads it after both workers finish.
@@ -87,6 +89,132 @@ final class SpinLockTests: XCTestCase {
     lock.lock()
     XCTAssertFalse(lock.tryLock())
     lock.unlock()
+    XCTAssertTrue(lock.tryLock())
+    lock.unlock()
+  }
+
+  /// A scoped try acquisition hides the ownership edge inside the critical
+  /// section: completion carries the body result and leaves the ticket queue
+  /// empty, while exact contention runs no body and consumes no ticket.
+  func testScopedTryLockCompletionAndContention() {
+    let lock = KernelSpinLock()
+    let completed: KernelSpinScopedTryLockResult<Int> = lock.withTryLock {
+      XCTAssertFalse(lock.tryLock())
+      return 42
+    }
+    guard case .completed(let value) = consume completed else {
+      return XCTFail("uncontended scoped try lock did not complete")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertTrue(lock.tryLock())
+    lock.unlock()
+
+    var bodyRuns = 0
+    lock.lock()
+    let contended: KernelSpinScopedTryLockResult<Int> = lock.withTryLock {
+      bodyRuns += 1
+      return 1
+    }
+    guard case .contended = consume contended else {
+      return XCTFail("held scoped try lock did not report contention")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    lock.unlock()
+    XCTAssertTrue(lock.tryLock())
+    lock.unlock()
+  }
+
+  /// A throwing scoped try body still releases exactly the ownership it won.
+  /// The following acquisition is immediate evidence that the deferred
+  /// release ran before the error escaped.
+  func testScopedTryLockReleasesAcrossThrow() {
+    let lock = KernelSpinLock()
+    var bodyRuns = 0
+    do {
+      let throwing: KernelSpinScopedTryLockResult<Int> = try lock.withTryLock { () -> Int in
+        bodyRuns += 1
+        throw ScopedSpinFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped try body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedSpinFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(lock.tryLock())
+    lock.unlock()
+  }
+
+  /// Interrupt-safe scoped try acquisition keeps the successful claim, body,
+  /// release and exact token restoration in one interval. Contention instead
+  /// restores before refusal and never runs the body.
+  func testScopedTryLockInterruptsCompletionAndContention() {
+    let lock = KernelSpinLock()
+    var events: [String] = []
+    let mask: () -> UInt64 = {
+      events.append("mask")
+      return 77
+    }
+    let restore: (UInt64) -> Void = { token in
+      events.append(token == 77 ? "restore" : "wrong-token")
+    }
+
+    let completed: KernelSpinScopedTryLockResult<Int> = lock.withTryLockInterrupts(
+      mask: mask, restore: restore
+    ) {
+      events.append("body")
+      return 9
+    }
+    guard case .completed(let value) = consume completed else {
+      return XCTFail("interrupt scoped try lock did not complete")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(events, ["mask", "body", "restore"])
+    XCTAssertTrue(lock.tryLock())
+    lock.unlock()
+
+    events.removeAll()
+    var bodyRuns = 0
+    lock.lock()
+    let contended: KernelSpinScopedTryLockResult<Int> = lock.withTryLockInterrupts(
+      mask: mask, restore: restore
+    ) {
+      bodyRuns += 1
+      return 1
+    }
+    guard case .contended = consume contended else {
+      return XCTFail("held interrupt scoped try lock did not report contention")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(events, ["mask", "restore"])
+    lock.unlock()
+  }
+
+  /// A throwing interrupt-scoped try body still performs the ownership edge
+  /// before exact token restoration. The error escapes only after both sides
+  /// of the scoped release have completed.
+  func testScopedTryLockInterruptsReleasesAndRestoresAcrossThrow() {
+    let lock = KernelSpinLock()
+    var events: [String] = []
+    do {
+      let throwing: KernelSpinScopedTryLockResult<Int> = try lock.withTryLockInterrupts(
+        mask: {
+          events.append("mask")
+          return 19
+        },
+        restore: { token in
+          events.append(token == 19 ? "restore" : "wrong-token")
+        }
+      ) { () -> Int in
+        events.append("body")
+        throw ScopedSpinFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing interrupt scoped try body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedSpinFailure)
+    }
+    XCTAssertEqual(events, ["mask", "body", "restore"])
     XCTAssertTrue(lock.tryLock())
     lock.unlock()
   }
@@ -291,6 +419,32 @@ final class SpinLockTests: XCTestCase {
       }
     }
     XCTAssertGreaterThan(taken, 0)
+  }
+
+  /// Uncontended scoped try turnover is the ticket lock's nonblocking hot
+  /// path: one empty-queue compare-exchange, the body and one owner-ticket
+  /// release. Every rotation restores the same uncontended state and refusal
+  /// or allocation machinery never enters the loop.
+  func testUncontendedScopedTryLockBenchmark() {
+    var lock = KernelSpinLock()
+    var sections = 0
+    var failed = false
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for _ in 0..<100_000 {
+          let section: KernelSpinScopedTryLockResult<Void> = lockPointer.pointee.withTryLock {}
+          guard case .completed = consume section else {
+            failed = true
+            continue
+          }
+          sections &+= 1
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertTrue(lock.tryLock())
+    lock.unlock()
   }
 
   func testContendedLockBenchmark() {

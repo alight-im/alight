@@ -216,6 +216,130 @@ final class EventTests: XCTestCase {
     XCTAssertFalse(fixture.event.isSignaled())
   }
 
+  /// Scoped nonblocking observation consumes exactly one auto-reset token
+  /// before its body and pairs the body result with signaled evidence. Once
+  /// the token is gone, unsignaled evidence runs no body and manufactures no
+  /// waiter.
+  func testScopedTryWaitConsumesAutoResetTokenBeforeBody() throws {
+    let fixture = try XCTUnwrap(EventFixture(mode: .autoReset, signaled: true))
+    var bodyRuns = 0
+
+    let signaled: KernelEventScopedTryWaitResult<Int> = fixture.event.withTryWait {
+      bodyRuns += 1
+      XCTAssertFalse(fixture.event.isSignaled())
+      return 42
+    }
+    guard case .signaled(let value) = consume signaled else {
+      return XCTFail("signaled scoped try wait did not complete")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertFalse(fixture.event.isSignaled())
+
+    let unsignaled: KernelEventScopedTryWaitResult<Int> = fixture.event.withTryWait {
+      bodyRuns += 1
+      return 1
+    }
+    guard case .unsignaled = consume unsignaled else {
+      return XCTFail("unsignaled scoped try wait did not preserve exact evidence")
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.event.snapshot().queued, 0)
+  }
+
+  /// Manual-reset scoped observation is non-destructive: every scoped
+  /// observer sees the same latched signal until an explicit reset edge.
+  func testScopedTryWaitManualResetObservesWithoutConsuming() throws {
+    let fixture = try XCTUnwrap(EventFixture(mode: .manualReset, signaled: true))
+
+    for round in 0..<2 {
+      let result: KernelEventScopedTryWaitResult<Int> = fixture.event.withTryWait {
+        XCTAssertTrue(fixture.event.isSignaled())
+        return round
+      }
+      guard case .signaled(let value) = consume result else {
+        return XCTFail("manual scoped try wait did not observe the signal")
+      }
+      XCTAssertEqual(value, round)
+      XCTAssertTrue(fixture.event.isSignaled())
+    }
+    XCTAssertTrue(fixture.event.reset())
+    let unsignaled: KernelEventScopedTryWaitResult<Int> = fixture.event.withTryWait { 1 }
+    guard case .unsignaled = consume unsignaled else {
+      return XCTFail("reset manual event remained visible to scoped try wait")
+    }
+  }
+
+  /// A throwing auto-reset consumer does not compensate-publish the token:
+  /// consumption completed before the body and reinserting a token would
+  /// manufacture a second signal edge.
+  func testScopedTryWaitThrowingBodyConsumesWithoutCompensation() throws {
+    let fixture = try XCTUnwrap(EventFixture(mode: .autoReset, signaled: true))
+    var bodyRuns = 0
+
+    do {
+      let throwing: KernelEventScopedTryWaitResult<Int> = try fixture.event.withTryWait { () -> Int in
+        bodyRuns += 1
+        throw ScopedEventFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped try wait body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedEventFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertFalse(fixture.event.isSignaled())
+    XCTAssertEqual(fixture.event.snapshot().queued, 0)
+  }
+
+  /// The interrupt-safe scoped try edge restores before the arbitrary body.
+  /// Successful consumption is atomic inside the mask, but consumer work is
+  /// never part of that architecture-masked interval.
+  func testScopedTryWaitInterruptsRestoresBeforeBody() throws {
+    let fixture = try XCTUnwrap(EventFixture(mode: .autoReset, signaled: true))
+    var events: [String] = []
+    let result: KernelEventScopedTryWaitResult<Int> = fixture.event.withTryWaitInterrupts(
+      mask: {
+        events.append("mask")
+        return 31
+      },
+      restore: { token in
+        events.append(token == 31 ? "restore" : "wrong-token")
+      }
+    ) {
+      events.append("body")
+      return 7
+    }
+    guard case .signaled(let value) = consume result else {
+      return XCTFail("interrupt scoped try wait did not complete")
+    }
+    XCTAssertEqual(value, 7)
+    XCTAssertEqual(events, ["mask", "restore", "body"])
+    XCTAssertFalse(fixture.event.isSignaled())
+  }
+
+  /// Manual-reset scoped nonblocking observation is a fixed gate round trip:
+  /// the signal remains latched, so every rotation measures the same steady
+  /// state with no queue insertion, wake publication or compensation edge.
+  func testScopedTryWaitManualObservationTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(EventFixture(mode: .manualReset, signaled: true))
+    var sections = 0
+    var failed = false
+    measure {
+      for _ in 0..<100_000 {
+        let section: KernelEventScopedTryWaitResult<Void> = fixture.event.withTryWait {}
+        guard case .signaled = consume section else {
+          failed = true
+          continue
+        }
+        sections &+= 1
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertTrue(fixture.event.isSignaled())
+  }
+
   func testAutoResetFifoOrderSurvivesCancellationOfMiddleWaiter() throws {
     let fixture = try XCTUnwrap(EventFixture(mode: .autoReset))
     var tickets: [EventTicket] = []

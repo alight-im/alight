@@ -57,6 +57,19 @@ public enum EventSetResult: Equatable {
   case alreadySignaled
 }
 
+/// Result of a scoped nonblocking event observation section. `.signaled`
+/// means a latched signal was visible at the atomic try edge — consuming it
+/// for an auto-reset event or observing it for a manual-reset event — and
+/// the body ran exactly once after that edge. `.unsignaled` means no latched
+/// signal existed; the scope manufactured no waiter and ran no body. There is
+/// no compensation edge after a throwing body: auto-reset consumption or
+/// manual observation was already complete, and republishing a signal would
+/// duplicate or reorder event evidence.
+public enum KernelEventScopedTryWaitResult<R: ~Copyable>: ~Copyable {
+  case signaled(R)
+  case unsignaled
+}
+
 /// Exact gate-consistent event evidence for diagnostics and tests.
 public struct KernelEventSnapshot: Equatable, Sendable {
   public let signaled: Bool
@@ -206,6 +219,36 @@ public struct KernelEvent: ~Copyable {
     let result = tryWaitCritical()
     gate.unlockInterrupts(ticket, restore: restore)
     return result
+  }
+
+  /// Run `body` once after one successful nonblocking signal observation.
+  /// Unsignaled evidence consumes nothing, manufactures no waiter and runs
+  /// no body. For an auto-reset event the latched token is already consumed
+  /// before the body; for a manual-reset event the visible signal is already
+  /// observed. A throwing body therefore cannot trigger compensation: the
+  /// observation edge is complete, and republishing would manufacture signal
+  /// evidence rather than restore the exact prior edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryWait<R: ~Copyable>(
+    pause: () -> Void = {}, _ body: () throws -> R
+  ) rethrows -> KernelEventScopedTryWaitResult<R> {
+    guard tryWait(pause: pause) else { return .unsignaled }
+    return .signaled(try body())
+  }
+
+  /// Interrupt-safe form of `withTryWait`. The mask covers only the atomic
+  /// signal observation or token-consumption edge; the arbitrary consumer
+  /// body runs after restoration and is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryWaitInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> KernelEventScopedTryWaitResult<R> {
+    guard tryWaitInterrupts(pause: pause, mask: mask, restore: restore) else {
+      return .unsignaled
+    }
+    return .signaled(try body())
   }
 
   // Caller holds the gate.

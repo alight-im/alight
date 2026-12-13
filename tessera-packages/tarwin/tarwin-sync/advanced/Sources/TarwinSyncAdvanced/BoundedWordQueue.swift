@@ -1670,6 +1670,36 @@ public enum BlockingScopedWordConsumptionResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped nonblocking bounded-word-queue publication section.
+/// The body is the producing work whose completion attempts exactly one
+/// publication of the caller-supplied word. `.stored` means the word entered
+/// circular storage and `.transferred` means it moved directly into the
+/// oldest waiting consumer's frozen wake snapshot. `.full` and `.closed` are
+/// the exact nonblocking admission evidence; both carry the body result
+/// because the producing work happened even though its word remained
+/// unpublished and caller-owned. No thread identity, timeout, cancellation
+/// or waiter-storage case exists because this scope never queues or parks.
+public enum BlockingScopedWordTryPublicationResult<R: ~Copyable>: ~Copyable {
+  case stored(R)
+  case transferred(R)
+  case full(R)
+  case closed(R)
+}
+
+/// Result of a scoped nonblocking bounded-word-queue consumption section.
+/// `.value` means exactly one word was consumed exactly once before the body
+/// ran, and pairs the body result with that word. `.empty` and `.closed` are
+/// the exact nonblocking admission evidence and run no body. No thread
+/// identity, timeout, cancellation or waiter-storage case exists because
+/// this scope never queues or parks. Consumption of a won word is complete
+/// before the body: a throwing body cannot trigger compensation publication
+/// without reordering or duplicating the stream.
+public enum BlockingScopedWordTryConsumptionResult<R: ~Copyable>: ~Copyable {
+  case value(R, word: UInt64)
+  case empty
+  case closed
+}
+
 /// Result of a scoped bounded-word-queue batch publication section.
 /// `.published` pairs the body result with the exact serialized batch
 /// report. The report is the complete evidence: `accepted` and the stored/
@@ -1868,6 +1898,125 @@ extension KernelBoundedWordQueue {
     case .full: return .full
     case .closed: return .closed
     case .invalid: return .invalid
+    }
+  }
+
+  /// Run `body` as the work whose completion attempts exactly one
+  /// nonblocking publication of `word`, then perform that publication through
+  /// the scheduler-forwarding adapter before returning, including when the
+  /// body throws. The body runs outside every primitive gate. Because the
+  /// publication edge is deliberately nonblocking, fullness and close are
+  /// exact evidence rather than admission into waiter storage; the operation
+  /// never names a thread, spins, queues or parks.
+  ///
+  /// Normal return pairs the body value with the exact transfer evidence.
+  /// `.stored` and `.transferred` both mean the queue accepted the word;
+  /// `.full` and `.closed` mean it remained unpublished caller-owned input.
+  /// A waiting consumer handoff is forwarded to the same machine inside the
+  /// publication edge. On throwing return the same nonblocking publication
+  /// happens before the error escapes, so producer failure cannot silently
+  /// drop a word the composition had already represented as completed work.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryPublicationBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    word: UInt64,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWordTryPublicationResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = tryEnqueueBlocking(pause: pause, word, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch tryEnqueueBlocking(pause: pause, word, machine: &machine) {
+    case .stored: return .stored(value)
+    case .transferred: return .transferred(value)
+    case .full: return .full(value)
+    case .closed: return .closed(value)
+    }
+  }
+
+  /// Interrupt-safe form of `withTryPublicationBlocking`. The mask/restore
+  /// pair wraps only the nonblocking publication and any direct consumer
+  /// wake forwarding edge; the arbitrary caller body is never part of that
+  /// architecture-masked interval.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryPublicationBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    word: UInt64,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWordTryPublicationResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = tryEnqueueBlockingInterrupts(
+          pause: pause, word, machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch tryEnqueueBlockingInterrupts(
+      pause: pause, word, machine: &machine, mask: mask, restore: restore)
+    {
+    case .stored: return .stored(value)
+    case .transferred: return .transferred(value)
+    case .full: return .full(value)
+    case .closed: return .closed(value)
+    }
+  }
+
+  /// Consume exactly one word through the nonblocking scheduler-forwarding
+  /// adapter and run `body` once with it. The consumption edge completes
+  /// before the body because the word is the work's input. Empty and drained-
+  /// closed evidence run no body. A producer wake caused by freeing circular
+  /// storage is forwarded to the same machine inside the consumption edge.
+  ///
+  /// When the body throws, the error escapes without any compensating
+  /// publication for the same exactly-once ownership reason as the blocking
+  /// scoped consumption form: the word already belongs to this scope and
+  /// reinsertion would reorder the circular stream or duplicate a later
+  /// consumer's grant.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryConsumptionBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> BlockingScopedWordTryConsumptionResult<R> {
+    switch tryDequeueBlocking(pause: pause, machine: &machine) {
+    case .value(let word):
+      return .value(try body(word), word: word)
+    case .empty: return .empty
+    case .closed: return .closed
+    }
+  }
+
+  /// Interrupt-safe form of `withTryConsumptionBlocking`. The mask/restore
+  /// pair wraps only the nonblocking consumption and any producer-grant wake
+  /// forwarding edge; the arbitrary caller body is never part of that
+  /// architecture-masked interval.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryConsumptionBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> BlockingScopedWordTryConsumptionResult<R> {
+    switch tryDequeueBlockingInterrupts(
+      pause: pause, machine: &machine, mask: mask, restore: restore)
+    {
+    case .value(let word):
+      return .value(try body(word), word: word)
+    case .empty: return .empty
+    case .closed: return .closed
     }
   }
 

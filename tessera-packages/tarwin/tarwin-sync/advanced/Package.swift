@@ -11,7 +11,9 @@ import PackageDescription
 // still publishes across normal or throwing return, countdown latches including scoped
 // exact single-event and serialized-batch completion publication across
 // normal or throwing return, dynamically counted work groups, resettable
-// events, permanent completions with exactly-once publication evidence and
+// events with scoped nonblocking signal observation sections whose exact
+// unsignaled evidence manufactures no waiter, permanent completions with
+// exactly-once publication evidence and
 // scoped completion sections whose terminating work still publishes across
 // normal or throwing return, exactly-once initialization including scoped
 // scheduler-boundary execution whose throwing attempts are abandoned before
@@ -20,7 +22,9 @@ import PackageDescription
 // surround throwing bodies correctly, bounded blocking word queues with
 // atomic caller-sized transfer batches and scoped single-word or
 // serialized-batch publication/consumption sections whose exact transfer
-// edges surround throwing bodies correctly, scoped
+// edges surround throwing bodies correctly, scoped nonblocking single-word
+// bounded-queue publication/consumption sections whose full, empty or closed
+// evidence never manufactures a waiter, scoped
 // semaphore permit publication sections whose exact capacity-validated
 // batches surround throwing bodies correctly, scoped nonblocking semaphore
 // permit sections whose exact empty-count refusal runs no body and whose won

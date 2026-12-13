@@ -87,6 +87,17 @@ struct TicketSpin: ~Copyable, Sendable {
   }
 }
 
+/// Result of a scoped nonblocking ticket-spinlock critical section.
+/// `.completed` means the empty queue was claimed atomically, the body ran
+/// exactly once and exactly that ownership was released before the result
+/// returned, including when the body threw. `.contended` means the queue was
+/// not empty at the admission edge; no ticket was consumed and the body did
+/// not run.
+public enum KernelSpinScopedTryLockResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contended
+}
+
 /// A spinlock for short non-sleeping critical sections. The interrupt-masking
 /// entry is explicit: the caller supplies the privileged mask operation and the
 /// token consumed by its matching restore operation.
@@ -232,6 +243,39 @@ public struct KernelSpinLock: ~Copyable, Sendable {
     lock(pause: pause)
     defer { unlock() }
     return try body()
+  }
+
+  /// Run `body` inside one successful nonblocking acquisition and release
+  /// exactly that ownership even when the body throws. Contention consumes no
+  /// ticket and runs no body. The ticket never escapes the scope, so caller
+  /// code cannot retain it or forget the release edge; as with `withLock`,
+  /// the critical-section contract requires that the body not release or
+  /// transfer the ownership itself.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryLock<R: ~Copyable>(
+    pause: () -> Void = {}, _ body: () throws -> R
+  ) rethrows -> KernelSpinScopedTryLockResult<R> {
+    guard tryLock(pause: pause) else { return .contended }
+    defer { unlock() }
+    return .completed(try body())
+  }
+
+  /// Run `body` inside one successful interrupt-masked nonblocking
+  /// acquisition. Contention restores the exact architecture token inside
+  /// the admission operation and runs no body. Success keeps the ticket
+  /// claim, complete body, ownership release and exact token restoration in
+  /// one scoped interval even when the body throws.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryLockInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> KernelSpinScopedTryLockResult<R> {
+    guard let ticket = tryLockInterrupts(pause: pause, mask: mask, restore: restore) else {
+      return .contended
+    }
+    defer { unlockInterrupts(ticket, restore: restore) }
+    return .completed(try body())
   }
 
   /// Scoped interrupt-safe acquisition. The body, release edge and exact
