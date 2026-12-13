@@ -496,8 +496,27 @@ public actor ClientApi {
           // backoff runs, the shared monitor probes `/health`; positive
           // evidence shortens the pause, negative evidence never extends or
           // gates it, and the retried request remains the ultimate check.
-          try await health.waitForRecovery(for: backoff) {
+          let recovered = try await health.waitForRecovery(for: backoff) {
             await self.probeServersOnce()
+          }
+          if recovered {
+            // Positive evidence wakes every waiter of this process in the
+            // same instant, and the outage proved the fleet sees the same
+            // server: unspread, the recovery wave is the lockstep thundering
+            // herd the backoff jitter exists to prevent, arriving when the
+            // server just came back. A quarter of a second spreads hundreds
+            // of waiters without delaying one materially; the cap keeps the
+            // retry inside the window the pause itself fitted into.
+            let herdSpreadNanoseconds: Int64 = 250_000_000
+            let left = clock.now.duration(to: deadline)
+            let leftNanoseconds =
+              left.components.seconds * 1_000_000_000
+              + left.components.attoseconds / 1_000_000_000
+            let spread = min(
+              Int64.random(in: 0...min(half, herdSpreadNanoseconds)), leftNanoseconds)
+            if spread > 0 {
+              try await Task.sleep(for: .nanoseconds(spread))
+            }
           }
         } else {
           // An HTTP 502/503/504 is already fresh evidence from the server
@@ -822,8 +841,14 @@ public actor ClientApi {
   }
 
   /// Rust `Api::upload` — the new blob's id.
+  ///
+  /// A blob is named by its contents, so asking again can never apply the
+  /// write twice: the second try either stores the identical bytes under
+  /// the identical id or finds them already stored. It is retried like a
+  /// read, and a server restart in the middle of a push no longer fails the
+  /// blobs that were in flight when it started.
   public func upload(_ bytes: Data) async throws -> String {
-    let reply = try await send { root in
+    let reply = try await send(idempotent: true) { root in
       try self.postBody(root, "/vcs/blobs", body: bytes)
     }
     return try Self.decodeJSON(of: Self.check(reply))["id"]?.string ?? ""
@@ -918,8 +943,14 @@ public actor ClientApi {
       }
       let reply: (Data, HTTPURLResponse)
       do {
+        // Every blob in the chunk is named by its contents and the answer
+        // is verified id by id below, so the chunk is as repeatable as a
+        // read: a retry after an uncertain failure stores the identical
+        // bytes again, never a write applied twice. The transient schedule
+        // then rides out a server restart instead of the three tries here
+        // failing a push that was unlucky enough to overlap one.
         reply = try Self.check(
-          await send { root in
+          await send(idempotent: true) { root in
             try self.postBody(root, "/vcs/blobs/chunk", body: body)
           })
       } catch {

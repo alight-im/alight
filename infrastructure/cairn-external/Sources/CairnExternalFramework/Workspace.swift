@@ -3235,9 +3235,11 @@ public actor Workspace {
           reachedEarlierCreations = true
           break
         }
+        // The exact immutable revision is proof even when the request has
+        // since landed or been abandoned; excluding closed states here would
+        // turn a fast landing into the duplicate creation recovery exists to
+        // prevent.
         guard
-          candidate["state"]?.string != "landed",
-          candidate["state"]?.string != "abandoned",
           candidate["title"]?.string == title,
           (candidate["description"]?.string ?? "") == description,
           candidate["parent"]?.unsignedInteger == parent
@@ -3345,6 +3347,10 @@ public actor Workspace {
     try await acquireOperation()
     defer { releaseOperation() }
     try SyncJournal.recover(state: state(), store: store)
+    // A sync's conflict handling depends on whether the workspace is bound
+    // to the request its push already wrote. Settle that write before the
+    // rebase rewrites base and working-tree state.
+    try await recoverInterruptedPush()
     try await refuseUnresolved("sync")
     let st = state()
     let main = try await api.main(repo: st.repo)

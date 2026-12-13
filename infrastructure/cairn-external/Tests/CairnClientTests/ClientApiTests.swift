@@ -969,6 +969,58 @@ func testReadUsesBackoffWhenRetryAfterAllowsIt(value: String) async throws {
   #expect(await transport.requests.count == 3)
 }
 
+@Test func testBlobUploadRetriesATimeoutLikeARead() async throws {
+  // A blob is named by its contents, so repeating its upload can never
+  // apply the write twice: a transient failure is retried on the read
+  // schedule instead of failing the push it belongs to.
+  let transport = FakeTransport([
+    .fail(URLError(.timedOut)),
+    .respond(status: 200, body: Data(#"{"id":"beef"}"#.utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  #expect(try await api.upload(Data("data".utf8)) == "beef")
+  #expect(await transport.requests.count == 2)
+}
+
+@Test func testChunkUploadRidesOutATransientStorm() async throws {
+  // Every blob in a chunk is named by its contents and the answer is
+  // verified id by id, so the chunk is as repeatable as a read. The send's
+  // own transient schedule then rides out a restart's worth of dropped
+  // connections; the three outer attempts alone would exhaust long before
+  // the sixth failure here.
+  let root = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-upload-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let file = root.appendingPathComponent("file.txt")
+  try Data("payload".utf8).write(to: file)
+  var steps: [FakeTransport.Step] = [
+    .respond(status: 200, body: Data(#"{"missing":["one"]}"#.utf8))
+  ]
+  for _ in 0..<5 {
+    steps.append(.fail(URLError(.networkConnectionLost)))
+  }
+  steps.append(.respond(status: 200, body: Data(#"{"ids":["one"]}"#.utf8)))
+  let transport = FakeTransport(steps)
+  let api = try testApi(transport, transientRetry: quickRetry)
+  #expect(try await api.uploadMissing([(blobId: "one", path: file)]) == 1)
+  #expect(await transport.requests.count == 7)
+}
+
+@Test func testWaitForRecoveryAnswersWhetherPositiveEvidenceEndedTheWait() async throws {
+  let monitor = ServerHealthMonitor()
+  // Nothing recovers: the wait runs its pause and answers false, so the
+  // caller retries on its plain backoff schedule without any spread.
+  #expect(try await monitor.waitForRecovery(for: .milliseconds(20)) { false } == false)
+  // Positive evidence ends the wait early and answers true, so the caller
+  // knows its retry is part of the recovery wave and spreads it.
+  await monitor.noteRequestUnreachable()
+  async let recovered = monitor.waitForRecovery(for: .seconds(30)) { false }
+  try await Task.sleep(for: .milliseconds(50))
+  await monitor.noteRequestAnswered()
+  #expect(try await recovered == true)
+}
+
 @Test func testUploadMissingRejectsAnInterleavedChunkEcho() async throws {
   let root = FileManager.default.temporaryDirectory
     .appendingPathComponent("cairn-test-upload-\(UUID().uuidString)")

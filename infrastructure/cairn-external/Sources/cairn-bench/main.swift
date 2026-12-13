@@ -219,9 +219,22 @@ actor RecoveryBenchTransport: ClientTransport {
   private var serving = false
   private var failedAPIRequests = 0
   private(set) var healthRequests = 0
+  /// The first and last API request the recovery wave arrived with, so the
+  /// benchmark can report how spread out the wave was rather than only how
+  /// long recovery took end to end.
+  private var firstServedAt: ContinuousClock.Instant?
+  private var lastServedAt: ContinuousClock.Instant?
 
   init(waiters: Int) {
     self.waiters = waiters
+  }
+
+  /// Nanoseconds between the recovery wave's first and last API request.
+  var recoverySpreadNanoseconds: Int64 {
+    guard let firstServedAt, let lastServedAt else { return 0 }
+    let spread = firstServedAt.duration(to: lastServedAt)
+    return spread.components.seconds * 1_000_000_000
+      + spread.components.attoseconds / 1_000_000_000
   }
 
   func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -241,6 +254,9 @@ actor RecoveryBenchTransport: ClientTransport {
       failedAPIRequests += 1
       throw URLError(.cannotConnectToHost)
     }
+    let now = ContinuousClock.now
+    if firstServedAt == nil { firstServedAt = now }
+    lastServedAt = now
     return (Data("{}".utf8), response)
   }
 }
@@ -893,6 +909,15 @@ do {
         }
         return await transport.healthRequests
       }
+      // The wave's spread, apart from recovery's end-to-end cost: positive
+      // evidence wakes every waiter in the same instant, and spreading the
+      // wave is what keeps a just-recovered server from taking one process's
+      // whole fleet of retries in the same millisecond.
+      emit(
+        label: options.label, caseName: "transport-recovery-spread", files: options.files,
+        fileBytes: options.fileBytes,
+        elapsedNanoseconds: UInt64(max(0, await transport.recoverySpreadNanoseconds)),
+        resources: ResourceSample(), changes: 0, repeatIndex: repeatIndex)
     }
   }
   if options.cases.contains("output-size") {

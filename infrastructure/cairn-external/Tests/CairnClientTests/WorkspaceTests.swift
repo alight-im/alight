@@ -546,6 +546,9 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   func closeChangeset(_ id: UInt64) {
     changesets[id] = (parent: changesets[id]?.parent, state: "landed")
   }
+  func abandonChangeset(_ id: UInt64) {
+    changesets[id] = (parent: changesets[id]?.parent, state: "abandoned")
+  }
   func requestedChangesets() -> [UInt64] { changesetRequests }
   func moveMain(to sequence: UInt64, files: [String: Data], changes: [JSONValue]) {
     historicalItems[mainSequence] = items
@@ -1161,43 +1164,154 @@ func testNewPushRecoversTheChangesetWhoseAnswerWasLost() async throws {
 }
 
 @Test
-func testAnInterruptedPushIsReconciledBeforeAnotherPushCanDuplicateIt() async throws {
+func testAnInterruptedPushIsReconciledEvenAfterTheRequestCloses() async throws {
+  for closedState in ["landed", "abandoned"] {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let api = StatusWorkspaceApi(files: ["file.txt": Data("before".utf8)])
+    let (workspace, store, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+    try writeFile(Data("before".utf8), at: root.appendingPathComponent("file.txt"))
+    let after = Data("after".utf8)
+    let op: JSONValue = .object([
+      "op": .string("put"), "path": .string("file.txt"), "blob": .string(blobId(of: after)),
+      "executable": .bool(false),
+    ])
+    let revision: JSONValue = .object([
+      "number": .number(1), "base": .number(1), "kind": .string("push"),
+      "parentRevision": .null, "ops": .array([op]),
+    ])
+    await api.setRevisions([revision], changeset: 42)
+    await api.setChangesetSummary(.object([
+      "id": .number(42), "title": .string("interrupted"), "description": .string(""),
+      "parent": .null, "state": .string(closedState), "createdAt": .number(Date().timeIntervalSince1970),
+    ]), changeset: 42)
+    if closedState == "landed" {
+      await api.closeChangeset(42)
+    } else {
+      await api.abandonChangeset(42)
+    }
+    try store.save(
+      InterruptedPush(
+        changeset: nil, title: "interrupted", description: "", base: 1, ops: [op],
+        resolution: false, parent: nil, parentRevision: nil, origin: nil, attemptedAt: Date(),
+        creationScanFloor: 0),
+      to: store.workspacesDirectory.appendingPathComponent("status-workspace.push.kten"))
+
+    await #expect(throws: (any Error).self) {
+      try await workspace.push(title: "would duplicate", target: .new)
+    }
+
+    #expect(await workspace.state().changeset == 42)
+    #expect(await api.posts.isEmpty)
+    #expect(!FileManager.default.fileExists(
+      atPath: store.workspacesDirectory.appendingPathComponent("status-workspace.push.kten")
+        .path(percentEncoded: false)))
+  }
+}
+
+@Test
+func testSyncSettlesAnInterruptedPushBeforeRebasing() async throws {
   let scratch = FileManager.default.temporaryDirectory
     .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
   defer { try? FileManager.default.removeItem(at: scratch) }
-  let api = StatusWorkspaceApi(files: ["file.txt": Data("before".utf8)])
+  let before = Data("before".utf8)
+  let api = StatusWorkspaceApi(files: ["file.txt": before])
   let (workspace, store, root) = try makeStatusWorkspace(scratch: scratch, api: api)
-  try writeFile(Data("before".utf8), at: root.appendingPathComponent("file.txt"))
   let after = Data("after".utf8)
+  try writeFile(after, at: root.appendingPathComponent("file.txt"))
   let op: JSONValue = .object([
     "op": .string("put"), "path": .string("file.txt"), "blob": .string(blobId(of: after)),
     "executable": .bool(false),
   ])
-  let revision: JSONValue = .object([
-    "number": .number(1), "base": .number(1), "kind": .string("push"),
-    "parentRevision": .null, "ops": .array([op]),
-  ])
-  await api.setRevisions([revision], changeset: 42)
+  await api.setRevisions([
+    .object([
+      "number": .number(1), "base": .number(1), "kind": .string("push"),
+      "parentRevision": .null, "ops": .array([op]),
+    ])
+  ], changeset: 42)
   await api.setChangesetSummary(.object([
     "id": .number(42), "title": .string("interrupted"), "description": .string(""),
     "parent": .null, "state": .string("open"), "createdAt": .number(Date().timeIntervalSince1970),
   ]), changeset: 42)
+  let journal = store.workspacesDirectory.appendingPathComponent("status-workspace.push.kten")
   try store.save(
     InterruptedPush(
       changeset: nil, title: "interrupted", description: "", base: 1, ops: [op],
       resolution: false, parent: nil, parentRevision: nil, origin: nil, attemptedAt: Date(),
       creationScanFloor: 0),
-    to: store.workspacesDirectory.appendingPathComponent("status-workspace.push.kten"))
+    to: journal)
 
-  await #expect(throws: (any Error).self) {
-    try await workspace.push(title: "would duplicate", target: .new)
-  }
+  let unrelated = Data("main moved independently".utf8)
+  await api.moveMain(
+    to: 2,
+    files: ["file.txt": before, "other.txt": unrelated],
+    changes: [
+      .object(["path": .string("other.txt"), "after": .string(blobId(of: unrelated))])
+    ])
 
-  #expect(await workspace.state().changeset == 42)
-  #expect(await api.posts.isEmpty)
-  #expect(!FileManager.default.fileExists(
-    atPath: store.workspacesDirectory.appendingPathComponent("status-workspace.push.kten")
-      .path(percentEncoded: false)))
+  _ = try await workspace.sync()
+
+  let synced = await workspace.state()
+  #expect(synced.base == 2)
+  #expect(synced.changeset == 42)
+  #expect(!FileManager.default.fileExists(atPath: journal.path(percentEncoded: false)))
+}
+
+@Test
+func testSyncUsesARecoveredLandedPushAsItsMergeBase() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let before = Data("before".utf8)
+  let pushed = Data("pushed".utf8)
+  let mainAfter = Data("main after the landing".utf8)
+  let api = StatusWorkspaceApi(files: ["file.txt": before])
+  let (workspace, store, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try writeFile(pushed, at: root.appendingPathComponent("file.txt"))
+  let op: JSONValue = .object([
+    "op": .string("put"), "path": .string("file.txt"), "blob": .string(blobId(of: pushed)),
+    "executable": .bool(false),
+  ])
+  await api.setRevisions([
+    .object([
+      "number": .number(1), "base": .number(1), "kind": .string("push"),
+      "parentRevision": .null, "ops": .array([op]),
+    ])
+  ], changeset: 42)
+  await api.setChangesetSummary(.object([
+    "id": .number(42), "title": .string("interrupted"), "description": .string(""),
+    "parent": .null, "state": .string("landed"), "landedAs": .number(2),
+    "createdAt": .number(Date().timeIntervalSince1970),
+  ]), changeset: 42)
+  await api.closeChangeset(42)
+  let journal = store.workspacesDirectory.appendingPathComponent("status-workspace.push.kten")
+  try store.save(
+    InterruptedPush(
+      changeset: nil, title: "interrupted", description: "", base: 1, ops: [op],
+      resolution: false, parent: nil, parentRevision: nil, origin: nil, attemptedAt: Date(),
+      creationScanFloor: 0),
+    to: journal)
+  await api.moveMain(
+    to: 2,
+    files: ["file.txt": pushed],
+    changes: [
+      .object(["path": .string("file.txt"), "after": .string(blobId(of: pushed))])
+    ])
+  await api.moveMain(
+    to: 3,
+    files: ["file.txt": mainAfter],
+    changes: [
+      .object(["path": .string("file.txt"), "after": .string(blobId(of: mainAfter))])
+    ])
+
+  let result = try await workspace.sync()
+
+  #expect(result["conflicts"]?.array?.isEmpty == true)
+  #expect(try Data(contentsOf: root.appendingPathComponent("file.txt")) == mainAfter)
+  let synced = await workspace.state()
+  #expect(synced.base == 3)
+  #expect(synced.changeset == nil)
 }
 
 @Test

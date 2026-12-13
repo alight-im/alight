@@ -39,9 +39,11 @@ actor ServerHealthMonitor {
   /// deadline. Waking waiters is O(waiters) once per recovery, not a polling
   /// loop for every millisecond of the outage; the timeout task is cancelled
   /// with the continuation so a short outage never leaves hundreds of sleeper
-  /// tasks alive for the whole original backoff.
+  /// tasks alive for the whole original backoff. The answer is whether
+  /// positive evidence — rather than the deadline or a cancellation — ended
+  /// the wait, so the caller can spread the recovery wave it is part of.
   private struct EvidenceWaiter {
-    var continuation: CheckedContinuation<Void, Never>
+    var continuation: CheckedContinuation<Bool, Never>
     var timeout: Task<Void, Never>?
   }
 
@@ -78,34 +80,46 @@ actor ServerHealthMonitor {
   }
 
   /// Waits up to `pause` for positive recovery evidence, running or joining
-  /// the shared probe loop while waiting. Returns after the full pause when
-  /// no positive evidence arrives: the caller then tries the real request,
-  /// which remains the ultimate health check.
+  /// the shared probe loop while waiting. Returns `true` when positive
+  /// evidence ended the wait early: every waiter wakes in the same instant
+  /// then, so the caller spreading its retry over a short random pause keeps
+  /// one process's recovery wave from hitting a just-recovered server in
+  /// lockstep. Returns `false` after the full pause, when no positive
+  /// evidence arrived: the caller then tries the real request, which remains
+  /// the ultimate health check.
   func waitForRecovery(
     for pause: Duration,
     probe: @escaping @Sendable () async -> Bool
-  ) async throws {
-    guard pause > .zero, state != .online else { return }
+  ) async throws -> Bool {
+    guard pause > .zero, state != .online else { return state == .online }
     waiters += 1
     ensureProbing(probe)
     defer { waiters -= 1 }
-    await waitForEvidence(for: pause)
+    let recovered = await waitForEvidence(for: pause)
     if Task.isCancelled {
       throw CancellationError()
     }
+    return recovered
   }
 
   /// Sleeps until positive evidence or `pause`, whichever comes first. The
   /// timeout task is the one sleeping operation each waiter needs; there is
-  /// no polling while the outage lasts.
-  private func waitForEvidence(for pause: Duration) async {
+  /// no polling while the outage lasts. The answer is whether positive
+  /// evidence, rather than the deadline, ended the wait.
+  private func waitForEvidence(for pause: Duration) async -> Bool {
     let id = nextEvidenceWaiter
     nextEvidenceWaiter += 1
-    await withTaskCancellationHandler {
+    return await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
         evidenceWaiters[id] = EvidenceWaiter(continuation: continuation)
         if Task.isCancelled {
           cancelEvidenceWaiter(id)
+        } else if state == .online {
+          // Recovery may have been proven between joining the probe loop and
+          // registering here: that evidence still wins, or this waiter would
+          // sleep its whole backoff for an outage that is already over.
+          evidenceWaiters.removeValue(forKey: id)
+          continuation.resume(returning: true)
         } else {
           let timeout = Task {
             try? await Task.sleep(for: pause)
@@ -124,7 +138,7 @@ actor ServerHealthMonitor {
   private func timeoutEvidenceWaiter(_ id: UInt64) {
     guard let waiter = evidenceWaiters.removeValue(forKey: id) else { return }
     waiter.timeout?.cancel()
-    waiter.continuation.resume()
+    waiter.continuation.resume(returning: false)
   }
 
   private func cancelEvidenceWaiter(_ id: UInt64) {
@@ -136,7 +150,7 @@ actor ServerHealthMonitor {
     evidenceWaiters.removeAll()
     for waiter in waiters {
       waiter.timeout?.cancel()
-      waiter.continuation.resume()
+      waiter.continuation.resume(returning: true)
     }
   }
 
