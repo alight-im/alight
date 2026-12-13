@@ -271,6 +271,29 @@ struct DaemonReconnectTests {
     }
   }
 
+  /// Duplicate records left by older daemons have one stable owner, decided
+  /// by the registration that still carries the user's work rather than by
+  /// dictionary order. Root spelling differences (here the trailing slash)
+  /// cannot split the duplicates into two projections over one tree.
+  @Test func duplicateRegistrationsAtOneRootRestoreOnlyTheirStableOwner() async throws {
+    let (scratch, store, _, daemon) = try fixture("duplicates", workspaces: 0)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let root = scratch.appendingPathComponent("shared", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let path = root.path(percentEncoded: false)
+    try store.saveWorkspace(WorkspaceState(
+      id: "0000000000000001", repo: "repo", root: path, base: 7,
+      populated: [""]))
+    try store.saveWorkspace(WorkspaceState(
+      id: "ffffffffffffffff", repo: "repo", root: path + "/", base: 7,
+      changeset: 42, populated: [""]))
+
+    await daemon.restore()
+
+    let workspaces = try await daemon.handle("workspaces", .object([:])).array ?? []
+    #expect(workspaces.map { $0["id"]?.string ?? "" } == ["ffffffffffffffff"])
+  }
+
   /// First-time mounts reserve their root for the whole slow registration,
   /// not only for the instant of the overlap check. Two overlapping mounts
   /// cannot both become owners when their registrations interleave.

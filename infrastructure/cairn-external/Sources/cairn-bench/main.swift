@@ -601,6 +601,8 @@ func usage() -> Never {
                           spread lines report probe and API wave width
     daemon-restore        --workspaces saved workspaces reconnecting together;
                           registration concurrency and elapsed restore time
+    daemon-duplicate-restore  --workspaces duplicated workspace registrations
+                          resolving to one stable reconnect each
     daemon-upkeep         --workspaces upkeep checks with the first held open;
                           elapsed until every other workspace finishes
     credential-maintenance  --files daemon maintenance checks against an unchanged,
@@ -1329,6 +1331,58 @@ do {
       let mostActive = await registrations.mostActive
       print(
         "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"daemon-restore-concurrency\",\"workspaces\":\(options.workspaces),\"repeat\":\(repeatIndex),\"registrations\":\(registrationAttempts),\"maxConcurrentRegistrations\":\(mostActive)}"
+      )
+    }
+  }
+
+  if options.cases.contains("daemon-duplicate-restore") {
+    // Fleet machines carry duplicate records left by older racing daemons.
+    // At sixty workspaces the resolution must still be a linear registry
+    // pass and, behaviorally, must start one projection registration per
+    // tree: registering both duplicates is precisely the production failure
+    // this case measures.
+    for repeatIndex in 0..<options.repeats {
+      let restoreHome = options.root.appendingPathComponent(
+        "duplicate-restore-home-\(repeatIndex)", isDirectory: true)
+      let restoreRoots = options.root.appendingPathComponent(
+        "duplicate-restore-roots-\(repeatIndex)", isDirectory: true)
+      let store = LocalStore(home: restoreHome)
+      for index in 0..<options.workspaces {
+        let workspaceRoot = restoreRoots.appendingPathComponent("w\(index)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceRoot, withIntermediateDirectories: true)
+        let path = workspaceRoot.path(percentEncoded: false)
+        try store.saveWorkspace(WorkspaceState(
+          id: "duplicate-a-\(repeatIndex)-\(index)", repo: "bench",
+          root: path, base: 1, populated: [""]))
+        try store.saveWorkspace(WorkspaceState(
+          id: "duplicate-b-\(repeatIndex)-\(index)", repo: "bench",
+          root: path + "/", base: 1, changeset: UInt64(index + 1), populated: [""]))
+      }
+      let registrations = RestoreRegistrations()
+      let platform = RestoreBenchPlatform(
+        backing: BackingPlatform(store: store), registrations: registrations,
+        delayNanoseconds: 20_000_000)
+      let daemon = Daemon(
+        store: store, api: BenchApi(items: []),
+        removeFileProviderDomains: { _ in },
+        removeTreeOperation: { _ in 0 }, treeBytesOperation: { _ in 0 },
+        platform: platform,
+        reconnectDelaySeconds: { _ in 0.01 })
+      _ = try await measure(
+        label: options.label, caseName: "daemon-duplicate-restore", files: options.workspaces,
+        fileBytes: 0, repeatIndex: repeatIndex,
+        changes: { attempts in attempts }
+      ) {
+        await daemon.restore()
+        return await registrations.attempts
+      }
+      let registrationAttempts = await registrations.attempts
+      if registrationAttempts != options.workspaces {
+        throw ClientError(
+          "duplicate restore started \(registrationAttempts) registrations for \(options.workspaces) trees")
+      }
+      print(
+        "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"daemon-duplicate-restore-registrations\",\"workspaces\":\(options.workspaces),\"repeat\":\(repeatIndex),\"registrations\":\(registrationAttempts)}"
       )
     }
   }

@@ -85,6 +85,28 @@ private func tempHome(_ name: String) -> URL {
   try FileManager.default.removeItem(at: home)
 }
 
+@Test func testRotationBackoffWaitsOutAConcurrentConfigWriter() async throws {
+  let home = tempHome("config-refresh-backoff-busy")
+  defer { try? FileManager.default.removeItem(at: home) }
+  try ClientConfig(server: "http://server", token: "cairn_cli_same")
+    .save(homeDirectory: home)
+  let acquired = try ConfigFileLock.acquire(homeDirectory: home, blocking: true)
+  let held = try #require(acquired)
+  let release = Task {
+    try? await Task.sleep(for: .milliseconds(50))
+    held.unlock()
+  }
+
+  // A non-blocking epilogue would lose the verdict merely because another
+  // writer's small atomic replacement was in flight, freeing every queued
+  // client to mint its own doomed replacement. The writer finishing proves
+  // there was no wedged lock; the backoff must survive that race.
+  try ClientConfig.writeTokenRefreshNotBefore(
+    123, homeDirectory: home, server: "http://server", token: "cairn_cli_same")
+  await release.value
+  #expect(ClientConfig.tokenRefreshNotBefore(homeDirectory: home) == 123)
+}
+
 @Test func testSavingAnUnchangedConfigDoesNotReplaceTheFile() throws {
   let home = tempHome("config-idempotent")
   let config = ClientConfig(server: "http://server", token: "same")

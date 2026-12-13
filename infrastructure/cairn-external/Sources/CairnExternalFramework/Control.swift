@@ -1610,6 +1610,91 @@ public actor Daemon {
     }
   }
 
+  /// Every spelling one registration answers to as a tree owner. File
+  /// Provider migration can leave the requested folder and the user-visible
+  /// domain root different; either one naming another registration makes
+  /// the two records owners of the same tree.
+  private nonisolated static func registrationKeys(of state: WorkspaceState) -> Set<String> {
+    Set([state.root, state.requestedRoot].compactMap { $0 }.map { Control.norm($0) })
+  }
+
+  /// The record that may own a duplicated tree. Base order is the existing
+  /// salvage rule: the newer sequence is the one whose local-change meaning
+  /// matches the folder closest. At the same base, keep the record still
+  /// carrying the user's work binding rather than opening a second request
+  /// or losing an unfinished merge; the id is only the final deterministic
+  /// tie-breaker, never input-order luck.
+  private nonisolated static func preferredWorkspaceRegistration(
+    _ first: WorkspaceState, _ second: WorkspaceState
+  ) -> WorkspaceState {
+    if first.base != second.base {
+      return first.base > second.base ? first : second
+    }
+    if (first.merge != nil) != (second.merge != nil) {
+      return first.merge != nil ? first : second
+    }
+    if (first.task != nil) != (second.task != nil) {
+      return first.task != nil ? first : second
+    }
+    if (first.changeset != nil) != (second.changeset != nil) {
+      return first.changeset != nil ? first : second
+    }
+    return first.id < second.id ? first : second
+  }
+
+  /// Groups registrations that name the same tree through any root spelling
+  /// and chooses one stable owner per group. `loadWorkspaces` intentionally
+  /// has no ordering contract: a duplicate group decided by dictionary order
+  /// can change owner on every daemon start, with commands then updating
+  /// different state files for the same folder.
+  private nonisolated static func deduplicatedWorkspaceRegistrations(
+    _ states: [WorkspaceState]
+  ) -> [(keep: WorkspaceState, duplicates: [WorkspaceState])] {
+    let ordered = states.sorted(by: { $0.id < $1.id })
+    var parent = Array(ordered.indices)
+    func representative(_ index: Int) -> Int {
+      if parent[index] != index {
+        parent[index] = representative(parent[index])
+      }
+      return parent[index]
+    }
+    func union(_ first: Int, _ second: Int) {
+      let firstRoot = representative(first)
+      let secondRoot = representative(second)
+      if firstRoot != secondRoot {
+        parent[max(firstRoot, secondRoot)] = min(firstRoot, secondRoot)
+      }
+    }
+    var ownerByKey: [String: Int] = [:]
+    for index in ordered.indices {
+      for key in registrationKeys(of: ordered[index]) {
+        if let other = ownerByKey[key] {
+          union(index, other)
+        } else {
+          ownerByKey[key] = index
+        }
+      }
+    }
+    var statesByGroup: [Int: [WorkspaceState]] = [:]
+    for index in ordered.indices {
+      statesByGroup[representative(index), default: []].append(ordered[index])
+    }
+    return statesByGroup.values.map { states in
+      var keep = states[0]
+      for state in states.dropFirst() {
+        keep = preferredWorkspaceRegistration(keep, state)
+      }
+      let duplicates = states.filter { $0.id != keep.id }
+        .sorted(by: { $0.id < $1.id })
+      return (keep: keep, duplicates: duplicates)
+    }.sorted { first, second in
+      if first.keep.root != second.keep.root {
+        return first.keep.root < second.keep.root
+      }
+      return first.keep.id < second.keep.id
+    }
+  }
+
   private func reconnectAll(_ stored: [WorkspaceState]) async {
     // A pruned workspace has no folder until it is mounted again.
     var states = stored.filter { $0.pruned == nil }
@@ -1654,32 +1739,26 @@ public actor Daemon {
     // restore (often differing only by a trailing slash). Mounting both stacks
     // two FUSE projections over one path and makes status arbitrarily choose
     // one backing store. Keep every record on disk for salvage, but restore
-    // only the newest registration for a root; the skipped backing store is
+    // only one stable registration for a root; the skipped backing store is
     // not deleted or overwritten.
-    var chosen: [String: WorkspaceState] = [:]
-    for state in present {
-      let key = Control.norm(state.root)
-      guard let existing = chosen[key] else {
-        chosen[key] = state
-        continue
-      }
-      let keep = existing.base >= state.base ? existing : state
-      let skip = keep.id == existing.id ? state : existing
-      chosen[key] = keep
-      // The skipped registration never gets a reconnect outcome that would
-      // clear its own pending alias. Aliases shared with the kept workspace
-      // stay pending through that workspace's outcome.
-      let keptRoots = Set([keep.root, keep.requestedRoot].compactMap { $0 }.map { Control.norm($0) })
-      for skippedRoot in [skip.root, skip.requestedRoot].compactMap({ $0 }) {
-        let normalized = Control.norm(skippedRoot)
-        if !keptRoots.contains(normalized) {
-          pendingRoots.remove(normalized)
+    let registrations = Self.deduplicatedWorkspaceRegistrations(present)
+    present = registrations.map(\.keep)
+    for group in registrations {
+      for skip in group.duplicates {
+        // The skipped registration never gets a reconnect outcome that would
+        // clear its own pending alias. Aliases shared with the kept workspace
+        // stay pending through that workspace's outcome.
+        let keptRoots = Self.registrationKeys(of: group.keep)
+        for skippedRoot in [skip.root, skip.requestedRoot].compactMap({ $0 }) {
+          let normalized = Control.norm(skippedRoot)
+          if !keptRoots.contains(normalized) {
+            pendingRoots.remove(normalized)
+          }
         }
+        FileHandle.standardError.write(Data(
+          "cairnd: not reconnecting duplicate workspace \(skip.id) at \(skip.root); using \(group.keep.id) at base \(group.keep.base)\n".utf8))
       }
-      FileHandle.standardError.write(Data(
-        "cairnd: not reconnecting duplicate workspace \(skip.id) at \(skip.root); using \(keep.id) at base \(keep.base)\n".utf8))
     }
-    present = Array(chosen.values)
 
     // Registration and projection setup are independent per workspace. A
     // bounded wave restores a machine of dozens of workspaces in parallel
@@ -2034,7 +2113,14 @@ public actor Daemon {
   private func storedWorkspace(containing cwd: String) -> WorkspaceState? {
     let wanted = Control.norm(cwd)
     var best: (length: Int, state: WorkspaceState)? = nil
-    for state in store.loadWorkspaces() {
+    let stored = store.loadWorkspaces()
+    let active = stored.filter { $0.pruned == nil }
+    // A duplicate owner must be the same one restore chose. Picking through
+    // the raw registry here can forget the other record instead, after which
+    // the skipped duplicate would resurrect the folder on the next start.
+    let candidates = Self.deduplicatedWorkspaceRegistrations(active).map(\.keep)
+      + stored.filter { $0.pruned != nil }
+    for state in candidates {
       for root in [state.requestedRoot, state.root].compactMap({ $0 }) {
         let norm = Control.norm(root)
         guard wanted == norm || wanted.hasPrefix(norm + "\\") else { continue }

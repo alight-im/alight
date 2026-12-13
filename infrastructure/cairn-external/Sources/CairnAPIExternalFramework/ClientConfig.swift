@@ -18,6 +18,12 @@ public struct ClientConfig: Codable, Sendable, Equatable {
   /// config object rather than a side file so credential writes, readers and
   /// future clients all treat it as part of the one atomic credential state.
   static let tokenRefreshNotBeforeKey = "tokenRefreshNotBefore"
+  /// How long the rotation-failure epilogue may wait for an in-flight
+  /// config writer before deciding the machine-wide backoff could not be
+  /// recorded. Config critical sections are small file replacements, so one
+  /// second is coordination with a live writer, not permission to hang
+  /// behind a wedged one.
+  static let tokenRefreshBackoffWriteLockWait: TimeInterval = 1
 
   /// The server address(es) — a comma-separated group is allowed.
   public var server: String
@@ -299,11 +305,16 @@ public struct ClientConfig: Codable, Sendable, Equatable {
     _ notBefore: TimeInterval, homeDirectory: URL,
     server: String, token: String
   ) throws {
-    // This is a best-effort epilogue on an operation path, not a writer that
-    // may stall it behind a wedged peer: the rotation lock has already stopped
-    // the machine's other minters, and the usual outage case finds this lock
-    // free at once.
-    guard let lock = try ConfigFileLock.acquire(homeDirectory: homeDirectory, blocking: false)
+    // A writer in flight is usually finishing a small atomic replacement.
+    // Wait briefly for it rather than losing the one machine-wide backoff
+    // and letting every queued minter make its own doomed request; the lock
+    // acquisition itself is still bounded, so a wedged writer cannot hang
+    // the operation that happened to notice the rotation failure. Once the
+    // writer finishes, the credential comparison below decides whether its
+    // login made this backoff unnecessary.
+    guard let lock = try ConfigFileLock.acquire(
+      homeDirectory: homeDirectory, blocking: true,
+      maximumWait: tokenRefreshBackoffWriteLockWait)
     else { return }
     defer { lock.unlock() }
     let path = homeDirectory.appendingPathComponent("config.json")
