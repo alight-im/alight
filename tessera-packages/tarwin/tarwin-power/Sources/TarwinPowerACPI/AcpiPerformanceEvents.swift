@@ -100,7 +100,8 @@ public enum AcpiPerformanceNotifyOutcome: Equatable, Sendable {
   /// or yielded no state in the CPU's `_PSS`. The CPU and cluster input are
   /// invalid until a later notification yields a valid limit.
   case ceilingInvalidated(cpu: UInt32, cluster: UInt32)
-  /// Notify 0x81: the processor's `_CST` idle-state table changed.
+  /// Notify 0x81: the processor's `_CST` idle-state table changed; ACPI
+  /// directs composition to re-evaluate its `_CSD` dependencies as well.
   case idleStatesChanged(cpu: UInt32)
   /// Notify 0x82: the processor's throttling control input changed.
   case throttlingChanged(cpu: UInt32)

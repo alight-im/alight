@@ -1461,6 +1461,123 @@ final class PageTableEntryValidationTests: XCTestCase {
         format: encryptedFormat))
   }
 
+  func testAarch64RootSlotsAreExactPublicationState() {
+    let table = arm(address: 0x1_0000_0000, table: true)
+    let width = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: false, addressing: .architecturalMaximum)
+    let lpa2 = ProtectedPageTableFormat.aarch64(
+      lpa2: true, permissionIndirection: false, addressing: .architecturalMaximum)
+
+    // Without slot evidence root validation keeps the union needed by
+    // inspection. A table descriptor is otherwise the same branch encoding
+    // in either half because aarch64 table entries carry no hierarchical
+    // permission bits.
+    XCTAssertTrue(allowed(table, .aarch64, depth: 3, space: .user, role: .pageTable, format: width))
+    XCTAssertTrue(allowed(table, .aarch64, depth: 3, space: .kernel, role: .pageTable, format: width))
+
+    // Tarwin's user range is below 2^47 in both descriptor formats. One
+    // 16 KiB root page has 2,048 cells, but that range reaches only root
+    // slot zero. Every other nonzero branch in a user root is foreign
+    // publication state even though cells outside the input width are never
+    // architecturally walked.
+    XCTAssertTrue(
+      allowed(
+        table, .aarch64, depth: 3, space: .user, role: .pageTable,
+        format: width, entryIndex: 0))
+    XCTAssertFalse(
+      allowed(
+        table, .aarch64, depth: 3, space: .user, role: .pageTable,
+        format: width, entryIndex: 1))
+    XCTAssertFalse(
+      allowed(
+        table, .aarch64, depth: 3, space: .user, role: .pageTable,
+        format: width, entryIndex: 2047))
+    XCTAssertTrue(
+      allowed(
+        table, .aarch64, depth: 3, space: .user, role: .pageTable,
+        format: lpa2, entryIndex: 0))
+    XCTAssertFalse(
+      allowed(
+        table, .aarch64, depth: 3, space: .user, role: .pageTable,
+        format: lpa2, entryIndex: 31))
+
+    // In the 48-bit regime Tarwin's kernel range is the upper 2^47 bytes of
+    // a 48-bit upper input half, exactly root slot one. Slot zero is the
+    // lower half of that input range, which the kernel composition never
+    // uses for kernel objects, devices or the direct map.
+    XCTAssertFalse(
+      allowed(
+        table, .aarch64, depth: 3, space: .kernel, role: .pageTable,
+        format: width, entryIndex: 0))
+    XCTAssertTrue(
+      allowed(
+        table, .aarch64, depth: 3, space: .kernel, role: .pageTable,
+        format: width, entryIndex: 1))
+    XCTAssertFalse(
+      allowed(
+        table, .aarch64, depth: 3, space: .kernel, role: .pageTable,
+        format: width, entryIndex: 2))
+
+    // FEAT_LPA2 widens the kernel input half to 52 bits and Tarwin uses the
+    // whole upper half, so its thirty-two architectural root slots are all
+    // valid branch positions. The remaining cells of the 2,048-entry root
+    // page stay outside the machine's publication vocabulary.
+    XCTAssertTrue(
+      allowed(
+        table, .aarch64, depth: 3, space: .kernel, role: .pageTable,
+        format: lpa2, entryIndex: 0))
+    XCTAssertTrue(
+      allowed(
+        table, .aarch64, depth: 3, space: .kernel, role: .pageTable,
+        format: lpa2, entryIndex: 31))
+    XCTAssertFalse(
+      allowed(
+        table, .aarch64, depth: 3, space: .kernel, role: .pageTable,
+        format: lpa2, entryIndex: 32))
+    XCTAssertFalse(
+      allowed(
+        table, .aarch64, depth: 3, space: .kernel, role: .pageTable,
+        format: lpa2, entryIndex: 2047))
+
+    // The restriction is positional root evidence, not a narrower branch
+    // rule: lower levels use every one of their 2,048 cells, and writing
+    // zero remains the canonical way to remove foreign or retired state
+    // even in a slot no constructor publishes.
+    XCTAssertTrue(
+      allowed(
+        table, .aarch64, depth: 2, space: .user, role: .pageTable,
+        format: width, entryIndex: 2047))
+    XCTAssertTrue(
+      allowed(
+        0, .aarch64, depth: 3, space: .user, role: nil,
+        format: width, entryIndex: 2047))
+
+    // Spaceless inspection with exact position but no target half decodes
+    // the union of slots produced in either half. In the 48-bit format that
+    // is slots zero and one; in LPA2 the kernel half's zero through
+    // thirty-one already includes the user slot.
+    XCTAssertNotNil(
+      decodePageTableEntry(
+        table, architecture: .aarch64, depthFromLeaf: 3,
+        format: width, entryIndex: 0))
+    XCTAssertNotNil(
+      decodePageTableEntry(
+        table, architecture: .aarch64, depthFromLeaf: 3,
+        format: width, entryIndex: 1))
+    XCTAssertNil(
+      decodePageTableEntry(
+        table, architecture: .aarch64, depthFromLeaf: 3,
+        format: width, entryIndex: 2))
+    XCTAssertNotNil(
+      decodePageTableEntry(
+        table, architecture: .aarch64, depthFromLeaf: 3,
+        format: lpa2, entryIndex: 31))
+    XCTAssertNil(
+      decodePageTableEntry(
+        table, architecture: .aarch64, depthFromLeaf: 3,
+        format: lpa2, entryIndex: 32))
+  }
+
   func testAarch64TableDescriptorsAreExact() {
     let table = arm(address: 0x1_0000_0000, table: true)
     let width = ProtectedPageTableFormat.aarch64(
@@ -2970,10 +3087,10 @@ final class PageTableEntryValidationTests: XCTestCase {
 
   func testValidationCostDoesNotGrowWithTheNumberOfEntriesWritten() throws {
     // Repository performance rule: one store's validation is a fixed decode
-    // and one role lookup, including a root branch's exact slot vocabulary
-    // and protected-memory encryption comparison. Compare the per-entry cost
-    // of a small and a large mixed leaf/branch batch; a per-entry cost that
-    // grew with history would show here.
+    // and one role lookup, including exact root-slot vocabularies on x64 and
+    // aarch64 and protected-memory encryption comparison. Compare the
+    // per-entry cost of a small and a large mixed leaf/branch batch; a
+    // per-entry cost that grew with history would show here.
     let addressing = try XCTUnwrap(
       X64PageTableAddressing(
         hostAddressBits: 48, amdEncryptedDataAddressBits: 43,
@@ -2982,28 +3099,42 @@ final class PageTableEntryValidationTests: XCTestCase {
       la57: false, page1GiB: false, addressing: addressing,
       protectedMemoryEncryption: .amdEncrypted, dirtyTracking: true)
     let encryptionBit = UInt64(1) << 46
+    let aarch64Format = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: false, addressing: .architecturalMaximum)
     func perEntry(_ count: Int) -> Double {
       var best = UInt64.max
       for _ in 0..<5 {
         var admitted = 0
         let start = DispatchTime.now().uptimeNanoseconds
         for index in 0..<count {
-          let address = UInt64(index) << 12
+          let address = UInt64(index & 0xff) << 14
           let branch = index & 15 == 0
-          var word = x64(address: address, writable: true, user: true) | 0x60
-          if branch {
-            word = x64(address: address, writable: true, user: true, noExecute: false)
-              | encryptionBit
+          let aarch64 = index & 32 != 0
+          let word: UInt64
+          let architecture: CpuArchitecture
+          let activeFormat: ProtectedPageTableFormat
+          if aarch64 {
+            architecture = .aarch64
+            activeFormat = aarch64Format
+            word = branch
+              ? arm(address: address, table: true)
+              : arm(address: address, userAccess: true, readOnly: true)
           } else {
-            word |= UInt64(1) << 11
+            architecture = .x64
+            activeFormat = format
+            if branch {
+              word = x64(address: address, writable: true, user: true, noExecute: false)
+                | encryptionBit
+            } else {
+              word = x64(address: address, writable: true, user: true) | 0x60
+                | (UInt64(1) << 11)
+            }
           }
           if pageTableEntryWriteAllowed(
-            word, architecture: .x64,
+            word, architecture: architecture,
             depthFromLeaf: branch ? 3 : 0, space: .user,
-            targetRole: { physical, _ in
-              ((physical >> 12) & 15) == 0 ? .pageTable : .anonymous
-            },
-            format: format, entryIndex: 3)
+            targetRole: { _, _ in branch ? .pageTable : .anonymous },
+            format: activeFormat, entryIndex: 0)
           {
             admitted += 1
           }

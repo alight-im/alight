@@ -69,6 +69,12 @@ final class HostedBlockingGroupOwnerTests: XCTestCase {
       once.beginCurrentThreadBlocking(context: 1, precedence: 1, machine: machine))
     XCTAssertNil(once.finishCurrentThreadBlocking(machine: machine))
     XCTAssertNil(once.abandonCurrentThreadBlocking(machine: machine))
+    var unboundOnceTryBodyRuns = 0
+    XCTAssertNil(
+      once.tryExecuteCurrentThreadBlocking(context: 1, precedence: 1, machine: machine) {
+        unboundOnceTryBodyRuns += 1
+      })
+    XCTAssertEqual(unboundOnceTryBodyRuns, 0)
     XCTAssertEqual(
       once.once.begin(thread: 9, context: 9, precedence: 1), .execute)
     XCTAssertEqual(once.once.abandon(thread: 9), .idle)
@@ -172,6 +178,86 @@ final class HostedBlockingGroupOwnerTests: XCTestCase {
       return XCTFail("bound abandon did not hand execution to the waiter")
     }
     XCTAssertEqual(finishGroupOwner(waiter), .execute)
+  }
+
+  /// Bound nonblocking once execution preserves exact running and complete
+  /// evidence without parking or manufacturing waiter storage, while a fresh
+  /// once admitted through the same binding executes and publishes permanent
+  /// completion through the hosted machine.
+  func testOnceBoundTryExecuteRunningCompleteAndSuccess() throws {
+    let runningOnce = try XCTUnwrap(HostedOnce(capacity: 2))
+    let freshOnce = try XCTUnwrap(HostedOnce(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    XCTAssertEqual(
+      runningOnce.once.begin(thread: 9, context: 11, precedence: 1),
+      .execute)
+    var runningBodyRuns = 0
+    XCTAssertEqual(
+      runningOnce.tryExecuteCurrentThreadBlocking(
+        context: 12, precedence: 3, machine: machine
+      ) {
+        runningBodyRuns += 1
+      },
+      .running)
+    XCTAssertEqual(runningBodyRuns, 0)
+    XCTAssertEqual(runningOnce.once.queuedCount(), 0)
+    XCTAssertEqual(runningOnce.once.finish(thread: 9), .completed(woken: 0))
+
+    var completeBodyRuns = 0
+    XCTAssertEqual(
+      runningOnce.tryExecuteCurrentThreadBlocking(
+        context: 12, precedence: 3, machine: machine
+      ) {
+        completeBodyRuns += 1
+      },
+      .complete)
+    XCTAssertEqual(completeBodyRuns, 0)
+
+    var freshBodyRuns = 0
+    XCTAssertEqual(
+      freshOnce.tryExecuteCurrentThreadBlocking(
+        context: 12, precedence: 3, machine: machine
+      ) {
+        freshBodyRuns += 1
+      },
+      .executed)
+    XCTAssertEqual(freshBodyRuns, 1)
+    XCTAssertTrue(freshOnce.once.isComplete())
+  }
+
+  /// The bound interrupt form preserves the primitive's independent masked
+  /// admission and completion edges while leaving the initialization body
+  /// outside every architecture mask.
+  func testOnceBoundTryExecuteInterruptsMaskPrimitiveEdgesOnly() throws {
+    let once = try XCTUnwrap(HostedOnce(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 91
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    XCTAssertEqual(
+      once.tryExecuteCurrentThreadBlockingInterrupts(
+        context: 11, precedence: 1, machine: machine,
+        mask: mask, restore: restore
+      ) {
+        events.append("body")
+      },
+      .executed)
+    XCTAssertEqual(events, [
+      "mask", "restore:91",
+      "body",
+      "mask", "restore:91",
+    ])
   }
 
   /// A condition wait through the bound form performs the exact

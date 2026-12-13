@@ -220,6 +220,50 @@ extension HostedOnce {
       pause: pause, deadline: deadline, machine: &boundary,
       mask: mask, restore: restore, body)
   }
+
+  /// Execute one scoped initialization attempt through the calling thread's
+  /// machine binding only when executor admission is immediately available.
+  /// The primitive composition preserves complete, running and invalid
+  /// evidence exactly, manufactures no waiter behind a running executor and
+  /// never parks this caller. Nil is answered before touching once state
+  /// when this host thread owns no binding. A normal body return publishes
+  /// permanent completion through the machine before `.executed` escapes,
+  /// while a throw first publishes retryable abandonment through the same
+  /// machine and then rethrows unchanged.
+  public func tryExecuteCurrentThreadBlocking(
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine,
+    _ body: () throws -> Void
+  ) rethrows -> BlockingOnceTryExecutionResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return try once.tryExecuteBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, body)
+  }
+
+  /// Interrupt-safe form of `tryExecuteCurrentThreadBlocking`. Admission,
+  /// completion and abandonment remain independent masked primitive edges;
+  /// there is no park and the arbitrary initialization body is unmasked. Nil
+  /// binding evidence is still produced before any state access.
+  public func tryExecuteCurrentThreadBlockingInterrupts(
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> Void
+  ) rethrows -> BlockingOnceTryExecutionResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return try once.tryExecuteBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary,
+      mask: mask, restore: restore, body)
+  }
 }
 
 extension HostedCondition {

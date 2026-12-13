@@ -29,8 +29,9 @@ import PackageDescription
 // address-queue sleeper-slot binding and exact current-thread blocking waits,
 // and current-thread blocking forms of the hosted sleeping mutex,
 // reader-writer lock, exactly-once cell including bound scoped execution
-// whose throwing attempts are abandoned before their error escapes, condition
-// variable, phase barrier,
+// whose throwing attempts are abandoned before their error escapes and bound
+// scoped nonblocking execution whose exact running evidence manufactures no
+// waiter, condition variable, phase barrier,
 // work group, counting semaphore, countdown latch, event, fixed-party
 // barrier, wait queue, completion, edge wait queue, thread parker and
 // bounded word queue whose kernel-thread identity is the machine binding's,

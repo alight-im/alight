@@ -255,8 +255,8 @@ public actor ClientApi {
 
   /// The server group and token in use, after taking in any change to the
   /// followed `config.json`.
-  public func settings() -> (server: String, token: String) {
-    followConfig()
+  public func settings() async -> (server: String, token: String) {
+    await followConfig()
     return (server, token)
   }
 
@@ -284,7 +284,7 @@ public actor ClientApi {
 
   /// Takes in the followed `config.json` when it changed since it was last
   /// read. One `stat` when it did not.
-  private func followConfig() {
+  private func followConfig() async {
     guard let followed else { return }
     let stamp = followed.stamp()
     guard let stamp, stamp != followedStamp else { return }
@@ -301,8 +301,9 @@ public actor ClientApi {
     guard !servers.isEmpty, !config.token.isEmpty else { return }
     followedStamp = stamp
     let followedServer = servers.joined(separator: ",")
-    let replacingCredential = followedServer != server || config.token != token
-    if followedServer != server {
+    let serverChanged = followedServer != server
+    let replacingCredential = serverChanged || config.token != token
+    if serverChanged {
       roots = servers.map { "\($0)/api" }
       server = followedServer
       current = 0
@@ -316,6 +317,15 @@ public actor ClientApi {
       cliTokenRefreshNotBefore = 0
     }
     cliTokenRotationSuppressed = false
+    if serverChanged {
+      // Offline or online evidence gathered from the group just left says
+      // nothing about this one. In particular a recovered old server must
+      // not shortcut the first backoff on the new one, nor an old outage
+      // keep probing the wrong address. The local settings are all in
+      // place before this suspension, so a request entering while it is
+      // awaited never sees half of the login.
+      await health.noteServerGroupChanged()
+    }
   }
 
   /// Mints an independent CLI credential from the credential this client is
@@ -354,7 +364,7 @@ public actor ClientApi {
   /// has its credential renewed before expiry. It never throws; a failure is
   /// retried on a later maintenance pass or request.
   public func maintainCredentials() async {
-    followConfig()
+    await followConfig()
     await refreshFollowedCliTokenIfNeeded()
   }
 
@@ -650,10 +660,12 @@ public actor ClientApi {
     idempotent: Bool = false,
     _ makeRequest: (String) throws -> URLRequest
   ) async throws -> (Data, HTTPURLResponse) {
-    followConfig()
+    await followConfig()
     await refreshFollowedCliTokenIfNeeded()
     let start = current
     var lastError: Error? = nil
+    var groupAnswered = false
+    var groupUnreachable = false
     for offset in 0..<roots.count {
       let index = (start + offset) % roots.count
       var request = try makeRequest(roots[index])
@@ -669,12 +681,14 @@ public actor ClientApi {
         if Self.loadShedRetryAfter(reply.1) != nil {
           // The load shedder is part of the server application and answers
           // before routing. Busy is not offline.
+          groupAnswered = true
           await health.noteRequestAnswered()
         } else if [502, 503, 504].contains(reply.1.statusCode) {
-          await health.noteRequestUnreachable()
+          groupUnreachable = true
         } else {
           // Any other HTTP answer proves that the server application was
           // reached, even when it refuses this particular request.
+          groupAnswered = true
           await health.noteRequestAnswered()
         }
         if offset + 1 < roots.count,
@@ -684,17 +698,26 @@ public actor ClientApi {
           lastError = ClientError("\(roots[index]) is unavailable")
           continue
         }
+        if offset + 1 == roots.count, groupUnreachable, !groupAnswered {
+          await health.noteRequestGroupUnreachable()
+        }
         current = index
         return reply
       } catch let error as URLError {
         // Cancellation and client-side URL mistakes are not evidence about
         // the server; network reachability failures are.
         if error.code.retriesOnNextServer {
-          await health.noteRequestUnreachable()
+          groupUnreachable = true
         }
         guard error.code.retriesOnNextServer
           && (idempotent || error.code.provesTheRequestNeverArrived)
         else {
+          // A write whose fate is uncertain may not ask the other members,
+          // so their reachability stays unknown; with only one member the
+          // failure already is the group's answer.
+          if roots.count == 1, groupUnreachable {
+            await health.noteRequestGroupUnreachable()
+          }
           throw error
         }
         lastError = error
@@ -702,6 +725,13 @@ public actor ClientApi {
       }
       // Any other failure — a bad URL, a cancelled task, a TLS error —
       // fails the request, Rust `Err(e) => return Err(e.into())`.
+    }
+    // Offline evidence belongs to the server group, not to one member of
+    // it. A member that refuses a connection while the request is failing
+    // over says nothing by itself; only when every server the request was
+    // allowed to try has failed without any answer is the group offline.
+    if groupUnreachable, !groupAnswered {
+      await health.noteRequestGroupUnreachable()
     }
     throw lastError ?? ClientError("no server answered")
   }
@@ -713,7 +743,7 @@ public actor ClientApi {
   /// reachable; a request that needs a route that is still down will discover
   /// that authoritative fact when it is retried.
   private func probeServersOnce() async -> Bool {
-    followConfig()
+    await followConfig()
     guard !roots.isEmpty else { return false }
     let start = current
     for offset in 0..<roots.count {

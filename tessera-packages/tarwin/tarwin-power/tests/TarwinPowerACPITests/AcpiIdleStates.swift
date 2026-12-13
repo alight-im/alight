@@ -123,6 +123,38 @@ final class AcpiIdleStateTests: XCTestCase {
     XCTAssertEqual(decodedC1.states(cpu: 0).map(\.entry), [.monitorWait(0), .portRead(0x415)])
   }
 
+
+  func testStateOriginsJoinFilteredTablesToRawCStateIndexes() throws {
+    var acpi = loaded(x64Table)
+    let decoded = try idleWithOrigins(
+      &acpi, platform(.x64(monitorWaitSubstates: threeCStates)), uids: [0, 1, 2]
+    ).get()
+    XCTAssertEqual(decoded.origins(cpu: 0), [.cState(0), .cState(1), .cState(2)])
+    // CPU1's memory-register C-state is dropped, but the surviving port read
+    // remains raw `_CST` entry one rather than becoming index zero.
+    XCTAssertEqual(decoded.origins(cpu: 1), [.cState(0), .cState(1)])
+    XCTAssertEqual(
+      decoded.origins(cpu: 2), [.lowPowerIdle, .lowPowerIdle, .lowPowerIdle])
+  }
+
+  func testAnInsertedArchitecturalWaitIsNotACStateOrigin() throws {
+    var acpi = loaded(x64Table)
+    let decoded = try idleWithOrigins(
+      &acpi, platform(.x64(monitorWaitSubstates: nil)), uids: [2]
+    ).get()
+    XCTAssertEqual(decoded.states(cpu: 0).map(\.entry), [.architectural, .portRead(0x416)])
+    XCTAssertEqual(decoded.origins(cpu: 0), [.architecturalWait, .lowPowerIdle])
+  }
+
+  func testOriginStorageTooSmallIsRefused() {
+    var acpi = loaded(x64Table)
+    XCTAssertEqual(
+      idleWithOrigins(
+        &acpi, platform(.x64(monitorWaitSubstates: threeCStates)), uids: [0],
+        stateCapacity: 3, originCapacity: 2
+      ).failure, .capacity)
+  }
+
   func testLowPowerIdleIsReadBeforeCStates() throws {
     var acpi = loaded(x64Table)
     let decoded = try idle(
@@ -188,8 +220,8 @@ final class AcpiIdleStateTests: XCTestCase {
     XCTAssertEqual(idle(&acpi, platform(.arm), uids: [3]).failure, .evaluation)
     // A latency wider than the field.
     XCTAssertEqual(idle(&acpi, platform(.arm), uids: [4]).failure, .malformedState)
-    // The same state twice.
-    XCTAssertEqual(idle(&acpi, platform(.arm), uids: [5]).failure, .invalidTable)
+    // The same C-state register twice.
+    XCTAssertEqual(idle(&acpi, platform(.arm), uids: [5]).failure, .malformedState)
     // A C-state type that does not exist, and a register that is none.
     let x64 = platform(.x64(monitorWaitSubstates: nil))
     XCTAssertEqual(idle(&acpi, x64, uids: [6]).failure, .malformedState)

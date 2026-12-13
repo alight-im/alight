@@ -189,6 +189,45 @@ private actor RetryAfterTransport: ClientTransport {
   }
 }
 
+/// The first group member is down while the second's answer is still in
+/// flight. The member failure must not become group offline evidence before
+/// failover has had its answer.
+private actor FailoverInFlightTransport: ClientTransport {
+  private var secondOpen = false
+  private var secondWaiters: [CheckedContinuation<Void, Never>] = []
+  private(set) var secondStarted = false
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    let url = request.url ?? URL(filePath: "/")
+    if url.host() == "down" {
+      throw URLError(.cannotConnectToHost)
+    }
+    secondStarted = true
+    await waitForSecond()
+    return (Data("{}".utf8), try FakeTransport.response(url: url, status: 200))
+  }
+
+  func openSecond() {
+    secondOpen = true
+    let waiters = secondWaiters
+    secondWaiters.removeAll()
+    for waiter in waiters {
+      waiter.resume()
+    }
+  }
+
+  private func waitForSecond() async {
+    if secondOpen { return }
+    await withCheckedContinuation { continuation in
+      if secondOpen {
+        continuation.resume()
+      } else {
+        secondWaiters.append(continuation)
+      }
+    }
+  }
+}
+
 /// The API fails once and then recovers while `/health` keeps answering
 /// 500: the sequence a sticky health verdict must never be able to hide.
 private actor FalseNegativeHealthTransport: ClientTransport {
@@ -204,6 +243,45 @@ private actor FalseNegativeHealthTransport: ClientTransport {
     apiRequests += 1
     if apiRequests == 1 { throw URLError(.cannotConnectToHost) }
     return (Data("{}".utf8), try FakeTransport.response(url: url, status: 200))
+  }
+}
+
+/// Counts recovery-probe invocations so a test can wait until a waiter has
+/// truly registered rather than racing the monitor's first probe.
+private actor ProbeCounter {
+  private(set) var calls = 0
+
+  func note() {
+    calls += 1
+  }
+}
+
+/// Holds one probe in flight until the test has crossed the state boundary
+/// the probe is meant not to survive.
+private actor ProbeGate {
+  private var isOpen = false
+  private var waiters: [CheckedContinuation<Void, Never>] = []
+  private(set) var entered = false
+
+  func wait() async {
+    entered = true
+    if isOpen { return }
+    await withCheckedContinuation { continuation in
+      if isOpen {
+        continuation.resume()
+      } else {
+        waiters.append(continuation)
+      }
+    }
+  }
+
+  func open() {
+    isOpen = true
+    let waiting = waiters
+    waiters.removeAll()
+    for waiter in waiting {
+      waiter.resume()
+    }
   }
 }
 
@@ -397,6 +475,28 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   let requests = await transport.requests
   #expect(requests.count == 2)
   #expect(requests[1].url?.host() == "b")
+}
+
+@Test func testOneMemberDownIsNotOfflineEvidenceWhileFailoverRuns() async throws {
+  let transport = FailoverInFlightTransport()
+  let api = try testApi(transport, server: "http://down,http://up")
+  let answer = Task {
+    _ = try await api.get("/repos")
+  }
+  let clock = ContinuousClock()
+  let started = clock.now
+  while await transport.secondStarted == false {
+    guard started.duration(to: clock.now) < .seconds(2) else {
+      Issue.record("failover never reached the second server")
+      return
+    }
+    try await Task.sleep(for: .milliseconds(1))
+  }
+  // The first member is down, but the group may still answer through the
+  // second. Health evidence is only offline once failover itself has failed.
+  #expect(await api.serverHealth() != .offline)
+  await transport.openSecond()
+  try await answer.value
 }
 
 @Test func testAReadFailsOverABadGateway() async throws {
@@ -1014,11 +1114,66 @@ func testReadUsesBackoffWhenRetryAfterAllowsIt(value: String) async throws {
   #expect(try await monitor.waitForRecovery(for: .milliseconds(20)) { false } == false)
   // Positive evidence ends the wait early and answers true, so the caller
   // knows its retry is part of the recovery wave and spreads it.
-  await monitor.noteRequestUnreachable()
+  await monitor.noteRequestGroupUnreachable()
   async let recovered = monitor.waitForRecovery(for: .seconds(30)) { false }
   try await Task.sleep(for: .milliseconds(50))
   await monitor.noteRequestAnswered()
   #expect(try await recovered == true)
+}
+
+@Test func testServerGroupChangeWakesOldEvidenceWaitersWithoutRecovery() async throws {
+  let monitor = ServerHealthMonitor()
+  let probes = ProbeCounter()
+  await monitor.noteRequestGroupUnreachable()
+  async let waiting = monitor.waitForRecovery(for: .seconds(30)) {
+    await probes.note()
+    return false
+  }
+  let clock = ContinuousClock()
+  let started = clock.now
+  while await probes.calls == 0 {
+    guard started.duration(to: clock.now) < .seconds(2) else {
+      Issue.record("the recovery waiter never started probing")
+      return
+    }
+    try await Task.sleep(for: .milliseconds(1))
+  }
+  await monitor.noteServerGroupChanged()
+  // The waiter retries at once on the new group, but the answer is not
+  // positive recovery evidence and must not be spread as part of a wave.
+  #expect(try await waiting == false)
+}
+
+@Test func testServerGroupChangeForgetsOldEvidence() async {
+  let monitor = ServerHealthMonitor()
+  await monitor.noteRequestGroupUnreachable()
+  await monitor.noteServerGroupChanged()
+  #expect(await monitor.state == .unknown)
+}
+
+@Test func testServerGroupChangeDiscardsInFlightPositiveProbeFromOldGroup() async throws {
+  let monitor = ServerHealthMonitor()
+  let gate = ProbeGate()
+  async let healthy = monitor.check {
+    await gate.wait()
+    return true
+  }
+  let clock = ContinuousClock()
+  let started = clock.now
+  while await gate.entered == false {
+    guard started.duration(to: clock.now) < .seconds(2) else {
+      Issue.record("the health check never started probing")
+      return
+    }
+    try await Task.sleep(for: .milliseconds(1))
+  }
+  await monitor.noteServerGroupChanged()
+  await gate.open()
+  // The probe did answer healthy, but on the group the client just left.
+  // Positive evidence may race a failure on one group; it may not cross a
+  // server-group boundary and wake the new group's waiters as a recovery.
+  #expect(await healthy == true)
+  #expect(await monitor.state == .unknown)
 }
 
 @Test func testUploadMissingRejectsAnInterleavedChunkEcho() async throws {

@@ -866,7 +866,7 @@ final class PacketdrillTests: XCTestCase {
       +0.001 > . 1:1(0) ack 1 win 4096
       +0.001 < . 1:101(100) ack 1 win 60000
       +0.005 < . 101:201(100) ack 1 win 60000
-      +0.005 > . 1:1(0) ack 201 win 4096
+      +0.005 > . 1:1(0) ack 201 win 3896
       +0.001 read(3, x, 200) = 200
       """
     guard let script = DrillParse.script(scriptText) else {
@@ -909,7 +909,7 @@ final class PacketdrillTests: XCTestCase {
       +0.001 < R 5:5(0) win 60000
       +0.001 > . 1:1(0) ack 1 win 4096
       +0.001 < . 1:11(10) ack 1 win 60000
-      +0.001 > . 1:1(0) ack 11 win 4096
+      +0.001 > . 1:1(0) ack 11 win 4086
       +0.001 read(3, x, 10) = 10
       """
     guard let script = DrillParse.script(scriptText) else {
@@ -931,7 +931,7 @@ final class PacketdrillTests: XCTestCase {
       +0.001 < S. 500:500(0) ack 1 win 60000
       +0.001 > . 1:1(0) ack 1 win 4096
       +0.001 < . 1:11(10) ack 1 win 60000
-      +0.001 > . 1:1(0) ack 11 win 4096
+      +0.001 > . 1:1(0) ack 11 win 4086
       +0.001 read(3, x, 10) = 10
       """
     guard let script = DrillParse.script(scriptText) else {
@@ -946,6 +946,8 @@ final class PacketdrillTests: XCTestCase {
       // without the option is silently discarded. If the first hundred
       // bytes were accepted by mistake, the second hundred would advance
       // the cumulative ACK to 201 instead of being out of order at 101.
+      // TS.Recent still echoes 200: RFC 7323 does not move it forward on
+      // a future out-of-order sequence edge.
       0 socket(2, 1, 6) = 3
       0.001 bind(3, 16) = 0
       0.002 listen(3, 4) = 0
@@ -955,7 +957,7 @@ final class PacketdrillTests: XCTestCase {
       0.004 accept(3, 16) = 4
       0.005 < . 1:101(100) ack 1 win 20000
       0.006 < . 101:201(100) ack 1 win 20000 <nop,nop,TS val 201 ecr 3>
-      0.006 > . 1:1(0) ack 1 <sack 101:201,nop,nop,nop,nop,TS val 6 ecr 201>
+      0.006 > . 1:1(0) ack 1 <sack 101:201,nop,nop,nop,nop,TS val 6 ecr 200>
       """
     guard let script = DrillParse.script(scriptText) else {
       return XCTFail("packetdrill mandatory-timestamp script did not parse")

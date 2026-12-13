@@ -216,21 +216,27 @@ final class NetPumpIcmpTests: XCTestCase {
 
   // MARK: - ICMP error demux / PMTUD
 
+  private func establishedWithOutstandingData(_ pump: NetPump, _ id: UInt64) {
+    established(pump, id)
+    let sink = BoxSink()
+    XCTAssertEqual(pump.write(id, [7][...], at: 2) { e in sink.publish(e) }, 1)
+  }
+
   private func icmpError(
     kind: IcmpErrorKind, proto: UInt8 = 6,
     src: [UInt8] = [192, 0, 2, 2], dst: [UInt8] = [192, 0, 2, 1],
-    sport: UInt16? = 0x8144, dport: UInt16? = 80
+    sport: UInt16? = 0x8144, dport: UInt16? = 80, tcpSequence: UInt32? = 1001
   ) -> IcmpError {
     IcmpError(
       family: .v4, kind: kind, originalFamily: .v4, originalProtocol: proto,
       originalSource: src, originalDestination: dst,
-      sourcePort: sport, destinationPort: dport)
+      sourcePort: sport, destinationPort: dport, tcpSequence: tcpSequence)
   }
 
   func testFragmentationNeededTightensEffectiveMss() {
     let pump = NetPump(capacity: 4)
     let id = pump.add(connection())!
-    established(pump, id)
+    establishedWithOutstandingData(pump, id)
     // The peer sent no MSS option, so RFC 9293 clamps transmission to 536
     // regardless — only ceilings below that are visible. mtu 500 →
     // candidate 500-20-20 = 460 < 536.
@@ -247,8 +253,13 @@ final class NetPumpIcmpTests: XCTestCase {
   func testPmtudCeilingLimitsWireSegments() {
     let pump = NetPump(capacity: 4)
     let id = pump.add(connection())!
-    established(pump, id)
+    establishedWithOutstandingData(pump, id)
     _ = pump.inputIcmpError(icmpError(kind: .fragmentationNeeded(mtu: 500)), at: 5)
+    // The error had to authenticate against outstanding data. Acknowledge
+    // that byte before the sizing write: otherwise Nagle correctly withholds
+    // every new segment and this test would measure no transmission at all.
+    let acknowledgment = tcpSegment(wire(71, [], flags: 16, ack: 1002, window: 65_535))!
+    XCTAssertTrue(pump.input(acknowledgment, at: 6))
     let sink = BoxSink()
     // Write 3000 bytes: ceiling 460 means no segment payload may exceed it.
     _ = pump.write(id, ArraySlice(repeating: UInt8(7), count: 3000), at: 10) { e in sink.publish(e) }
@@ -257,7 +268,13 @@ final class NetPumpIcmpTests: XCTestCase {
     for packet in sink.packets {
       if let seg = tcpSegment(packet.bytes), !seg.payload.isEmpty {
         sawPayload = true
-        XCTAssertLessThanOrEqual(seg.payload.count, 460)
+        if packet.tcpSegmentSize == 0 {
+          XCTAssertLessThanOrEqual(seg.payload.count, 460)
+        } else {
+          // A superframe is deliberately larger than one segment; the wire
+          // contract is the segment size the interface is asked to cut.
+          XCTAssertLessThanOrEqual(Int(packet.tcpSegmentSize), 460)
+        }
       }
     }
     XCTAssertTrue(sawPayload)
@@ -269,7 +286,7 @@ final class NetPumpIcmpTests: XCTestCase {
     let sink = BoxSink()
     pump.connect(id, at: 0) { e in sink.publish(e) }
     XCTAssertEqual(pump.state(of: id), .synSent)
-    let d = pump.inputIcmpError(icmpError(kind: .hostUnreachable), at: 3)
+    let d = pump.inputIcmpError(icmpError(kind: .hostUnreachable, tcpSequence: 1000), at: 3)
     XCTAssertEqual(d, .aborted)
     XCTAssertEqual(pump.state(of: id), .reset)
   }
@@ -277,7 +294,7 @@ final class NetPumpIcmpTests: XCTestCase {
   func testUnreachableAgainstEstablishedIsSoft() {
     let pump = NetPump(capacity: 4)
     let id = pump.add(connection())!
-    established(pump, id)
+    establishedWithOutstandingData(pump, id)
     let d = pump.inputIcmpError(icmpError(kind: .networkUnreachable), at: 5)
     XCTAssertEqual(d, .soft)
     XCTAssertEqual(pump.state(of: id), .established)
@@ -308,6 +325,28 @@ final class NetPumpIcmpTests: XCTestCase {
     established(pump, id)
     XCTAssertEqual(
       pump.inputIcmpError(icmpError(kind: .hostUnreachable, sport: 9999), at: 5), .noConnection)
+  }
+
+  func testTcpErrorRejectsSequenceOutsideOutstandingSpace() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    establishedWithOutstandingData(pump, id)
+
+    // One byte is outstanding as [1001, 1002): the acknowledged SYN, the
+    // first unsent sequence and an embed too short to carry a sequence field
+    // are all evidence this connection cannot act on.
+    XCTAssertEqual(
+      pump.inputIcmpError(
+        icmpError(kind: .fragmentationNeeded(mtu: 500), tcpSequence: 1000), at: 5),
+      .unauthenticated)
+    XCTAssertEqual(
+      pump.inputIcmpError(
+        icmpError(kind: .fragmentationNeeded(mtu: 500), tcpSequence: 1002), at: 6),
+      .unauthenticated)
+    XCTAssertEqual(
+      pump.inputIcmpError(
+        icmpError(kind: .fragmentationNeeded(mtu: 500), tcpSequence: nil), at: 7),
+      .unauthenticated)
   }
 }
 
@@ -459,7 +498,7 @@ final class NetPumpTransitionTests: XCTestCase {
     let error = IcmpError(
       family: .v4, kind: .hostUnreachable, originalFamily: .v4, originalProtocol: 6,
       originalSource: [192, 0, 2, 2], originalDestination: [192, 0, 2, 1],
-      sourcePort: 0x8144, destinationPort: 80)
+      sourcePort: 0x8144, destinationPort: 80, tcpSequence: 1000)
     XCTAssertEqual(pump.inputIcmpError(error, at: 3), .aborted)
     // Connect failure rendering: synSent → reset is exactly what the
     // endpoint completion needs for ConnectionRefused.
@@ -1402,6 +1441,7 @@ final class NetPumpWireTests: XCTestCase {
     pump.connect(id, at: 0) { e in sink.publish(e) }
     let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
     XCTAssertTrue(pump.input(syn, at: 1))
+    XCTAssertEqual(pump.write(id, [1, 2, 3][...], at: 2) { e in sink.publish(e) }, 3)
     // Build an ICMP frag-needed error quoting one of our own sent packets.
     let original = wire(1001, [1, 2, 3], flags: 24, ack: 71, window: 64)
     // The original must be from OUR tuple perspective: source local:0x8144.

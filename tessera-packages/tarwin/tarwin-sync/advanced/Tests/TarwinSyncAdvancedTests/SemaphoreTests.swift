@@ -862,6 +862,101 @@ final class SemaphoreTests: XCTestCase {
     XCTAssertEqual(fixture.semaphore.permitCount(), 0)
   }
 
+  /// Nonblocking consumption binds the exact empty/free edge to the consuming
+  /// body: a free permit is consumed before the body, while empty evidence
+  /// runs no body and manufactures no waiter or count mutation.
+  func testScopedTryWaitConsumesImmediatelyAndEmptyRunsNoBody() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 1, maximum: 2))
+
+    let result: KernelSemaphoreScopedTryWaitResult<Int> = fixture.semaphore.withTryWait {
+      XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+      return 51
+    }
+    guard case .acquired(let value) = consume result else {
+      return XCTFail("immediate scoped semaphore consumption did not acquire")
+    }
+    XCTAssertEqual(value, 51)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+
+    var bodyRuns = 0
+    let empty: KernelSemaphoreScopedTryWaitResult<Int> = fixture.semaphore.withTryWait {
+      bodyRuns += 1
+      return 0
+    }
+    guard case .unavailable = consume empty else {
+      return XCTFail("empty scoped semaphore consumption was not exact refusal")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+  }
+
+  /// A throwing nonblocking consumer cannot compensate-publish its permit:
+  /// the unit was consumed exactly once before the body and republication
+  /// would inflate producer-owned supply.
+  func testScopedTryWaitThrowingBodyDoesNotRepublishPermit() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 1, maximum: 2))
+    var bodyRuns = 0
+
+    do {
+      let throwing: KernelSemaphoreScopedTryWaitResult<Int> = try fixture.semaphore.withTryWait { () -> Int in
+        bodyRuns += 1
+        throw ScopedPermitFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped nonblocking semaphore consumption returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedPermitFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+    XCTAssertFalse(fixture.semaphore.tryWait())
+  }
+
+  /// The interrupt-safe nonblocking consumption scope restores the exact
+  /// token after its one count-gate edge and before the arbitrary body.
+  func testScopedTryWaitInterruptsRestoresBeforeBody() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 1, maximum: 2))
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 79
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: KernelSemaphoreScopedTryWaitResult<Int> =
+      fixture.semaphore.withTryWaitInterrupts(mask: mask, restore: restore) {
+        XCTAssertEqual(events, ["mask", "restore:79"])
+        return 9
+      }
+    guard case .acquired(let value) = consume result else {
+      return XCTFail("interrupt-safe scoped semaphore consumption did not acquire")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(events, ["mask", "restore:79"])
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+  }
+
+  /// Nonblocking consumption has no parking, cancellation or compensation
+  /// edge. This turnover measures publication followed by scoped immediate
+  /// consumption at fixed storage scale.
+  func testScopedTryWaitTurnoverBenchmarkAtFixedScale() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 64, initial: 0, maximum: 64))
+
+    measure {
+      for _ in 0..<4_000 {
+        XCTAssertEqual(fixture.semaphore.signal(), .signaled(grants: 0, freePermits: 1))
+        let result: KernelSemaphoreScopedTryWaitResult<Int> = fixture.semaphore.withTryWait { 0 }
+        guard case .acquired = consume result else {
+          XCTFail("scoped nonblocking semaphore consumption turnover did not acquire")
+          return
+        }
+      }
+    }
+  }
+
   /// Consumption composition is one exact wait plus the caller body, never a
   /// hidden retry or compensate-publish loop. This fixed turnover measures
   /// publication followed by scoped consumption at fixed storage scale.

@@ -3255,15 +3255,15 @@ final class EndpointConnectErrorTests: XCTestCase {
     // one pass emits the SYN; before any RST can return, an ICMP hard
     // error quoting it arrives — the RFC 1122 hard-error case in SYN-SENT.
     ctx.worker.runPass(at: 1)
-    route(ctx.worker)
-    guard let koid = ctx.lastChildKoid,
+    let synSequence = ctx.worker.drainDriver().first.flatMap { tcpSegment($0.bytes)?.sequence }
+    guard let synSequence, let koid = ctx.lastChildKoid,
       let connection = ctx.worker.streamConnection(of: koid)
     else { XCTFail("no connection"); return }
     let localPort = UInt16(0xc000 + (koid % 0x3fff))
     let error = IcmpError(
       family: .v4, kind: .hostUnreachable, originalFamily: .v4, originalProtocol: 6,
       originalSource: [127, 0, 0, 1], originalDestination: [127, 0, 0, 1],
-      sourcePort: localPort, destinationPort: 99)
+      sourcePort: localPort, destinationPort: 99, tcpSequence: synSequence)
     XCTAssertEqual(ctx.worker.pump.inputIcmpError(error, at: 2), .aborted)
     for tick: UInt64 in 2...15 {
       ctx.worker.runPass(at: tick)

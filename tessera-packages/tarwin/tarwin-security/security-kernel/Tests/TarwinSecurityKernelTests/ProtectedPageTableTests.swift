@@ -291,6 +291,71 @@ final class KernelProtectedPageTableTests: XCTestCase {
     }
   }
 
+  func testAarch64RootBranchValidationUsesExactProtectedTableSlot() throws {
+    let fixture = try XCTUnwrap(Fixture(pageWordCount: 2048, pageTablePages: 1))
+    let (port, data) = (fixture.port, fixture.data)
+    let lpa2 = ProtectedPageTableFormat.aarch64(
+      lpa2: true, permissionIndirection: false, addressing: .architecturalMaximum)
+    port.run(cpu: 0) {
+      let branch = UInt64(0x4000_0000) | 3
+      let pageTableRole: (UInt64, UInt64) -> PageRole? = { _, _ in .pageTable }
+
+      // A Tarwin user root uses only slot zero: the 47-bit user range lies
+      // entirely inside the first root extent of the 16 KiB-granule walk.
+      // The protected-region offset, not the speculation-masked alias index,
+      // is what supplies that exact slot to validation.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: branch, architecture: .aarch64, depthFromLeaf: 3, space: .user,
+          targetRole: pageTableRole),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1, value: branch, architecture: .aarch64, depthFromLeaf: 3, space: .user,
+          targetRole: pageTableRole),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(0), branch)
+      XCTAssertEqual(data.readPageTableEntry(1), 0)
+
+      // The 48-bit kernel root uses slot one, the upper half of its input
+      // half. In the FEAT_LPA2 regime the kernel's 52-bit upper input half
+      // instead uses architectural root slots zero through thirty-one.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: branch, architecture: .aarch64, depthFromLeaf: 3, space: .kernel,
+          targetRole: pageTableRole),
+        .invalid)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1, value: branch, architecture: .aarch64, depthFromLeaf: 3, space: .kernel,
+          targetRole: pageTableRole),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          31, value: branch, architecture: .aarch64, depthFromLeaf: 3, space: .kernel,
+          targetRole: pageTableRole, format: lpa2),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          32, value: branch, architecture: .aarch64, depthFromLeaf: 3, space: .kernel,
+          targetRole: pageTableRole, format: lpa2),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(31), branch)
+      XCTAssertEqual(data.readPageTableEntry(32), 0)
+
+      // Lower levels use every cell of a 2,048-entry table page; sparseness
+      // is exact root geometry rather than a general limit on high indices.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          2047, value: branch, architecture: .aarch64, depthFromLeaf: 2, space: .user,
+          targetRole: pageTableRole),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(2047), branch)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+  }
+
   func testPageTableWritesRequireTheArchitecturalTablePageSize() throws {
     let fixture = try XCTUnwrap(Fixture(pageTablePages: 1))
     let (port, data) = (fixture.port, fixture.data)

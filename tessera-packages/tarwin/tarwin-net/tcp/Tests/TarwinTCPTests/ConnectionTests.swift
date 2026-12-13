@@ -102,6 +102,18 @@ private func establishActiveOpen(_ harness: ConnectionHarness, window: UInt16 = 
   XCTAssertEqual(harness.core.state, .established)
 }
 
+/// Established with one byte at sequence 1001 still unacknowledged, the
+/// minimum evidence an authenticated ICMP error can quote.
+private func establishActiveOpenWithOutstandingData(_ harness: ConnectionHarness) {
+  establishActiveOpen(harness)
+  let byte: [UInt8] = [7]
+  _ = byte.withUnsafeBufferPointer { bytes in
+    harness.capture { emit in
+      XCTAssertEqual(harness.core.send(bytes, now: 2, emit: emit), 1)
+    }
+  }
+}
+
 final class TcpConnectionLifecycleTests: XCTestCase {
   func testActiveOpenDataAndOrderlyCloseLifecycle() {
     let harness = ConnectionHarness(iss: 1_000)
@@ -664,5 +676,94 @@ final class TcpConnectionLifecycleTests: XCTestCase {
     }
     XCTAssertTrue(events.isEmpty)
     XCTAssertEqual(harness.core.state, .closed)
+  }
+
+  func testPathMtuReductionLimitsSubsequentSegmentsAndNeverWidens() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpen(harness)
+
+    XCTAssertNil(harness.core.reduceMtu(140, ipHeaderBytes: 20))
+    XCTAssertEqual(harness.core.reduceMtu(120, ipHeaderBytes: 20), 80)
+    XCTAssertNil(harness.core.reduceMtu(130, ipHeaderBytes: 20))
+    XCTAssertNil(harness.core.reduceMtu(30, ipHeaderBytes: 20))
+    XCTAssertEqual(harness.core.effectiveMaximumSegmentSize, 80)
+
+    let emitted = harness.capture { emit in
+      let accepted = [UInt8](repeating: 7, count: 180).withUnsafeBufferPointer {
+        harness.core.send($0, now: 2, emit: emit)
+      }
+      XCTAssertEqual(accepted, 180)
+    }
+    XCTAssertEqual(emitted.first?.payload.count, 80)
+    XCTAssertTrue(emitted.allSatisfy { $0.payload.count <= 80 })
+  }
+
+  func testPathMtuReductionAccountsForTheQuotedIpHeaderLength() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpen(harness)
+
+    XCTAssertEqual(harness.core.reduceMtu(140, ipHeaderBytes: 40), 80)
+    let emitted = harness.capture { emit in
+      let accepted = [UInt8](repeating: 7, count: 90).withUnsafeBufferPointer {
+        harness.core.send($0, now: 2, emit: emit)
+      }
+      XCTAssertEqual(accepted, 90)
+    }
+    XCTAssertEqual(emitted.first?.payload.count, 80)
+  }
+
+  func testIcmpFragmentationNeededUsesTransportErrorEntry() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpenWithOutstandingData(harness)
+
+    XCTAssertEqual(
+      harness.core.inputIcmpError(
+        .fragmentationNeeded(mtu: 120), ipHeaderBytes: 20, sequence: TcpSequenceNumber(1_001)),
+      .mtuReduced(80))
+    XCTAssertEqual(harness.core.effectiveMaximumSegmentSize, 80)
+    XCTAssertEqual(
+      harness.core.inputIcmpError(
+        .fragmentationNeeded(mtu: 130), ipHeaderBytes: 20, sequence: TcpSequenceNumber(1_001)),
+      .soft)
+    XCTAssertEqual(harness.core.effectiveMaximumSegmentSize, 80)
+  }
+
+  func testIcmpErrorRejectsSequenceSpaceNoLongerOutstanding() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpenWithOutstandingData(harness)
+
+    // The SYN at 1000 is already acknowledged, and 1002 is the first byte
+    // not yet sent behind the one-byte outstanding range [1001, 1002).
+    XCTAssertEqual(
+      harness.core.inputIcmpError(
+        .fragmentationNeeded(mtu: 120), ipHeaderBytes: 20, sequence: TcpSequenceNumber(1_000)),
+      .unauthenticated)
+    XCTAssertEqual(
+      harness.core.inputIcmpError(
+        .fragmentationNeeded(mtu: 120), ipHeaderBytes: 20, sequence: TcpSequenceNumber(1_002)),
+      .unauthenticated)
+    XCTAssertEqual(harness.core.effectiveMaximumSegmentSize, 100)
+  }
+
+  func testIcmpUnreachableAbortsSynSentButIsSoftWhenSynchronized() {
+    let opening = ConnectionHarness(iss: 1_000)
+    _ = opening.capture { emit in
+      XCTAssertTrue(opening.core.openActive(now: 0, emit: emit))
+    }
+    XCTAssertEqual(
+      opening.core.inputIcmpError(
+        .hostUnreachable, ipHeaderBytes: 20, sequence: TcpSequenceNumber(1_000)), .aborted)
+    XCTAssertEqual(opening.core.state, .closed)
+
+    let established = ConnectionHarness(iss: 1_000)
+    establishActiveOpenWithOutstandingData(established)
+    XCTAssertEqual(
+      established.core.inputIcmpError(
+        .hostUnreachable, ipHeaderBytes: 20, sequence: TcpSequenceNumber(1_001)), .soft)
+    XCTAssertEqual(established.core.state, .established)
+    XCTAssertEqual(
+      established.core.inputIcmpError(
+        .timeExceeded, ipHeaderBytes: 20, sequence: TcpSequenceNumber(1_001)), .soft)
+    XCTAssertEqual(established.core.state, .established)
   }
 }

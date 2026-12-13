@@ -36,6 +36,29 @@ public enum TcpTransmitCause: UInt8, Equatable, Sendable {
   case keepalive
 }
 
+/// ICMP error evidence the network composition authenticated as quoting one
+/// of this connection's own packets. TCP does not parse the ICMP message:
+/// the network layer owns that wire format and supplies only the transport
+/// meaning here.
+public enum TcpIcmpErrorKind: Equatable, Sendable {
+  case networkUnreachable, hostUnreachable, protocolUnreachable, portUnreachable
+  case administrativelyProhibited, fragmentationNeeded(mtu: Int), timeExceeded
+  case other(UInt8)
+}
+
+/// What one authenticated ICMP error changed. Soft errors are evidence an
+/// application or composition may count, but RFC 1122 does not let them
+/// destroy a synchronized connection. Path-MTU reduction reports the new
+/// effective segment ceiling; abort is the SYN-SENT unreachable failure.
+public enum TcpIcmpErrorDisposition: Equatable, Sendable {
+  case mtuReduced(Int)
+  case aborted
+  case soft
+  /// The tuple may match, but the quoted sequence is not still outstanding.
+  /// Such an error is stale or forged evidence and changes nothing.
+  case unauthenticated
+}
+
 /// One synchronous emission request. Payload bytes are not copied into the
 /// request: the emitter receives them beside it in up to two circular-buffer
 /// pieces. `sequence` is the first sequence unit of the segment, including
@@ -202,6 +225,10 @@ public struct TcpConnectionCore {
   public private(set) var localWindowScale: UInt8 = 0
   public private(set) var maximumSegmentSize: Int
   public private(set) var peerMaximumSegmentSize: Int
+  /// RFC 1191/4443 PMTUD: a discovered ceiling on the effective MSS, only
+  /// ever tightened by ICMP too-big errors. Raising requires fresh probing,
+  /// which is caller policy — nothing here inflates the ceiling back.
+  private var pmtuCap: Int?
   public private(set) var timestamps = false
   public private(set) var selectiveAcknowledgments = false
   public private(set) var accurateEcnMode: TcpAccurateEcn.Mode = .notEcn
@@ -310,6 +337,61 @@ public struct TcpConnectionCore {
   }
   public var bytesInFlight: Int { flights.outstandingUnits }
   public var peerReceiveWindow: Int { sendWindow }
+  /// The effective maximum segment: peer advertisement, configured path
+  /// bound and the PMTUD ceiling, whichever is tightest.
+  public var effectiveMaximumSegmentSize: Int {
+    min(maximumSegmentSize, pmtuCap ?? Int.max)
+  }
+
+  /// RFC 1191/4443 path-MTU feedback from an ICMP error quoting one of
+  /// this connection's own packets. `ipHeaderBytes` is the exact header
+  /// length of the quoted packet's IP family, including IPv4 options or
+  /// IPv6 extension headers the composition carried end to end. Only
+  /// decreases apply; errors quoting ancient larger MTUs or impossible
+  /// small values are ignored. Returns the new effective ceiling when it
+  /// changed.
+  @discardableResult
+  public mutating func reduceMtu(_ mtu: Int, ipHeaderBytes: Int) -> Int? {
+    guard mtu >= 20, ipHeaderBytes >= 0, ipHeaderBytes <= mtu - 20 else { return nil }
+    let candidate = mtu - ipHeaderBytes - 20
+    guard candidate > 0, candidate < maximumSegmentSize,
+      pmtuCap == nil || candidate < pmtuCap!
+    else { return nil }
+    pmtuCap = candidate
+    return effectiveMaximumSegmentSize
+  }
+
+  /// Apply one ICMP error to this connection. The caller has already proved
+  /// that the quoted datagram is this exact tuple; transport itself then
+  /// authenticates `sequence` against sequence space still outstanding, so a
+  /// stale or off-path error cannot move PMTUD or abort an open merely by
+  /// naming the tuple. Destination-unreachable errors are soft once a
+  /// connection is synchronized, while in SYN-SENT they end the open because
+  /// there is no established state worth preserving. PMTU evidence tightens
+  /// subsequent segmentation through `reduceMtu`; all other errors leave the
+  /// connection unchanged.
+  @discardableResult
+  public mutating func inputIcmpError(
+    _ kind: TcpIcmpErrorKind, ipHeaderBytes: Int, sequence: TcpSequenceNumber
+  ) -> TcpIcmpErrorDisposition {
+    guard TcpSequenceRange(start: sendUnacknowledged, end: sendNext).contains(sequence)
+    else { return .unauthenticated }
+    switch kind {
+    case .fragmentationNeeded(let mtu):
+      if let effective = reduceMtu(mtu, ipHeaderBytes: ipHeaderBytes) {
+        return .mtuReduced(effective)
+      }
+      return .soft
+    case .networkUnreachable, .hostUnreachable, .protocolUnreachable, .portUnreachable,
+      .administrativelyProhibited:
+      guard state == .synSent else { return .soft }
+      state = .closed
+      retransmissionDeadline = 0
+      return .aborted
+    case .timeExceeded, .other:
+      return .soft
+    }
+  }
 
   private func timestampValue(now: UInt64) -> UInt32 {
     UInt32(truncatingIfNeeded: (now + timestampClockOffset) / 1_000_000)
@@ -336,7 +418,7 @@ public struct TcpConnectionCore {
       // Window-based controls pace at approximately cwnd/SRTT. The 5/4
       // multiplier is the implementation headroom chosen so the window law,
       // not the pacer arithmetic, remains the real constraint.
-      let window = UInt64(congestion.congestionBytes(maximumSegmentSize: maximumSegmentSize))
+      let window = UInt64(congestion.congestionBytes(maximumSegmentSize: effectiveMaximumSegmentSize))
       rate = window * 1024 * 5 / 4 * 1_000_000_000 / max(roundTrip.smoothed, 1)
     }
     guard rate > 0, bytes > 0 else { return now }
@@ -1303,7 +1385,7 @@ public struct TcpConnectionCore {
     if case .accurate = accurateEcnMode {
       let aceDelta = accurateSender.decode(
         ace: aceValue(of: segment), newlyAcknowledgedBytes: newlyCumulativePayload,
-        timestampIsNewer: timestampIsNewer, maximumSegmentSize: maximumSegmentSize)
+        timestampIsNewer: timestampIsNewer, maximumSegmentSize: effectiveMaximumSegmentSize)
       var exactCeBytes: UInt64?
       if let option = options.accurateEcn,
         let decoded = accurateByteSender.decode(
@@ -1315,7 +1397,7 @@ public struct TcpConnectionCore {
       if let exact = exactCeBytes {
         ceMarkedBytes = exact
       } else if let packets = aceDelta {
-        ceMarkedBytes = UInt64(packets) * UInt64(max(1, maximumSegmentSize))
+        ceMarkedBytes = UInt64(packets) * UInt64(max(1, effectiveMaximumSegmentSize))
       }
     }
 
@@ -1340,7 +1422,7 @@ public struct TcpConnectionCore {
         let elapsed = max(now - (newestDelivery?.firstSent ?? now), 1)
         sample.scaledBandwidth = UInt64(deliveredPayload) * 1_000_000_000 * 1024 / elapsed
       }
-      congestion.acknowledge(sample, maximumSegmentSize: maximumSegmentSize)
+      congestion.acknowledge(sample, maximumSegmentSize: effectiveMaximumSegmentSize)
     }
 
     if retransmissionDeadline != 0, flights.outstandingUnits == 0 {
@@ -1378,7 +1460,7 @@ public struct TcpConnectionCore {
     if acknowledgmentPending {
       let immediate = events.peerFinished
         || receiveWindow.hasOutOfOrderBytes
-        || unacknowledgedContiguousBytes >= 2 * maximumSegmentSize
+        || unacknowledgedContiguousBytes >= 2 * effectiveMaximumSegmentSize
         || !receiveWindow.hasOutOfOrderBytes && receiveWindow.advertisedWindow == receiveWindow.capacity
       if immediate {
         acknowledgmentPending = false
@@ -1503,7 +1585,7 @@ public struct TcpConnectionCore {
       return
     }
     let rto = retransmissionDeadline == 0 ? now + roundTrip.timeout : retransmissionDeadline
-    let flightSegments = max(1, flights.outstandingUnits / max(maximumSegmentSize, 1))
+    let flightSegments = max(1, flights.outstandingUnits / max(effectiveMaximumSegmentSize, 1))
     let interval = tailLossProbe.probeTimeout(
       smoothedRoundTripTime: roundTrip.smoothed,
       flightSizeSegments: flightSegments,
@@ -1537,23 +1619,23 @@ public struct TcpConnectionCore {
       let unsent = sendNext.bytesForward(to: sendBuffer.endSequence)
       let usableWindow = usablePeerWindow()
       let congestionAllowance = max(
-        0, congestion.congestionBytes(maximumSegmentSize: maximumSegmentSize)
+        0, congestion.congestionBytes(maximumSegmentSize: effectiveMaximumSegmentSize)
           - flights.outstandingUnits)
       var allowance = min(unsent, min(usableWindow, congestionAllowance))
-      allowance = min(allowance, maximumSegmentSize)
+      allowance = min(allowance, effectiveMaximumSegmentSize)
       if allowance > 0 {
         // Nagle: with unacknowledged payload, a partial segment waits
         // unless TCP_NODELAY is set or this is the final byte stream.
         let finalData = finPending && allowance == unsent
         if !configuration.noDelay, flights.payloadBytes > 0,
-          allowance < maximumSegmentSize, !finalData
+          allowance < effectiveMaximumSegmentSize, !finalData
         {
           break
         }
         // Sender SWS avoidance: a small usable window is consumed only for
         // a full segment, when it reaches half the peer window, or when no
         // unacknowledged data is outstanding (the RFC's bracketed cases).
-        if usableWindow < maximumSegmentSize, usableWindow < sendWindow / 2,
+        if usableWindow < effectiveMaximumSegmentSize, usableWindow < sendWindow / 2,
           flights.payloadBytes > 0, !finalData
         {
           break
@@ -1692,7 +1774,7 @@ public struct TcpConnectionCore {
         // specifies. The probe may temporarily exceed cwnd by one segment.
         if sendNext.bytesForward(to: sendBuffer.endSequence) > 0, usablePeerWindow() > 0 {
           let sequence = sendNext
-          let amount = min(maximumSegmentSize, sendNext.bytesForward(to: sendBuffer.endSequence))
+          let amount = min(effectiveMaximumSegmentSize, sendNext.bytesForward(to: sendBuffer.endSequence))
           emit(
             sequence: sequence, flags: [.ack], payloadBytes: amount,
             cause: .tailLossProbe, now: now, payloadStart: sequence, handler: handler)

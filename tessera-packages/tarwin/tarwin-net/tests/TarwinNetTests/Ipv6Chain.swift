@@ -159,6 +159,33 @@ final class Ipv6ChainTests: XCTestCase {
     XCTAssertNotEqual(emitted[0][8], 0xff)
   }
 
+  func testFixedWireIcmpSourceSelectionUsesFixedAddresses() {
+    var packet = insertExtension(
+      wire(7, [], flags: 0x10, v6: true), type: 0,
+      options: [0x80, 0, 0, 0, 0, 0])
+    packet[24] = 0xff
+    let selectedBytes: [UInt8] = [0xfd] + Array(repeating: 0, count: 14) + [9]
+    let selected = selectedBytes.withPacketBytes { NetAddress($0)! }
+    var evidence: (replyDestination: NetAddress, originalDestination: NetAddress)?
+    var emitted: [[UInt8]] = []
+    let result = packet.withPacketBytes { wirePacket in
+      NetPump(capacity: 4).inputWire(
+        wirePacket, interface: 1, epoch: 1, mtu: 1500, at: 10,
+        permit: nil, initial: { (77, nil) }, canPromote: { true },
+        accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+        publish: { egress in emitted.append(egress.bytes); return true },
+        icmp6ErrorSource: { replyDestination, originalDestination in
+          evidence = (replyDestination, originalDestination)
+          return selected
+        })
+    }
+    XCTAssertEqual(result, .unsupported)
+    XCTAssertEqual(emitted.count, 1)
+    XCTAssertEqual(evidence?.replyDestination.bytes, Array(packet[8..<24]))
+    XCTAssertEqual(evidence?.originalDestination.bytes, Array(packet[24..<40]))
+    XCTAssertEqual(emitted.first.map { Array($0[8..<24]) }, selectedBytes)
+  }
+
   func testParameterProblemNeverAnswersNonUniqueSource() {
     for firstSourceByte: UInt8 in [0, 0xff] {
       var packet = insertExtension(

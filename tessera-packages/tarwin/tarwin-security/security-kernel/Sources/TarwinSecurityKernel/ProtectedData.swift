@@ -692,9 +692,11 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   /// unconditional base profile. The protected-region offset also supplies
   /// the entry's exact slot inside its table page to validation; on x64 that
   /// position distinguishes a lower-half user root branch from an imported
-  /// upper-half kernel branch, and on aarch64 it binds a contiguous hint to
-  /// its frame position inside the 128-entry group. The speculation-masked
-  /// alias index is never used as that architectural evidence. The write
+  /// upper-half kernel branch, and on aarch64 it confines root branches to
+  /// the exact sparse positions of the active input width and address range
+  /// and binds a contiguous hint to its frame position inside the 128-entry
+  /// group. The speculation-masked alias index is never used as that
+  /// architectural evidence. The write
   /// itself takes no table-allocation lock: independent entries on different
   /// CPUs may change at once, as memory management requires at scale. The
   /// per-CPU writer still makes a nested protected write on the same CPU
@@ -710,9 +712,10 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     guard word >= 0, word < layout.pageTableWordCount else { return .invalid }
     // The region offset also names the entry's slot inside its table page.
     // Root validation uses that exact position to distinguish a lower-half
-    // user branch from an imported upper-half kernel branch, and contiguous-
-    // hint validation uses it to agree with the frame's position in its
-    // group. The speculative masked index must not be used as this
+    // user branch from an imported upper-half kernel branch on x64 and to
+    // confine aarch64 root branches to the sparse positions constructors use;
+    // contiguous-hint validation uses it to agree with the frame's position
+    // in its group. The speculative masked index must not be used as this
     // architectural evidence.
     let tableEntryCount = Int(pageTableByteCount(architecture) / 8)
     // Positional evidence is exact only when one protected-storage page is

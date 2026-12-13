@@ -230,6 +230,11 @@ public final class NetPump {
   /// across the hosted egress boundary rather than first materializing as a
   /// temporary array.
   private let icmpGenerationStore: IcmpGenerationScratchStore
+  /// Fixed current-packet scratch of TCP reset generation (decision
+  /// NET-189). The reset writer uses this exact protocol-sized extent and
+  /// the hosted boundary copies it synchronously; unmatched input therefore
+  /// never allocates a temporary packet merely to construct the reply.
+  private let tcpResetStore: TcpResetScratchStore
   /// IGMP/MLD host state per interface in fixed owner memory (decision
   /// NET-160). Tables are created lazily inside premeasured interface slots;
   /// reports and leaves emit paced like all egress, and an idle interface
@@ -637,6 +642,9 @@ public final class NetPump {
     guard let icmpGenerationStore = IcmpGenerationScratchStore(bytes: icmpGenerationBytes)
     else { preconditionFailure("pump ICMP generation memory does not format") }
     self.icmpGenerationStore = icmpGenerationStore
+    guard let tcpResetStore = TcpResetScratchStore()
+    else { preconditionFailure("pump TCP reset memory does not format") }
+    self.tcpResetStore = tcpResetStore
     let foldedEntropy = demuxKey.0 ^ (demuxKey.1 &* 0x9e37_79b9_7f4a_7c15)
     ipv6FragmentIdentification = UInt32(
       truncatingIfNeeded: foldedEntropy ^ (foldedEntropy >> 32))
@@ -2101,7 +2109,7 @@ public final class NetPump {
   @discardableResult
   public func inputListening(
     _ segment: TcpSegment, path: TcpPath, interface: UInt64, epoch: UInt64, at now: UInt64,
-    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    permit: ((TcpSegment) -> Bool)?, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     canPromoteListener: ((UInt64) -> Bool)? = nil,
     accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool,
@@ -2125,7 +2133,7 @@ public final class NetPump {
   private func inputListeningArrival(
     _ arrival: TcpArrival, policySegment: () -> TcpSegment, path: TcpPath, interface: UInt64,
     epoch: UInt64, at now: UInt64,
-    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    permit: ((TcpSegment) -> Bool)?, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))?, canPromote: () -> Bool,
     canPromoteListener: ((UInt64) -> Bool)?,
     accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool,
@@ -2152,7 +2160,7 @@ public final class NetPump {
         promoted = listener.inputPromoting(
           arrival, path: path, interface: interface, epoch: epoch, at: now,
           permit: { (_: TcpArrival) in
-            guard permit(policySegment()) else { return false }
+            if let permit, !permit(policySegment()) { return false }
             if let listenerFilter, !listenerFilter(id) {
               filtered = true
               return false
@@ -2244,6 +2252,10 @@ public final class NetPump {
     /// The embedded header carries no ports (non-first fragment or
     /// truncated embed) — no demux is possible.
     case noTuple
+    /// The quoted TCP sequence is not still outstanding on the connection
+    /// whose tuple it names, so the error is stale or forged evidence rather
+    /// than an ICMP report about one of the connection's packets.
+    case unauthenticated
     /// No connection owns the quoted tuple.
     case noConnection
     /// The error matched a UDP mailbox; the endpoint consumes it at its
@@ -2299,8 +2311,11 @@ public final class NetPump {
 
   /// ICMP error demux: the quoted datagram is one this stack sent, so its
   /// source/destination ARE the connection's local/remote — no reversal.
-  /// This fixed form consumes the parser's inline addresses directly; the
-  /// array-shaped compatibility overload below remains the hosted surface.
+  /// TCP evidence is accepted only when the quoted sequence is still
+  /// outstanding; tuple equality alone is spoofable and a stale sequence is
+  /// not one of the connection's live packets. This fixed form consumes the
+  /// parser's inline addresses directly; the array-shaped compatibility
+  /// overload below remains the hosted surface.
   @discardableResult
   public func inputIcmpError(_ error: IcmpWireError, at now: UInt64) -> IcmpErrorDisposition {
     if error.originalProtocol == 17 {
@@ -2351,6 +2366,9 @@ public final class NetPump {
       local: error.originalSource, remote: error.originalDestination,
       localPort: sourcePort, remotePort: destinationPort)
     guard let id = table.find(flow) else { return .noConnection }
+    guard let tcpSequence = error.tcpSequence,
+      table.withConnection(id, { $0.authenticatesIcmpSequence(tcpSequence) }) == true
+    else { return .unauthenticated }
     signalObjects.insert(.connection(id))
     if let binding = connectionTables.subflows[id] { signalObjects.insert(.session(binding.session)) }
     let disposition: IcmpErrorDisposition = table.withConnection(id) { conn in
@@ -2387,7 +2405,8 @@ public final class NetPump {
       IcmpWireError(
         family: error.family, kind: error.kind, originalProtocol: error.originalProtocol,
         originalSource: source, originalDestination: destination,
-        sourcePort: error.sourcePort, destinationPort: error.destinationPort, embedded: 0),
+        sourcePort: error.sourcePort, destinationPort: error.destinationPort,
+        tcpSequence: error.tcpSequence, embedded: 0),
       at: now)
   }
   // MARK: - UDP integration
@@ -3083,8 +3102,21 @@ public final class NetPump {
     _ packet: [UInt8], interface: UInt64, at now: UInt64,
     random: (UInt64) -> UInt64, publish: (NetEgress) -> Bool
   ) {
-    guard let first = packet.first else { return }
-    let family: IpFamily = first >> 4 == 4 ? .v4 : .v6
+    packet.withPacketBytes {
+      inputGroupProtocol($0, interface: interface, at: now, random: random, publish: publish)
+    }
+  }
+
+  /// IGMP/MLD input over packet memory where it lies (decision NET-190).
+  /// Wire input uses this form so a control packet never pays a hosted
+  /// rendering merely to update fixed membership state. The array entry
+  /// point above remains composition's compatibility boundary.
+  private func inputGroupProtocol(
+    _ packet: PacketBytes, interface: UInt64, at now: UInt64,
+    random: (UInt64) -> UInt64, publish: (NetEgress) -> Bool
+  ) {
+    guard !packet.isEmpty else { return }
+    let family: IpFamily = packet[0] >> 4 == 4 ? .v4 : .v6
     // An interface that has joined nothing still has to remember which
     // version its querier speaks, for the reports of a later join.
     let unspecified = NetAddress.unspecified(family)
@@ -3092,7 +3124,7 @@ public final class NetPump {
       let table = membershipTable(
         interface: interface, family: family, source: unspecified, create: true)
     else { return }
-    packet.withPacketBytes { table.input($0, at: now, random: random) }
+    table.input(packet, at: now, random: random)
     releaseMembershipIfIdle(interface: interface, family: family, at: now)
     // The table's input path only schedules query answers; it never emits
     // synchronously. `publish` remains part of the serialized contract for
@@ -3314,51 +3346,55 @@ public final class NetPump {
   /// egress; publish failure consumes the token exactly like other ICMP
   /// generation, because retrying control traffic would amplify input.
   private func emitIpv6ParameterProblemEvidence(
-    _ packet: [UInt8], code: UInt8, pointer: Int, at now: UInt64,
-    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)?,
+    _ packet: PacketBytes, code: UInt8, pointer: Int, at now: UInt64,
+    icmp6ErrorSource: ((NetAddress, NetAddress) -> NetAddress?)?,
     publish: (NetEgress) -> Bool
   ) {
-    let replyDestination = Array(packet[8..<24])
-    let originalDestination = Array(packet[24..<40])
-    var source: [UInt8]?
-    if let icmp6ErrorSource {
-      guard let selected = icmp6ErrorSource(replyDestination, originalDestination) else { return }
-      source = selected
-    }
+    guard packet.count >= 40,
+      let replyDestination = NetAddress(packet, at: 8, family: .v6),
+      let originalDestination = NetAddress(packet, at: 24, family: .v6)
+    else { return }
     var substitute: NetAddress?
-    if let source {
-      guard let address = NetAddress(source), address.isV6 else { return }
-      substitute = address
+    if let icmp6ErrorSource {
+      guard let selected = icmp6ErrorSource(replyDestination, originalDestination), selected.isV6
+      else { return }
+      substitute = selected
     }
     guard pointer >= 0, pointer <= Int(UInt32.max) else { return }
-    var encoded: [UInt8]?
-    packet.withPacketBytes { offending in
-      var writer = PacketWriter(icmpGenerationStore.packet)
-      if writeIcmp6ParameterProblem(
-        offending: offending, code: code, pointer: UInt32(pointer), hops: 64,
-        source: substitute, to: &writer)
-      {
-        encoded = packetCopy(writer.written)
-      }
+    var encoded: (bytes: [UInt8], flow: UInt64)?
+    var writer = PacketWriter(icmpGenerationStore.packet)
+    if writeIcmp6ParameterProblem(
+      offending: packet, code: code, pointer: UInt32(pointer), hops: 64,
+      source: substitute, to: &writer)
+    {
+      // A Parameter Problem reply necessarily carries the base IPv6 header
+      // these offsets name. Keep the pacing identity in packet memory rather
+      // than rendering the emitted copy back into arrays.
+      guard let replySource = NetAddress(writer.written, at: 8, family: .v6),
+        let replyTarget = NetAddress(writer.written, at: 24, family: .v6)
+      else { preconditionFailure() }
+      encoded = (
+        packetCopy(writer.written),
+        flowKey(
+          source: replySource, destination: replyTarget,
+          sourcePort: 0, destinationPort: 0, transportProtocol: 58)
+      )
     }
     guard let reply = encoded, spendIcmpToken(at: now) else { return }
-    let flow = flowKey(
-      family: .v6,
-      source: Array(reply[8..<24]), destination: Array(reply[24..<40]),
-      sourcePort: 0, destinationPort: 0, transportProtocol: 58)
-    let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
-    _ = publish(NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
+    let notBefore = scheduleFlowPacer(reply.flow, bytes: UInt32(reply.bytes.count), now: now)
+    _ = publish(
+      NetEgress(connection: 0, bytes: reply.bytes, notBefore: notBefore, flow: reply.flow, background: false))
   }
 
   /// Re-read extension evidence on a reassembler unsupported verdict. This
   /// exceptional path is deliberately outside the per-packet fast path; the
   /// extra parse happens only after delivery has already been rejected.
   private func emitIpv6ParameterProblemIfNeeded(
-    _ packet: [UInt8], at now: UInt64,
-    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)?,
+    _ packet: PacketBytes, at now: UInt64,
+    icmp6ErrorSource: ((NetAddress, NetAddress) -> NetAddress?)?,
     publish: (NetEgress) -> Bool
   ) {
-    guard packet.first.map({ $0 >> 4 == 6 }) == true,
+    guard !packet.isEmpty, packet[0] >> 4 == 6,
       case .parameterProblem(let code, let pointer) = parseIpv6Chain(packet)
     else { return }
     emitIpv6ParameterProblemEvidence(
@@ -3371,9 +3407,11 @@ public final class NetPump {
   /// Returns .undeliverable when a token published the error, nil when the
   /// input was malformed (silent drop) or the limiter declined (silent, as
   /// limiting requires). The error itself is paced like everything else.
+  /// Input validation, ICMP generation, source selection and pacing identity
+  /// all read packet memory where it lies (decisions NET-190 and NET-192).
   private func udpPortUnreachable(
-    _ packet: [UInt8], ipHeader: Int, v6: Bool, at now: UInt64,
-    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)?,
+    _ packet: PacketBytes, ipHeader: Int, v6: Bool, at now: UInt64,
+    icmp6ErrorSource: ((NetAddress, NetAddress) -> NetAddress?)?,
     publish: (NetEgress) -> Bool
   ) -> WireInput? {
     guard packet.count >= ipHeader + 8 else { return nil }
@@ -3399,38 +3437,39 @@ public final class NetPump {
     if field != 0 {
       guard sum == 0xffff else { return nil }
     } else if v6 { return nil }
-    var icmp6Source: [UInt8]?
-    if v6, let icmp6ErrorSource {
-      guard
-        let selected = icmp6ErrorSource(
-          Array(packet[a0..<a0 + width]), Array(packet[a0 + width..<a0 + width * 2]))
-      else { return nil }
-      icmp6Source = selected
-    }
     var substitute: NetAddress?
-    if let icmp6Source {
-      guard let address = NetAddress(icmp6Source), address.isV6 else { return nil }
-      substitute = address
+    if v6, let icmp6ErrorSource {
+      guard let originalSource = NetAddress(packet, at: a0, family: .v6),
+        let originalDestination = NetAddress(packet, at: a0 + width, family: .v6),
+        let selected = icmp6ErrorSource(originalSource, originalDestination), selected.isV6
+      else { return nil }
+      substitute = selected
     }
-    var encoded: [UInt8]?
-    packet.withPacketBytes { offending in
-      var writer = PacketWriter(icmpGenerationStore.packet)
-      if writeIcmpErrorPacket(
-        offending: offending, kind: .portUnreachable, hops: 64, source: substitute,
-        to: &writer)
-      {
-        encoded = packetCopy(writer.written)
-      }
+    var encoded: (bytes: [UInt8], flow: UInt64)?
+    var writer = PacketWriter(icmpGenerationStore.packet)
+    if writeIcmpErrorPacket(
+      offending: packet, kind: .portUnreachable, hops: 64, source: substitute,
+      to: &writer)
+    {
+      let family: IpFamily = v6 ? .v6 : .v4
+      // The writer just emitted a base IP packet, so these addresses are
+      // necessarily present. Reading them before the hosted copy keeps the
+      // pacing key in packet memory rather than slicing the copy back apart.
+      guard let source = NetAddress(writer.written, at: a0, family: family),
+        let destination = NetAddress(writer.written, at: a0 + width, family: family)
+      else { preconditionFailure() }
+      encoded = (
+        packetCopy(writer.written),
+        flowKey(
+          source: source, destination: destination,
+          sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
+      )
     }
     guard let reply = encoded else { return nil }
     guard spendIcmpToken(at: now) else { return .undeliverable }
-    let flow = flowKey(
-      family: v6 ? .v6 : .v4,
-      source: Array(reply[a0..<a0 + width]),
-      destination: Array(reply[a0 + width..<a0 + width * 2]),
-      sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
-    let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
-    _ = publish(NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
+    let notBefore = scheduleFlowPacer(reply.flow, bytes: UInt32(reply.bytes.count), now: now)
+    _ = publish(
+      NetEgress(connection: 0, bytes: reply.bytes, notBefore: notBefore, flow: reply.flow, background: false))
     return .undeliverable
   }
 
@@ -3466,12 +3505,12 @@ public final class NetPump {
   @discardableResult
   public func drainLoopbackPacketViews(
     interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
-    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    permit: ((TcpSegment) -> Bool)?, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     canPromoteListener: ((UInt64) -> Bool)? = nil,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, PacketBytes) -> Bool,
     publish: (NetEgress) -> Bool,
-    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
+    icmp6ErrorSource: ((NetAddress, NetAddress) -> NetAddress?)? = nil,
     inputFilter: (PacketBytes) -> Bool = { _ in true },
     endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)? = nil
   ) -> Int {
@@ -3514,7 +3553,7 @@ public final class NetPump {
   @discardableResult
   public func drainLoopback(
     interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
-    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    permit: ((TcpSegment) -> Bool)?, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     canPromoteListener: ((UInt64) -> Bool)? = nil,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
@@ -3702,7 +3741,7 @@ public final class NetPump {
   @discardableResult
   public func inputWire(
     _ packet: [UInt8], interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
-    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    permit: ((TcpSegment) -> Bool)?, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     canPromoteListener: ((UInt64) -> Bool)? = nil,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
@@ -3715,6 +3754,18 @@ public final class NetPump {
     // not a packet outside the implemented profile.
     guard let version = packet.first.map({ $0 >> 4 }), version == 4 || version == 6
     else { return .malformed }
+    // The hosted source-selection spelling crosses this boundary once. The
+    // wire chain itself asks the fixed-address question (decision NET-192).
+    let fixedIcmp6ErrorSource: ((NetAddress, NetAddress) -> NetAddress?)?
+    if let select = icmp6ErrorSource {
+      fixedIcmp6ErrorSource = { replyDestination, originalDestination in
+        guard let selected = select(replyDestination.bytes, originalDestination.bytes)
+        else { return nil }
+        return NetAddress(selected)
+      }
+    } else {
+      fixedIcmp6ErrorSource = nil
+    }
     func inputComplete(_ complete: [UInt8]) -> WireInput {
       complete.withPacketBytes { wire in
         inputWireBytes(
@@ -3726,7 +3777,7 @@ public final class NetPump {
             datagramPermit(process, interface, complete)
           },
           publish: publish, looped: looped, checksumValidated: checksumValidated,
-          icmp6ErrorSource: icmp6ErrorSource,
+          icmp6ErrorSource: fixedIcmp6ErrorSource,
           endpointFilter: endpointFilter.map { filter in
             { delivery, _ in filter(delivery, complete) }
           },
@@ -3746,8 +3797,10 @@ public final class NetPump {
     case .invalid:
       return .malformed
     case .unsupported:
-      emitIpv6ParameterProblemIfNeeded(
-        packet, at: now, icmp6ErrorSource: icmp6ErrorSource, publish: publish)
+      packet.withPacketBytes {
+        emitIpv6ParameterProblemIfNeeded(
+          $0, at: now, icmp6ErrorSource: fixedIcmp6ErrorSource, publish: publish)
+      }
       return .unsupported
     }
   }
@@ -3755,17 +3808,19 @@ public final class NetPump {
   /// One raw IP packet view into the demux chain (decision NET-186).
   /// Reassembly, transport decode, UDP/raw admission and endpoint filtering
   /// all consume the wire packet or the reassembler's fixed output where it
-  /// lies. The TCP admission policy remains array-shaped and is rendered
-  /// lazily only when a connection or listener consults it.
+  /// lies. The optional TCP admission policy remains array-shaped; nil is
+  /// unconditional admission and never renders that compatibility segment,
+  /// while an installed policy is rendered lazily at the exact connection or
+  /// listener admission question (decision NET-191).
   @discardableResult
   public func inputWire(
     _ packet: PacketBytes, interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
-    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    permit: ((TcpSegment) -> Bool)?, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     canPromoteListener: ((UInt64) -> Bool)? = nil,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, PacketBytes) -> Bool,
     publish: (NetEgress) -> Bool, looped: Bool = false, checksumValidated: Bool = false,
-    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
+    icmp6ErrorSource: ((NetAddress, NetAddress) -> NetAddress?)? = nil,
     endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)? = nil,
     coalescedSegmentSize: Int = 0
   ) -> WireInput {
@@ -3795,7 +3850,7 @@ public final class NetPump {
       return .malformed
     case .unsupported:
       emitIpv6ParameterProblemIfNeeded(
-        packetCopy(packet), at: now, icmp6ErrorSource: icmp6ErrorSource, publish: publish)
+        packet, at: now, icmp6ErrorSource: icmp6ErrorSource, publish: publish)
       return .unsupported
     }
   }
@@ -3806,12 +3861,12 @@ public final class NetPump {
   /// most once, only when one of those pieces is reached.
   private func inputWireBytes(
     _ packet: PacketBytes, interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
-    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    permit: ((TcpSegment) -> Bool)?, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))?, canPromote: () -> Bool,
     canPromoteListener: ((UInt64) -> Bool)?,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, PacketBytes) -> Bool,
     publish: (NetEgress) -> Bool, looped: Bool, checksumValidated: Bool,
-    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)?,
+    icmp6ErrorSource: ((NetAddress, NetAddress) -> NetAddress?)?,
     endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)?,
     coalescedSegmentSize: Int,
     renderPacket: () -> [UInt8]
@@ -3844,7 +3899,7 @@ public final class NetPump {
         return .undeliverable
       case .parameterProblem(let code, let pointer):
         emitIpv6ParameterProblemEvidence(
-          packetArray(), code: code, pointer: pointer, at: now,
+          packet, code: code, pointer: pointer, at: now,
           icmp6ErrorSource: icmp6ErrorSource, publish: publish)
         return .unsupported
       case .fragment, .invalid:
@@ -3905,7 +3960,11 @@ public final class NetPump {
       }
       if inputArrival(
         arrival, flow: segmentFlow, at: now, admit: { (_: TcpArrival) in
-          permit(policySegment())
+          // Without installed policy the wire packet is admitted exactly
+          // where it lies; rendering the compatibility TcpSegment is the
+          // cost of asking that policy, never of ordinary demux (NET-191).
+          if let permit { return permit(policySegment()) }
+          return true
         })
       {
         // Owed ACKs — the handshake-completing one above all — are offered
@@ -3933,16 +3992,15 @@ public final class NetPump {
       if listening { return .listener }
       // No connection, no listener: RFC 793 §3.4 reset, paced like all
       // egress. writeTcpReset itself declines resets in response to
-      // resets. The reply is encoded once, directly into the array the
-      // hosted publication boundary owns — the reset never consults the
-      // admission policy, so this path renders nothing.
-      var reply = [UInt8](repeating: 0, count: tcpResetLength(parsed.family))
-      let owed = reply.withUnsafeMutableBytes { raw in
-        var writer = PacketWriter(raw)
-        return writeTcpReset(
-          TcpResetCause(parsed), hops: 64, checksumOffload: tcpChecksumOffload, to: &writer)
-      }
+      // resets. The reply is encoded in the pump's fixed protocol-sized
+      // scratch and copied once at the hosted publication boundary; the
+      // reset never consults the admission policy, so this path renders
+      // nothing else (decision NET-189).
+      var writer = PacketWriter(tcpResetStore.packet)
+      let owed = writeTcpReset(
+        TcpResetCause(parsed), hops: 64, checksumOffload: tcpChecksumOffload, to: &writer)
       if owed {
+        let reply = packetCopy(writer.written)
         let flow = flowKey(
           source: parsed.destination, destination: parsed.source,
           sourcePort: parsed.destinationPort, destinationPort: parsed.sourcePort,
@@ -3963,20 +4021,20 @@ public final class NetPump {
       // limited, when the UDP header itself decodes. Anything malformed
       // drops silently as the wire requires.
       if admission == .ignored, let error = udpPortUnreachable(
-        packetArray(), ipHeader: ipHeader, v6: !v4, at: now,
+        packet, ipHeader: ipHeader, v6: !v4, at: now,
         icmp6ErrorSource: icmp6ErrorSource, publish: publish)
       {
         return error
       }
       return .datagram(admission)
     case 2:
-      inputGroupProtocol(packetArray(), interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
+      inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
       return .undeliverable
     case 1, 58:
       guard packet.count > ipHeader else { return .malformed }
       let v6 = proto == 58
       if v6, packet.count > ipHeader, [130, 131, 132].contains(packet[ipHeader]) {
-        inputGroupProtocol(packetArray(), interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
+        inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
         return .undeliverable
       }
       let width = v6 ? 16 : 4

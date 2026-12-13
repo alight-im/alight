@@ -850,13 +850,17 @@ public final class NetWorker {
       else { preconditionFailure() }
       let expanded = writer.written
       if !filtered || endpointFilterAdmits(koid, expanded, flow: facts.flow) {
-        guard
+        // `admits(packets:bytes:)` proved the entire expansion before the
+        // first segment was committed, and capture is serialized with every
+        // other tunnel-ring mutation. An enqueue failure here would mean
+        // that proof and the ring no longer agree; returning after a prefix
+        // would silently violate atomic capture.
+        precondition(
           tunnelObjects.withTunnel(koid, {
             $0.enqueue(
               expanded, facts: segmentFacts,
               finishUdpChecksum: checksumSeed && pump.udpChecksumOffload && udpChecksumPartial)
-          }) == true
-        else { return .backpressure }
+          }) == true)
       }
       index += 1
     }
@@ -994,29 +998,41 @@ public final class NetWorker {
   }
 
   /// RFC 4443 §2.2 source selection for ICMPv6 errors originated by this
-  /// interface. A unicast destination that is still valid interface inventory
-  /// is reused exactly; multicast, anycast-like or foreign destinations use
-  /// the same composition-owned unicast selection as originated traffic.
+  /// interface, over fixed addresses (decision NET-192). A unicast
+  /// destination that is still valid interface inventory is reused exactly;
+  /// multicast, anycast-like or foreign destinations use the same
+  /// composition-owned unicast selection as originated traffic.
+  private func icmp6ErrorSource(
+    replyDestination: NetAddress, originalDestination: NetAddress, at now: UInt64
+  ) -> NetAddress? {
+    guard replyDestination.isV6, originalDestination.isV6 else { return nil }
+    var assigned = false
+    var position = 0
+    while position < interfaceAddresses.count {
+      let address = interfaceAddresses[position]
+      position += 1
+      if address.family == .v6 && address.address == originalDestination && address.valid(at: now) {
+        assigned = true
+        break
+      }
+    }
+    if assigned { return originalDestination }
+    return sourceAddress(forRemote: replyDestination, at: now)
+  }
+
+  /// Legacy hosted form of fixed ICMPv6 error source selection. Bytes that
+  /// do not spell exactly one IPv6 address have no source; valid input
+  /// materializes only the selected identity back into hosted bytes.
   private func icmp6ErrorSource(
     replyDestination: [UInt8], originalDestination: [UInt8], at now: UInt64
   ) -> [UInt8]? {
     guard
       let replyFixed = replyDestination.withPacketBytes({ NetAddress($0) }),
       let originalFixed = originalDestination.withPacketBytes({ NetAddress($0) }),
-      replyFixed.isV6, originalFixed.isV6
+      let selected = icmp6ErrorSource(
+        replyDestination: replyFixed, originalDestination: originalFixed, at: now)
     else { return nil }
-    var assigned = false
-    var position = 0
-    while position < interfaceAddresses.count {
-      let address = interfaceAddresses[position]
-      position += 1
-      if address.family == .v6 && address.address == originalFixed && address.valid(at: now) {
-        assigned = true
-        break
-      }
-    }
-    if assigned { return originalDestination }
-    return sourceAddress(forRemote: replyFixed, at: now)?.bytes
+    return selected.bytes
   }
 
   /// Resolve the wire source for an endpoint whose binding may be wildcard.
@@ -3974,15 +3990,18 @@ public final class NetWorker {
     return min(transport, departure)
   }
 
-  /// Run one serialized pass. `datagramPermit` is the hosted array policy
-  /// boundary; `datagramPacketPermit` reads the packet where it lies. When
-  /// both are present both must admit, with the packet-view policy first.
-  /// Omitting both is the ordinary unconditional admission and renders no
-  /// datagram copies in coalesced UDP or contiguous loopback input
-  /// (decisions NET-185 and NET-186).
+  /// Run one serialized pass. `permit` is the optional hosted TCP-segment
+  /// policy boundary; omitting it is unconditional admission and never
+  /// renders the fixed wire packet into that compatibility form (decision
+  /// NET-191). `datagramPermit` is the hosted array policy boundary;
+  /// `datagramPacketPermit` reads the packet where it lies. When both
+  /// datagram policies are present both must admit, with the packet-view
+  /// policy first. Omitting both is the ordinary unconditional admission
+  /// and renders no datagram copies in coalesced UDP or contiguous loopback
+  /// input (decisions NET-185 and NET-186).
   public func runPass(
     at now: UInt64,
-    permit: (TcpSegment) -> Bool = { _ in true },
+    permit: ((TcpSegment) -> Bool)? = nil,
     datagramPacketPermit: ((UInt64, UInt32, PacketBytes) -> Bool)? = nil,
     datagramPermit: ((UInt64, UInt32, [UInt8]) -> Bool)? = nil
   ) {
@@ -4079,7 +4098,7 @@ public final class NetWorker {
           }, datagramPermit: datagramPacketPolicy,
           publish: publish,
           checksumValidated: validated,
-          icmp6ErrorSource: { replyDestination, originalDestination in
+          icmp6ErrorSource: { (replyDestination: NetAddress, originalDestination: NetAddress) in
             self.icmp6ErrorSource(
               replyDestination: replyDestination, originalDestination: originalDestination, at: now)
           }, endpointFilter: endpointPacketFilter, coalescedSegmentSize: coalescedSegmentSize)
@@ -4131,7 +4150,7 @@ public final class NetWorker {
           self.queuePromotion(connection: connection, listener: listener)
         },
         datagramPermit: datagramPacketPolicy, publish: publish,
-        icmp6ErrorSource: { replyDestination, originalDestination in
+        icmp6ErrorSource: { (replyDestination: NetAddress, originalDestination: NetAddress) in
           self.icmp6ErrorSource(
             replyDestination: replyDestination, originalDestination: originalDestination, at: now)
         },

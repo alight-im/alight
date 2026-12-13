@@ -168,6 +168,21 @@ struct FollowedConfigTests {
     #expect(await api.settings().server == "https://new.example")
   }
 
+  @Test func aLoginToAnotherServerForgetsOldHealthEvidence() async throws {
+    let home = try home(server: "http://old.example:8800", token: "first")
+    defer { try? FileManager.default.removeItem(at: home) }
+    let transport = RecordingTransport()
+    let api = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: transport)
+
+    // RecordingTransport's empty object is not a healthy probe answer, so
+    // the old group is offline before the login moves the client.
+    _ = await api.checkServerHealth()
+    try ClientConfig(server: "https://new.example", token: "second").save(homeDirectory: home)
+    _ = await api.settings()
+    #expect(await api.serverHealth() == .unknown)
+  }
+
   @Test func anUnreadableConfigKeepsTheServerLastRead() async throws {
     let home = try home(server: "http://kept.example", token: "first")
     defer { try? FileManager.default.removeItem(at: home) }

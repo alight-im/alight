@@ -352,6 +352,185 @@ final class OnceTests: XCTestCase {
     XCTAssertEqual(depth, 0)
   }
 
+  /// Nonblocking admission never manufactures a waiter behind a running
+  /// executor: running evidence consumes no fixed slot, publishes no donation
+  /// and leaves the running executor undisturbed. Idle admission carries the
+  /// same executor obligation as ordinary begin.
+  func testTryBeginNeverQueuesBehindRunningExecutor() throws {
+    let fixture = try XCTUnwrap(OnceFixture())
+    XCTAssertEqual(fixture.once.tryBegin(thread: 0, context: 10, precedence: 1), .invalid)
+    XCTAssertEqual(fixture.once.tryBegin(thread: 1, context: 0, precedence: 1), .invalid)
+    XCTAssertEqual(fixture.once.tryBegin(thread: 1, context: 10, precedence: 2), .execute)
+
+    XCTAssertEqual(fixture.once.tryBegin(thread: 2, context: 20, precedence: 9), .running)
+    XCTAssertEqual(fixture.once.tryBegin(thread: 1, context: 10, precedence: 2), .invalid)
+    XCTAssertEqual(fixture.once.queuedCount(), 0)
+    XCTAssertEqual(fixture.once.abandon(thread: 1), .idle)
+
+    XCTAssertEqual(fixture.once.tryBegin(thread: 2, context: 20, precedence: 4), .execute)
+    XCTAssertEqual(fixture.once.finish(thread: 2), .completed(woken: 0))
+    XCTAssertEqual(fixture.once.tryBegin(thread: 3, context: 30, precedence: 8), .complete)
+  }
+
+  /// Interrupt-safe nonblocking admission masks exactly its queue-gate edge.
+  /// No second mask exists because the operation never parks, queues or
+  /// resolves cancellation.
+  func testTryBeginInterruptsMaskExactlyTheAdmissionGate() throws {
+    let fixture = try XCTUnwrap(OnceFixture())
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 81
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    XCTAssertEqual(
+      fixture.once.tryBeginInterrupts(
+        thread: 1, context: 10, precedence: 2, mask: mask, restore: restore),
+      .execute)
+    XCTAssertEqual(events, ["mask", "restore:81"])
+    XCTAssertEqual(fixture.once.abandon(thread: 1), .idle)
+  }
+
+  /// Nonblocking executor claim and idle abandonment are constant-time gate
+  /// operations. This turnover measures their exact pair at fixed waiter
+  /// storage scale rather than a scan of unrelated waiters.
+  func testTryBeginTurnoverBenchmarkAtFixedScale() throws {
+    let fixture = try XCTUnwrap(OnceFixture(capacity: 128))
+
+    measure {
+      for _ in 0..<4_000 {
+        XCTAssertEqual(
+          fixture.once.tryBegin(thread: 1, context: 10, precedence: 2),
+          .execute)
+        XCTAssertEqual(fixture.once.abandon(thread: 1), .idle)
+      }
+    }
+  }
+
+  /// Scoped nonblocking execution publishes completion through the machine
+  /// even though its own admission never parked: other threads can queue
+  /// behind the body and are owed exact FIFO completion evidence on the
+  /// deferred finish edge.
+  func testTryExecutePublishesQueuedCompletionWakes() throws {
+    let fixture = try XCTUnwrap(OnceFixture(capacity: 2))
+    var machine = OnceMachine()
+    var first: OnceTicket?
+    var second: OnceTicket?
+
+    XCTAssertEqual(
+      fixture.once.tryExecuteBlocking(
+        thread: 1, context: 10, precedence: 2, machine: &machine
+      ) {
+        first = self.queuedTicket(fixture.once.begin(thread: 2, context: 20, precedence: 5))
+        second = self.queuedTicket(fixture.once.begin(thread: 3, context: 30, precedence: 4))
+        XCTAssertTrue(machine.wakes.isEmpty)
+      },
+      .executed)
+    XCTAssertEqual(machine.wakes.map(\.thread), [2, 3])
+    XCTAssertEqual(machine.wakes.map(\.kind), [.complete, .complete])
+    XCTAssertTrue(machine.parks.isEmpty)
+    XCTAssertEqual(fixture.once.consumeGrant(try XCTUnwrap(first)), .complete)
+    XCTAssertEqual(fixture.once.consumeGrant(try XCTUnwrap(second)), .complete)
+  }
+
+  /// Running and already-complete evidence never enters the body and never
+  /// consumes waiter storage. The scope cannot fall back to sleeping because
+  /// doing so would change the caller's chosen nonblocking admission.
+  func testTryExecuteRunningAndCompleteEvidenceRunNoBody() throws {
+    let fixture = try XCTUnwrap(OnceFixture())
+    var machine = OnceMachine()
+    var bodyCount = 0
+    XCTAssertEqual(fixture.once.begin(thread: 1, context: 10, precedence: 2), .execute)
+
+    XCTAssertEqual(
+      fixture.once.tryExecuteBlocking(
+        thread: 2, context: 20, precedence: 5, machine: &machine
+      ) {
+        bodyCount += 1
+      },
+      .running)
+    XCTAssertEqual(bodyCount, 0)
+    XCTAssertEqual(fixture.once.queuedCount(), 0)
+    XCTAssertTrue(machine.parks.isEmpty)
+
+    XCTAssertEqual(fixture.once.finish(thread: 1), .completed(woken: 0))
+    XCTAssertEqual(
+      fixture.once.tryExecuteBlocking(
+        thread: 2, context: 20, precedence: 5, machine: &machine
+      ) {
+        bodyCount += 1
+      },
+      .complete)
+    XCTAssertEqual(bodyCount, 0)
+  }
+
+  /// A throwing nonblocking executor still abandons before its error escapes.
+  /// Waiters that joined during the body receive exact execution handoff
+  /// through the machine rather than being stranded behind a scoped try edge
+  /// that itself never queued.
+  func testTryExecuteThrowingBodyAbandonsAndHandsExecutionToOldestWaiter() throws {
+    let fixture = try XCTUnwrap(OnceFixture(capacity: 2))
+    var machine = OnceMachine()
+    var waiterTicket: OnceTicket?
+    var bodyCount = 0
+
+    XCTAssertThrowsError(
+      try fixture.once.tryExecuteBlocking(
+        thread: 1, context: 10, precedence: 2, machine: &machine
+      ) {
+        bodyCount += 1
+        waiterTicket = self.queuedTicket(
+          fixture.once.begin(thread: 2, context: 20, precedence: 5))
+        throw OnceScopedFailure()
+      }
+    ) { error in
+      XCTAssertEqual(error as? OnceScopedFailure, OnceScopedFailure())
+      XCTAssertEqual(machine.wakes.count, 1)
+      XCTAssertEqual(machine.wakes.first?.kind, .execute)
+      XCTAssertEqual(machine.wakes.first?.thread, 2)
+    }
+
+    XCTAssertEqual(bodyCount, 1)
+    XCTAssertFalse(fixture.once.isComplete())
+    let ticket = try XCTUnwrap(waiterTicket)
+    XCTAssertEqual(fixture.once.consumeGrant(ticket), .execute)
+    XCTAssertEqual(fixture.once.finish(thread: 2), .completed(woken: 0))
+  }
+
+  /// Interrupt-safe scoped try execution masks admission and publication as
+  /// independent primitive edges. There is no park, and the initialization
+  /// body runs after the admission token has been restored.
+  func testTryExecuteInterruptsMaskPrimitiveEdgesButNotBody() throws {
+    let fixture = try XCTUnwrap(OnceFixture())
+    var machine = OnceMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 82
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    XCTAssertEqual(
+      fixture.once.tryExecuteBlockingInterrupts(
+        thread: 1, context: 10, precedence: 2, machine: &machine,
+        mask: mask, restore: restore
+      ) {
+        events.append("body")
+      },
+      .executed)
+    XCTAssertEqual(events, [
+      "mask", "restore:82",
+      "body",
+      "mask", "restore:82",
+    ])
+    XCTAssertTrue(fixture.once.isComplete())
+  }
+
   /// Scoped execution hides executor-ticket pairing without hiding evidence:
   /// the first caller runs the body once, publishes permanent completion, and
   /// a later caller observes completion without invoking its own body.

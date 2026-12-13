@@ -638,6 +638,29 @@ private func decodeAArch64(
     // Reconstructing the exact encoding refuses foreign table controls
     // instead of silently treating them as benign.
     guard !bit(word, 10) || format.aarch64TableAccessFlag else { return nil }
+    if depth == 3, let entryIndex {
+      // The root page is architecturally sparse. Its 16 KiB page has 2,048
+      // cells, but a 48-bit input half has only two root indices and a
+      // 52-bit input half only thirty-two; all other cells are never walked.
+      // Tarwin additionally uses only part of those input halves: the user
+      // range is below 2^47 and therefore uses root slot 0 alone, the
+      // 48-bit kernel range is the upper 2^47 bytes of its input half and
+      // therefore uses slot 1 alone, and the 52-bit kernel range is its
+      // whole upper half and uses slots 0...31. A branch in any other slot
+      // cannot come from a Tarwin constructor even if hardware would never
+      // reach it. Without positional evidence root decoding keeps the union
+      // needed by inspection; production writes pass the exact slot.
+      let validRootSlot: Bool
+      switch space {
+      case .user:
+        validRootSlot = entryIndex == 0
+      case .kernel:
+        validRootSlot = format.aarch64LPA2 ? entryIndex < 32 : entryIndex == 1
+      case nil:
+        validRootSlot = format.aarch64LPA2 ? entryIndex < 32 : entryIndex <= 1
+      }
+      guard validRootSlot else { return nil }
+    }
     let accessFlag = bit(word, 10) ? UInt64(1) << 10 : 0
     let encodedOutput = aarch64EncodedOutputBits(output, lpa2: format.aarch64LPA2)
     guard (encodedOutput | 3 | accessFlag) == word else { return nil }
@@ -1248,10 +1271,12 @@ private func decodeRV64(
 /// `entryIndex` is the exact slot of the entry inside its table page when the
 /// caller knows it. It is positional write evidence, most importantly in an
 /// x64 user root whose lower and imported upper halves produce different
-/// branch vocabularies and in an aarch64 final table whose contiguous hint
-/// agrees with the physical frame number modulo its 128-entry group.
-/// Omitting it retains the union form needed by inspection. An out-of-range
-/// index is malformed positional evidence.
+/// branch vocabularies, in an aarch64 root whose 16 KiB page has many cells
+/// outside the input-width and address-range positions a constructor uses,
+/// and in an aarch64 final table whose contiguous hint agrees with the
+/// physical frame number modulo its 128-entry group. Omitting it retains the
+/// union form needed by inspection. An out-of-range index is malformed
+/// positional evidence.
 public func decodePageTableEntry(
   _ word: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
   space: PageTableSpace? = nil,
@@ -1302,10 +1327,11 @@ public func decodePageTableEntry(
 /// is the exact slot inside the table page when the writing composition knows
 /// it; protected-data production writes always supply it. In particular an
 /// x64 user root's lower slots and imported kernel-half slots have different
-/// exact branch vocabularies, and an aarch64 contiguous hint's frame number
-/// has exact positional agreement with its final-table slot. Omitting the
-/// evidence keeps the weaker union only for legacy or inspection-shaped
-/// callers.
+/// exact branch vocabularies, an aarch64 root's used cells are sparse exact
+/// positions of the user range, input width and kernel range, and an
+/// aarch64 contiguous hint's frame number has exact positional agreement
+/// with its final-table slot. Omitting the evidence keeps the weaker union
+/// only for legacy or inspection-shaped callers.
 public func pageTableEntryWriteAllowed(
   _ word: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
   space: PageTableSpace,
@@ -1615,9 +1641,10 @@ extension GatedWriter {
   /// written value cannot differ. `format` is the machine translation-format
   /// evidence used for that validation. `entryIndex` is the exact slot of the
   /// entry inside its table page when the caller knows it; positional
-  /// evidence distinguishes x64 root halves and binds aarch64 contiguous
-  /// hints to their group position, while omitting it keeps the inspection
-  /// union described on `pageTableEntryWriteAllowed`.
+  /// evidence distinguishes x64 root halves, confines aarch64 root branches
+  /// to the exact input-width and address-range slots constructors use and
+  /// binds aarch64 contiguous hints to their group position, while omitting
+  /// it keeps the inspection union described on `pageTableEntryWriteAllowed`.
   public mutating func writePageTableEntry<InterruptState>(
     _ word: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
     space: PageTableSpace,

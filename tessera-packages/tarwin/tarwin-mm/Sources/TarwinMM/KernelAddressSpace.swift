@@ -259,6 +259,50 @@ public struct KernelAddressLayout: ~Copyable {
     return !write || regions[slot].writable
   }
 
+  /// Whether the whole extent is inside one active page-table region. Boot
+  /// table writers use this kind evidence in addition to the write permission
+  /// query: before sealing a writable kernel-stack or allocator extent must
+  /// not be mistaken for the memory that holds translation state. The lookup
+  /// is the same AVL predecessor proof as `permits`, so it costs the tree path
+  /// rather than the layout population.
+  public borrowing func containsPageTableMemory(_ address: UInt64, length: UInt64) -> Bool {
+    guard validExtent(address, length: length) else {
+      index.pointee.lastLookupProbes = 0
+      return false
+    }
+    var probes = 0
+    defer { index.pointee.lastLookupProbes = probes }
+    guard let slot = floorNode(address, probes: &probes),
+      withinRange(
+        address, length: length, lower: regions[slot].base,
+        upper: regions[slot].base + regions[slot].size)
+    else { return false }
+    return regions[slot].kind == .pageTables
+  }
+
+  /// Visit every active page-table region in ascending base order, stopping
+  /// with false if the caller's machine operation fails. The layout owns the
+  /// security policy but never programs an MMU itself; boot composition can
+  /// use this exact enumeration to make the machine mappings of the table
+  /// memory read-only before calling `finishBoot`, which then seals the
+  /// layout authority. The one-time walk visits active regions only through
+  /// the region tree and allocates nothing.
+  public borrowing func forEachPageTableRegion(_ visit: (UInt64, UInt64) -> Bool) -> Bool {
+    var path = TreePath()
+    var node = index.pointee.treeRoot
+    while true {
+      while node >= 0 {
+        path.push(node)
+        node = regions[node].treeLeft
+      }
+      guard let current = path.pop() else { return true }
+      if regions[current].active && regions[current].kind == .pageTables {
+        guard visit(regions[current].base, regions[current].size) else { return false }
+      }
+      node = regions[current].treeRight
+    }
+  }
+
   private func sealPageTables(in subtree: Int) {
     var path = TreePath()
     var node = subtree

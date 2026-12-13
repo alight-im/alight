@@ -292,6 +292,70 @@ actor RecoveryBenchTransport: ClientTransport {
   }
 }
 
+/// One server outage watched by many independent clients. Each client has
+/// its own health monitor, as separate fleet processes do; the transport
+/// records when health probes and retried API requests cross the recovery
+/// instant so the benchmark measures how wide the fleet wave is.
+actor FleetRecoveryBenchTransport: ClientTransport {
+  private let clock = ContinuousClock()
+  private let recoveringAfter: Duration
+  private let waiters: Int
+  private var failedAPIRequests = 0
+  private var servingAt: ContinuousClock.Instant?
+  private(set) var healthRequests = 0
+  private var firstHealthAt: ContinuousClock.Instant?
+  private var lastHealthAt: ContinuousClock.Instant?
+  private var firstServedAt: ContinuousClock.Instant?
+  private var lastServedAt: ContinuousClock.Instant?
+
+  init(waiters: Int, recoveringAfter: Duration) {
+    self.waiters = waiters
+    self.recoveringAfter = recoveringAfter
+  }
+
+  var recoverySpreadNanoseconds: Int64 {
+    nanoseconds(from: firstServedAt, to: lastServedAt)
+  }
+
+  var healthRecoverySpreadNanoseconds: Int64 {
+    nanoseconds(from: firstHealthAt, to: lastHealthAt)
+  }
+
+  private func nanoseconds(
+    from first: ContinuousClock.Instant?, to last: ContinuousClock.Instant?
+  ) -> Int64 {
+    guard let first, let last else { return 0 }
+    let spread = first.duration(to: last)
+    return spread.components.seconds * 1_000_000_000
+      + spread.components.attoseconds / 1_000_000_000
+  }
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    let url = request.url ?? URL(filePath: "/")
+    guard let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+    else { throw ClientError("could not build a benchmark response") }
+    let now = clock.now
+    let health = url.path.hasSuffix("/api/health")
+    if health { healthRequests += 1 }
+    if !health, servingAt == nil {
+      failedAPIRequests += 1
+      if failedAPIRequests >= waiters {
+        servingAt = now + recoveringAfter
+      }
+    }
+    guard let servingAt, now >= servingAt else { throw URLError(.cannotConnectToHost) }
+    if health {
+      if firstHealthAt == nil { firstHealthAt = now }
+      lastHealthAt = now
+      return (Data(#"{"ok":true}"#.utf8), response)
+    }
+    if firstServedAt == nil { firstServedAt = now }
+    lastServedAt = now
+    return (Data("{}".utf8), response)
+  }
+}
+
 /// A transport that must never be used by a credential-maintenance pass whose
 /// token is comfortably inside its lifetime: any request is a benchmark bug.
 private actor CredentialBenchTransport: ClientTransport {
@@ -532,6 +596,9 @@ func usage() -> Never {
                           last kernel reference)
     transport-recovery    --files concurrent reads recovering together;
                           `changes` is the number of shared health probes
+    transport-fleet-recovery  --files independent clients recovering from one
+                          outage; `changes` is their health-probe count and
+                          spread lines report probe and API wave width
     daemon-restore        --workspaces saved workspaces reconnecting together;
                           registration concurrency and elapsed restore time
     daemon-upkeep         --workspaces upkeep checks with the first held open;
@@ -1362,6 +1429,45 @@ do {
         label: options.label, caseName: "transport-recovery-spread", files: options.files,
         fileBytes: options.fileBytes,
         elapsedNanoseconds: UInt64(max(0, await transport.recoverySpreadNanoseconds)),
+        resources: ResourceSample(), changes: 0, repeatIndex: repeatIndex)
+    }
+  }
+  if options.cases.contains("transport-fleet-recovery") {
+    for repeatIndex in 0..<options.repeats {
+      // Three hundred milliseconds is past the first immediate negative
+      // probe and inside the first recovery-probe backoff, so lockstep
+      // probing would arrive as one narrow wave and spread probing as a
+      // wide one.
+      let transport = FleetRecoveryBenchTransport(
+        waiters: options.files, recoveringAfter: .milliseconds(300))
+      let apis = try (0..<options.files).map { _ in
+        try ClientApi(
+          config: ClientConfig(server: "http://bench", token: "bench"), transport: transport)
+      }
+      _ = try await measure(
+        label: options.label, caseName: "transport-fleet-recovery", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { probes in probes }
+      ) {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+          for api in apis {
+            group.addTask {
+              _ = try await api.get("/repos")
+            }
+          }
+          try await group.waitForAll()
+        }
+        return await transport.healthRequests
+      }
+      emit(
+        label: options.label, caseName: "transport-fleet-recovery-spread", files: options.files,
+        fileBytes: options.fileBytes,
+        elapsedNanoseconds: UInt64(max(0, await transport.recoverySpreadNanoseconds)),
+        resources: ResourceSample(), changes: 0, repeatIndex: repeatIndex)
+      emit(
+        label: options.label, caseName: "transport-fleet-probe-spread", files: options.files,
+        fileBytes: options.fileBytes,
+        elapsedNanoseconds: UInt64(max(0, await transport.healthRecoverySpreadNanoseconds)),
         resources: ResourceSample(), changes: 0, repeatIndex: repeatIndex)
     }
   }

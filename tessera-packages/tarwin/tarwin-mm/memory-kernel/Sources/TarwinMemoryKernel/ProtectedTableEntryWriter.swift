@@ -41,29 +41,31 @@ public protocol ProtectedPhysicalPageRoles {
   func pageRole(physicalAddress: UInt64, byteCount: UInt64) -> PageRole?
 }
 
-/// A `TableEntryWriter` for user translation tables whose frames live in the
+/// A `TableEntryWriter` for translation tables whose frames live in the
 /// protected page-table region (Tarwin section 25.2.1). Loads still use the
 /// read-only direct map through `DirectMapTableMemory`; every initialization
 /// and store passes the validating gate, so a malformed hardware encoding,
 /// an impermissible mapping or a target frame with the wrong physical role is
 /// refused before the writable alias is used.
 ///
-/// The writer is deliberately user-space-only. Kernel-half root entries on
-/// x64 and rv64 are next-level table pointers, whose validation does not
-/// depend on the space bit; a kernel leaf in a user table is never a legal
-/// write and is always presented to the gate as `.user`.
+/// `space` is the exact address-space half whose table is being edited. User
+/// writers pass `.user`; writers of kernel-half tables pass `.kernel`. The
+/// gate's machine-format validation owns the per-space vocabulary, so the
+/// bridge never widens a user write into kernel authority or narrows a kernel
+/// write into a user encoding.
 ///
 /// `regionPhysicalBase` is the physical base of the contiguous protected
 /// translation-table region. Table-frame allocation for this writer must be
 /// confined to that region by the composition's frame source. Frames outside
 /// it cannot be converted to a region word and are refused rather than
 /// written through a guessed alias.
-public struct ProtectedUserTableEntryWriter<
+public struct ProtectedTableEntryWriter<
   Gate: ProtectedPageTableGate, Roles: ProtectedPhysicalPageRoles
 >: TableEntryWriter {
   public let gate: Gate
   public let roles: Roles
   public let architecture: CpuArchitecture
+  public let space: PageTableSpace
   public let regionPhysicalBase: UInt64
   public let tableBytes: UInt64
   private let tableWords: Int
@@ -76,7 +78,7 @@ public struct ProtectedUserTableEntryWriter<
   @_semantics("tarwin.context.any")
   public init?(
     gate: consuming Gate, roles: consuming Roles, architecture: CpuArchitecture,
-    regionPhysicalBase: UInt64
+    regionPhysicalBase: UInt64, space: PageTableSpace
   ) {
     let bytes = pageTableByteCount(architecture)
     let protectedBytes = gate.protectedPageWordCount.multipliedReportingOverflow(by: 8)
@@ -88,6 +90,7 @@ public struct ProtectedUserTableEntryWriter<
     self.gate = gate
     self.roles = roles
     self.architecture = architecture
+    self.space = space
     self.regionPhysicalBase = regionPhysicalBase
     tableBytes = bytes
     tableWords = Int(bytes / 8)
@@ -137,7 +140,7 @@ public struct ProtectedUserTableEntryWriter<
     else { return false }
     return gate.writeProtectedPageTableEntry(
       word, value: entry, architecture: architecture, depthFromLeaf: UInt8(depth),
-      space: .user
+      space: space
     ) { physicalAddress, byteCount in
       roles.pageRole(physicalAddress: physicalAddress, byteCount: byteCount)
     } == .written

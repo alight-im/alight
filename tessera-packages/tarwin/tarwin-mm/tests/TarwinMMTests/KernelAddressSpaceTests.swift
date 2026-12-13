@@ -35,6 +35,54 @@ import Testing
   }
 }
 
+@Test func pageTableRegionsSupplyExactBootWriteAndSealEvidence() {
+  var storage = [KernelRegion](repeating: KernelRegion(), count: 6)
+  storage.withUnsafeMutableBufferPointer { regions in
+    let kernelBase = UInt64(0) &- (UInt64(1) << 47)
+    var layoutIndex = KernelAddressLayoutIndex()
+    guard var layout = KernelAddressLayout(
+      regions: regions, index: &layoutIndex, architecture: .x64, userBits: 47)
+    else {
+      Issue.record("kernel layout")
+      return
+    }
+    #expect(layout.install(kind: .pageTables, base: kernelBase + 0x50000, size: 0x4000, randomSlide: nil))
+    #expect(layout.install(kind: .kernelStack, base: kernelBase + 0x20000, size: 0x4000, randomSlide: 0))
+    #expect(layout.install(kind: .pageTables, base: kernelBase + 0x60000, size: 0x2000, randomSlide: nil))
+    #expect(layout.install(kind: .directMap, base: kernelBase + 0x10000, size: 0x4000, randomSlide: nil))
+
+    #expect(layout.containsPageTableMemory(kernelBase + 0x50000, length: 0x4000))
+    #expect(layout.containsPageTableMemory(kernelBase + 0x51000, length: 0x1000))
+    #expect(!layout.containsPageTableMemory(kernelBase + 0x51000, length: 0x5000))
+    #expect(!layout.containsPageTableMemory(kernelBase + 0x20000, length: 0x1000))
+    #expect(!layout.containsPageTableMemory(kernelBase + 0x58000, length: 0x1000))
+    #expect(!layout.containsPageTableMemory(kernelBase + 0x50000, length: 0))
+    #expect(layout.lastLookupProbeCount() == 0)
+
+    var visited: [(UInt64, UInt64)] = []
+    let completed = layout.forEachPageTableRegion { base, size in
+      visited.append((base, size))
+      return true
+    }
+    #expect(completed)
+    #expect(visited.count == 2)
+    #expect(visited[0].0 == kernelBase + 0x50000 && visited[0].1 == 0x4000)
+    #expect(visited[1].0 == kernelBase + 0x60000 && visited[1].1 == 0x2000)
+
+    var stopped: [UInt64] = []
+    let stoppedEarly = layout.forEachPageTableRegion { base, _ in
+      stopped.append(base)
+      return false
+    }
+    #expect(!stoppedEarly)
+    #expect(stopped == [kernelBase + 0x50000])
+
+    layout.finishBoot()
+    #expect(layout.containsPageTableMemory(kernelBase + 0x60000, length: 0x2000))
+    #expect(!layout.permits(kernelBase + 0x60000, length: 16, write: true, execute: false))
+  }
+}
+
 @Test func aarch64LPA2WidensOnlyTheKernelHighHalf() {
   let kernel47 = UInt64(0) &- (UInt64(1) << 47)
   let kernel52 = UInt64(0) &- (UInt64(1) << 52)
@@ -157,7 +205,8 @@ import Testing
     for step in 0..<population {
       let ordinal = UInt64((step * 167) % population)
       let base = kernelBase + 0x1000 + ordinal * 0x2000
-      let installed = layout.install(kind: .directMap, base: base, size: 4096, randomSlide: nil)
+      let kind: KernelRegionKind = ordinal & 1 == 0 ? .pageTables : .directMap
+      let installed = layout.install(kind: kind, base: base, size: 4096, randomSlide: nil)
       #expect(installed)
       maximumMutationProbes = max(maximumMutationProbes, layout.lastMutationProbeCount())
     }
@@ -175,6 +224,20 @@ import Testing
       let guardPermitted = layout.permits(base + 4096, length: 16, write: true, execute: false)
       #expect(!guardPermitted)
     }
+    #expect(maximumLookupProbes < 32)
+
+    maximumLookupProbes = 0
+    for ordinal in stride(from: 0, to: population, by: 17) {
+      let base = kernelBase + 0x1000 + UInt64(ordinal) * 0x2000
+      let tableMemory = layout.containsPageTableMemory(base + 128, length: 128)
+      #expect(tableMemory == (ordinal & 1 == 0))
+      maximumLookupProbes = max(maximumLookupProbes, layout.lastLookupProbeCount())
+      let edgeMemory = layout.containsPageTableMemory(base + 2048, length: 4096)
+      #expect(!edgeMemory)
+      maximumLookupProbes = max(maximumLookupProbes, layout.lastLookupProbeCount())
+    }
+    // Kind evidence is the same tree-path proof as a permission lookup: it
+    // does not scan other boot regions or the provisioned spare capacity.
     #expect(maximumLookupProbes < 32)
 
     // Overlap rejection is an exact predecessor proof, not a scan of all

@@ -160,13 +160,31 @@ final class IcmpTests: XCTestCase {
     XCTAssertEqual(r?.error.destinationPort, 53)
   }
 
+  func testErrorDecodeV4TcpCarriesQuotedSequence() {
+    var orig = [UInt8](repeating: 0, count: 28)
+    orig[0] = 0x45
+    orig[9] = 6
+    orig[12] = 10; orig[13] = 0; orig[14] = 0; orig[15] = 2
+    orig[16] = 192; orig[17] = 0; orig[18] = 2; orig[19] = 9
+    orig[20] = 0x0f; orig[21] = 0xa0
+    orig[22] = 0x01; orig[23] = 0xbb
+    orig[24] = 0xde; orig[25] = 0xad; orig[26] = 0xbe; orig[27] = 0xef
+    var buf = [UInt8](repeating: 0, count: 128)
+    let n = icmpErrorEncode(&buf, at: 0, v6: false, kind: .timeExceeded, original: orig[...])
+    XCTAssertNotNil(n)
+    let decoded = icmpError(Array(buf[0..<n!]), v6: false)
+    XCTAssertEqual(decoded?.error.originalProtocol, 6)
+    XCTAssertEqual(decoded?.error.tcpSequence, 0xdead_beef)
+  }
+
   func testErrorEncodeDecodeRoundTripV6TooBig() {
-    var orig = [UInt8](repeating: 0, count: 44)
+    var orig = [UInt8](repeating: 0, count: 48)
     orig[0] = 0x60
     orig[6] = 6
     for i in 0..<16 { orig[8 + i] = v6dst[i]; orig[24 + i] = v6src[i] }
     orig[40] = 0x13; orig[41] = 0x88  // source port 5000
     orig[42] = 0x01; orig[43] = 0xbb  // destination port 443
+    orig[44] = 0x12; orig[45] = 0x34; orig[46] = 0x56; orig[47] = 0x78
     var buf = [UInt8](repeating: 0, count: 256)
     let n = icmpErrorEncode(
       &buf, at: 0, v6: true, kind: .fragmentationNeeded(mtu: 1280), original: orig[...],
@@ -176,6 +194,7 @@ final class IcmpTests: XCTestCase {
       Array(buf[0..<n!]), v6: true, v6Source: v6src, v6Destination: v6dst)
     XCTAssertEqual(r?.error.kind, .fragmentationNeeded(mtu: 1280))
     XCTAssertEqual(r?.error.sourcePort, 5000)
+    XCTAssertEqual(r?.error.tcpSequence, 0x1234_5678)
   }
 
   func testV6EmbeddedExtensionHeadersStillYieldPorts() {
@@ -188,6 +207,7 @@ final class IcmpTests: XCTestCase {
     for i in 0..<16 { original.append(v6src[i]) }
     original += [6, 0, 1, 4, 0, 0, 0, 0]  // next TCP, PadN(4)
     original += [0x13, 0x88, 0x01, 0xbb]  // TCP ports 5000 -> 443
+    original += [0xaa, 0xbb, 0xcc, 0xdd]  // TCP sequence
     var buf = [UInt8](repeating: 0, count: 256)
     let n = icmpErrorEncode(
       &buf, at: 0, v6: true, kind: .fragmentationNeeded(mtu: 1280),
@@ -198,6 +218,7 @@ final class IcmpTests: XCTestCase {
     XCTAssertEqual(decoded?.error.originalProtocol, 6)
     XCTAssertEqual(decoded?.error.sourcePort, 5000)
     XCTAssertEqual(decoded?.error.destinationPort, 443)
+    XCTAssertEqual(decoded?.error.tcpSequence, 0xaabb_ccdd)
   }
 
   func testV6EmbeddedNonFirstFragmentKeepsProtocolButNoPorts() {

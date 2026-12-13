@@ -3672,6 +3672,16 @@ public struct TcpConnection: ~Copyable {
   }
 
 
+  /// Whether the sequence field quoted by an ICMP error belongs to sequence
+  /// space this connection still has outstanding. Tuple equality alone is not
+  /// authentication: an off-path or stale error can otherwise move PMTUD or
+  /// abort an open merely by naming the four tuple. Pure ACKs and already
+  /// acknowledged sequence space are deliberately outside the range.
+  func authenticatesIcmpSequence(_ sequence: UInt32) -> Bool {
+    let outstanding = next &- una
+    return outstanding != 0 && sequence &- una < outstanding
+  }
+
   /// RFC 1191/4443 path-MTU feedback from an ICMP error quoting one of this
   /// connection's own packets. Only decreases apply; errors quoting ancient
   /// larger MTUs or garbage are ignored. Returns the new effective ceiling

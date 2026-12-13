@@ -1007,6 +1007,21 @@ final class IcmpGenerationScratchStore {
   deinit { packet.deallocate() }
 }
 
+/// Hosted memory owner of the pump's TCP reset generation scratch (decision
+/// NET-189). A reset's wire length is a fixed protocol fact — at most the
+/// IPv6 form's sixty bytes — so kernel composition measures one exact extent
+/// beside the pump and hosted composition retains it here rather than
+/// allocating a packet every time unmatched input owes a reset.
+final class TcpResetScratchStore {
+  let packet: UnsafeMutableRawBufferPointer
+
+  init?() {
+    packet = UnsafeMutableRawBufferPointer.allocate(byteCount: tcpResetLength(.v6), alignment: 8)
+  }
+
+  deinit { packet.deallocate() }
+}
+
 /// Hosted memory owner of the worker's TCP tunnel-segmentation scratch
 /// (decision NET-188). Kernel composition measures the fixed packet extent
 /// beside the tunnel object table; this owner retains it while hosted
@@ -2184,6 +2199,23 @@ public struct IcmpError: Equatable {
   public let originalProtocol: UInt8
   public let originalSource: [UInt8], originalDestination: [UInt8]
   public let sourcePort: UInt16?, destinationPort: UInt16?
+  public let tcpSequence: UInt32?
+
+  public init(
+    family: IpFamily, kind: IcmpErrorKind, originalFamily: IpFamily, originalProtocol: UInt8,
+    originalSource: [UInt8], originalDestination: [UInt8],
+    sourcePort: UInt16?, destinationPort: UInt16?, tcpSequence: UInt32? = nil
+  ) {
+    self.family = family
+    self.kind = kind
+    self.originalFamily = originalFamily
+    self.originalProtocol = originalProtocol
+    self.originalSource = originalSource
+    self.originalDestination = originalDestination
+    self.sourcePort = sourcePort
+    self.destinationPort = destinationPort
+    self.tcpSequence = tcpSequence
+  }
 }
 
 public func icmpError(
@@ -2199,7 +2231,7 @@ public func icmpError(
       family: error.family, kind: error.kind, originalFamily: error.family,
       originalProtocol: error.originalProtocol, originalSource: error.originalSource.bytes,
       originalDestination: error.originalDestination.bytes, sourcePort: error.sourcePort,
-      destinationPort: error.destinationPort),
+      destinationPort: error.destinationPort, tcpSequence: error.tcpSequence),
     error.embedded
   )
 }

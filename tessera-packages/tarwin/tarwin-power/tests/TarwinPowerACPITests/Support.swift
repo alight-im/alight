@@ -63,6 +63,46 @@ func idle(
   }
 }
 
+
+struct DecodedOrigins: Equatable {
+  var tables: AcpiIdleTables
+  var states: [CPUIdleState]
+  var ranges: [CPUIdleRange]
+  var origins: [AcpiIdleStateOrigin]
+
+  func states(cpu: Int) -> [CPUIdleState] {
+    Array(states[ranges[cpu].start..<ranges[cpu].start + ranges[cpu].count])
+  }
+
+  func origins(cpu: Int) -> [AcpiIdleStateOrigin] {
+    Array(origins[ranges[cpu].start..<ranges[cpu].start + ranges[cpu].count])
+  }
+}
+
+func idleWithOrigins(
+  _ acpi: inout Firmware, _ platform: AcpiIdlePlatform, uids: [UInt64], stateCapacity: Int = 32,
+  rangeCapacity: Int? = nil, originCapacity: Int? = nil
+) -> Result<DecodedOrigins, AcpiIdleFailure> {
+  let states = UnsafeMutableBufferPointer<CPUIdleState>.allocate(capacity: stateCapacity)
+  let ranges = UnsafeMutableBufferPointer<CPUIdleRange>.allocate(
+    capacity: rangeCapacity ?? max(uids.count, 1))
+  let origins = UnsafeMutableBufferPointer<AcpiIdleStateOrigin>.allocate(
+    capacity: originCapacity ?? stateCapacity)
+  defer {
+    states.deallocate()
+    ranges.deallocate()
+    origins.deallocate()
+  }
+  return acpiIdleStatesWithOrigins(
+    &acpi, platform: platform, processorUIDs: uids, states: states, ranges: ranges,
+    stateOrigins: origins
+  ).map {
+    DecodedOrigins(
+      tables: $0, states: Array(states[0..<$0.stateCount]),
+      ranges: Array(ranges[0..<$0.cpuCount]), origins: Array(origins[0..<$0.stateCount]))
+  }
+}
+
 extension Result {
   var failure: Failure? {
     if case .failure(let failure) = self { return failure }

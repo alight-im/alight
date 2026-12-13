@@ -107,6 +107,20 @@ public enum OnceBeginResult: Equatable {
   case invalid
 }
 
+/// Nonblocking once admission evidence. This form never manufactures a
+/// waiter: `.execute` means the caller became executor exactly as
+/// `OnceBeginResult.execute` does, `.complete` means permanent completion
+/// was already visible, `.running` means another executor owned the attempt
+/// at the admission edge, and `.invalid` is the same identity or reentrant
+/// executor refusal as blocking admission. No timeout, cancellation or
+/// fixed-storage case exists because no ticket is admitted.
+public enum OnceTryBeginResult: Equatable {
+  case execute
+  case complete
+  case running
+  case invalid
+}
+
 public enum OnceWakeKind: UInt8, Equatable, Sendable {
   /// Initialization completed; the woken waiter has no executor duty.
   case complete
@@ -400,17 +414,24 @@ public struct KernelOnce: ~Copyable {
 
   // Caller holds the gate.
   @_semantics("tarwin.context.any")
+  private borrowing func claimExecutorLocked(
+    thread: UInt64, context: UInt64, precedence: UInt32
+  ) {
+    queue.pointee.phase = OncePhase.running.rawValue
+    queue.pointee.executor = thread
+    queue.pointee.executorBaseContext = context
+    queue.pointee.executorBasePrecedence = precedence
+    queue.pointee.inheritedContext = context
+    queue.pointee.inheritedPrecedence = precedence
+  }
+
+  @_semantics("tarwin.context.any")
   private borrowing func beginLocked(
     thread: UInt64, context: UInt64, precedence: UInt32
   ) -> OnceBeginResult {
     if queue.pointee.phase == OncePhase.complete.rawValue { return .complete }
     if queue.pointee.phase == OncePhase.idle.rawValue {
-      queue.pointee.phase = OncePhase.running.rawValue
-      queue.pointee.executor = thread
-      queue.pointee.executorBaseContext = context
-      queue.pointee.executorBasePrecedence = precedence
-      queue.pointee.inheritedContext = context
-      queue.pointee.inheritedPrecedence = precedence
+      claimExecutorLocked(thread: thread, context: context, precedence: precedence)
       return .execute
     }
     guard queue.pointee.executor != thread else { return .invalid }
@@ -463,6 +484,54 @@ public struct KernelOnce: ~Copyable {
     guard thread != 0, context != 0 else { return .invalid }
     let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = beginLocked(thread: thread, context: context, precedence: precedence)
+    gate.unlockInterrupts(interruptTicket, restore: restore)
+    return result
+  }
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func tryBeginLocked(
+    thread: UInt64, context: UInt64, precedence: UInt32
+  ) -> OnceTryBeginResult {
+    if queue.pointee.phase == OncePhase.complete.rawValue { return .complete }
+    if queue.pointee.phase == OncePhase.idle.rawValue {
+      claimExecutorLocked(thread: thread, context: context, precedence: precedence)
+      return .execute
+    }
+    guard queue.pointee.executor != thread else { return .invalid }
+    return .running
+  }
+
+  /// Begin initialization only when no executor is running. This is the
+  /// non-sleeping admission form: `.running` is exact evidence that another
+  /// executor owned the attempt at the gate edge, consumes no fixed waiter
+  /// slot and publishes no donation because this caller never joins the
+  /// waiting population. `.execute` carries exactly the same ownership
+  /// obligation as `begin`: the caller must finish or abandon the attempt.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryBegin(
+    pause: () -> Void = {},
+    thread: UInt64, context: UInt64, precedence: UInt32
+  ) -> OnceTryBeginResult {
+    guard thread != 0, context != 0 else { return .invalid }
+    gate.lock(pause: pause)
+    let result = tryBeginLocked(thread: thread, context: context, precedence: precedence)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `tryBegin`; only the queue gate is inside the
+  /// mask. Admission never queues, so no scheduler parking or cancellation
+  /// edge exists.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryBeginInterrupts(
+    pause: () -> Void = {},
+    thread: UInt64, context: UInt64, precedence: UInt32,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> OnceTryBeginResult {
+    guard thread != 0, context != 0 else { return .invalid }
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
+    let result = tryBeginLocked(thread: thread, context: context, precedence: precedence)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
   }
@@ -772,6 +841,22 @@ public enum BlockingOnceExecutionResult: Equatable, Sendable {
   case invalid
 }
 
+/// Completion of one scoped nonblocking initialization execution.
+/// `.executed` means this call became executor without queueing, ran its
+/// initialization body exactly once and published permanent completion
+/// before returning. `.complete` means permanent completion was already
+/// visible at admission. `.running` means another executor owned the attempt
+/// at the admission edge; no waiter was manufactured and the body did not
+/// run. `.invalid` is malformed identity or reentrant executor evidence.
+/// A body error is not one of these cases: the attempt is abandoned first
+/// and the body's exact error then escapes.
+public enum BlockingOnceTryExecutionResult: Equatable, Sendable {
+  case executed
+  case complete
+  case running
+  case invalid
+}
+
 /// Scheduler boundary for blocking `KernelOnce` admission. The same machine
 /// rules as the other blocking adapters apply: park is thread-context work,
 /// the primitive resolves timeout against grant after the machine resumes,
@@ -1049,6 +1134,121 @@ extension KernelOnce {
       return .executed
     case .invalid:
       preconditionFailure("scoped once completion contradicted proven executor ownership")
+    }
+  }
+
+  /// Execute one initialization attempt only when executor admission is
+  /// immediately available. `tryBegin` never queues: `.complete`, `.running`
+  /// and `.invalid` are exact nonblocking evidence and run no body. A won
+  /// `.execute` carries the same scoped publication contract as
+  /// `executeBlocking`: normal return publishes permanent completion through
+  /// the machine, while a throw is a retryable uncommitted attempt whose
+  /// abandonment is routed through the machine before the error escapes. The
+  /// body must therefore roll back or never commit every partial
+  /// initialization edge before throwing. Other threads may queue behind the
+  /// body even though this executor did not, so completion and abandonment
+  /// use the scheduler-boundary forms rather than raw primitive publication.
+  /// Evidence contradicting the executor duty proven by admission is
+  /// ownership corruption and traps.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryExecuteBlocking<M: OnceBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> Void
+  ) rethrows -> BlockingOnceTryExecutionResult {
+    switch tryBegin(
+      pause: pause, thread: thread, context: context, precedence: precedence)
+    {
+    case .execute:
+      break
+    case .complete:
+      return .complete
+    case .running:
+      return .running
+    case .invalid:
+      return .invalid
+    }
+
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        switch abandonBlocking(thread: thread, pause: pause, machine: &machine) {
+        case .idle, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped once try abandonment contradicted proven executor ownership")
+        }
+      }
+    }
+    try body()
+    bodySucceeded = true
+
+    switch finishBlocking(thread: thread, pause: pause, machine: &machine) {
+    case .completed:
+      return .executed
+    case .invalid:
+      preconditionFailure("scoped once try completion contradicted proven executor ownership")
+    }
+  }
+
+  /// Interrupt-safe form of `tryExecuteBlocking`. Nonblocking admission,
+  /// completion publication and retryable abandonment use independent masked
+  /// queue-gate intervals. There is no scheduler park to mask, and the
+  /// arbitrary initialization body is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryExecuteBlockingInterrupts<M: OnceBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> Void
+  ) rethrows -> BlockingOnceTryExecutionResult {
+    switch tryBeginInterrupts(
+      pause: pause,
+      thread: thread, context: context, precedence: precedence,
+      mask: mask, restore: restore)
+    {
+    case .execute:
+      break
+    case .complete:
+      return .complete
+    case .running:
+      return .running
+    case .invalid:
+      return .invalid
+    }
+
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        switch abandonBlockingInterrupts(
+          thread: thread, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .idle, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped once try abandonment contradicted proven executor ownership")
+        }
+      }
+    }
+    try body()
+    bodySucceeded = true
+
+    switch finishBlockingInterrupts(
+      thread: thread, pause: pause, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .completed:
+      return .executed
+    case .invalid:
+      preconditionFailure("scoped once try completion contradicted proven executor ownership")
     }
   }
 

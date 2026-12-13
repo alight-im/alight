@@ -64,10 +64,10 @@ final class ProtectedTableEntryWriterTests: XCTestCase {
   private func makeWriter(
     gate: RecordingGate, roles: RecordingRoles, base: UInt64? = nil,
     architecture: CpuArchitecture = .x64
-  ) -> ProtectedUserTableEntryWriter<RecordingGate, RecordingRoles>? {
-    ProtectedUserTableEntryWriter(
+  ) -> ProtectedTableEntryWriter<RecordingGate, RecordingRoles>? {
+    ProtectedTableEntryWriter(
       gate: gate, roles: roles, architecture: architecture,
-      regionPhysicalBase: base ?? self.base)
+      regionPhysicalBase: base ?? self.base, space: .user)
   }
 
   func testClearingATableUsesItsProtectedRegionPage() {
@@ -127,6 +127,29 @@ final class ProtectedTableEntryWriterTests: XCTestCase {
     XCTAssertEqual(write.depth, 0)
     XCTAssertEqual(write.space, .user)
     XCTAssertEqual(roles.queries.count, 1)
+  }
+
+  func testAKernelTableStoreStatesKernelSpaceExactly() {
+    let gate = RecordingGate()
+    let roles = RecordingRoles()
+    guard var writer = ProtectedTableEntryWriter(
+      gate: gate, roles: roles, architecture: .x64,
+      regionPhysicalBase: base, space: .kernel)
+    else {
+      return XCTFail("the kernel writer refused exact table geometry")
+    }
+    let table = tableStorage()
+    defer { table.deallocate() }
+
+    XCTAssertTrue(
+      writer.storeEntry(
+        physical: base, index: 256, depth: 3, entry: 0x0000_0000_0000_5103,
+        slot: table.advanced(by: 256)))
+    guard let write = gate.writes.first, gate.writes.count == 1 else {
+      return XCTFail("the gate did not receive exactly one kernel write")
+    }
+    XCTAssertEqual(write.space, .kernel)
+    XCTAssertEqual(write.depth, 3)
   }
 
   func testAStoreRefusesBadGeometryAndPropagatesTheGateRefusal() {

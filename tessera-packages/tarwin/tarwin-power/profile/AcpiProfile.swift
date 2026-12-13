@@ -661,18 +661,72 @@ public func acpiWirelessPowerProfile(
 public func acpiIdleDependencyProfile(
   _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
   _ uids: UnsafePointer<UInt64>, _ cpus: Int,
-  _ rows: UnsafeMutablePointer<AcpiIdleDependency>
+  _ rows: UnsafeMutablePointer<AcpiIdleDependency>,
+  _ dependencies: UnsafeMutablePointer<AcpiIdleDependencyEntry>, _ dependencyCount: Int
 ) -> Int {
   var acpi = AcpiInterpreter(host: host)
   guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
   else { return 0 }
-  if case .success(let count) = acpiIdleDependencyDomains(
+  if case .success(let tables) = acpiIdleDependencyDomains(
     &acpi, processorUIDs: Array(UnsafeBufferPointer(start: uids, count: cpus)),
-    cpus: UnsafeMutableBufferPointer(start: rows, count: cpus))
+    cpus: UnsafeMutableBufferPointer(start: rows, count: cpus),
+    dependencies: UnsafeMutableBufferPointer(start: dependencies, count: dependencyCount))
   {
-    return count
+    return tables.cpuCount + tables.dependencyCount
   }
   return 0
+}
+
+// Instantiates the fixed non-allocating join from `_CSD` evidence and raw
+// `_CST` provenance to enterable idle-state indexes.
+public func acpiIdleDependencyBindingProfile(
+  _ cpus: UnsafePointer<AcpiIdleDependency>, _ cpuCount: Int,
+  _ dependencies: UnsafePointer<AcpiIdleDependencyEntry>, _ dependencyCount: Int,
+  _ ranges: UnsafePointer<CPUIdleRange>, _ origins: UnsafePointer<AcpiIdleStateOrigin>,
+  _ stateCount: Int
+) -> Int {
+  guard
+    let binding = AcpiIdleDependencyBinding(
+      cpus: UnsafeBufferPointer(start: cpus, count: cpuCount),
+      dependencies: UnsafeBufferPointer(start: dependencies, count: dependencyCount),
+      idleRanges: UnsafeBufferPointer(start: ranges, count: cpuCount),
+      stateOrigins: UnsafeBufferPointer(start: origins, count: stateCount))
+  else { return 0 }
+  var total = binding.cpuCount
+  for cpu in 0..<binding.cpuCount {
+    for state in 0..<binding.stateCount(cpu: cpu) {
+      total += binding.dependencyCount(cpu: cpu, stateIndex: state)
+    }
+  }
+  return total
+}
+
+// Instantiates normalized cross-processor `_CSD` domain membership lookup in
+// the embedded object profile: cold construction over pinned decoder rows and
+// allocation-free domain/member answers afterwards.
+public func acpiIdleDependencyDomainIndexProfile(
+  _ cpus: UnsafePointer<AcpiIdleDependency>, _ cpuCount: Int,
+  _ dependencies: UnsafePointer<AcpiIdleDependencyEntry>, _ dependencyCount: Int,
+  _ domains: UnsafeMutablePointer<AcpiIdleDependencyDomain>, _ domainCapacity: Int,
+  _ members: UnsafeMutablePointer<Int32>, _ memberCapacity: Int
+) -> Int {
+  guard
+    case .success(let index) = AcpiIdleDependencyDomainIndex.make(
+      cpus: UnsafeBufferPointer(start: cpus, count: cpuCount),
+      dependencies: UnsafeBufferPointer(start: dependencies, count: dependencyCount),
+      domains: UnsafeMutableBufferPointer(start: domains, count: domainCapacity),
+      kernelCPUs: UnsafeMutableBufferPointer(start: members, count: memberCapacity))
+  else { return 0 }
+  var total = index.domainCount + index.membershipCount
+  if cpuCount != 0, dependencyCount != 0,
+    let first = index.domain(cStateIndex: dependencies[0].cStateIndex, domain: dependencies[0].domain)
+  {
+    total += index.kernelCPUCount(cStateIndex: first.cStateIndex, domain: first.domain)
+    if index.containsKernelCPU(0, cStateIndex: first.cStateIndex, domain: first.domain) {
+      total += 1
+    }
+  }
+  return total
 }
 
 // Instantiates the `_S1D`…`_S4D`/`_S0W`…`_S4W`/`_IRC`/`_DSC` device

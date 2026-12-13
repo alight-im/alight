@@ -286,6 +286,19 @@ struct AcpiRegister: Equatable {
   }
 }
 
+/// The address identity ACPI's `_CST` uniqueness rule compares. Bit width,
+/// bit offset and access size describe how the register is accessed; they do
+/// not make a different register address.
+struct AcpiCStateRegisterAddress: Hashable {
+  let space: UInt8
+  let address: UInt64
+
+  init(_ register: AcpiRegister) {
+    space = register.space
+    address = register.address
+  }
+}
+
 func acpiUInt32(_ value: AcpiValue) -> UInt32? {
   guard case .integer(let integer) = value, integer <= UInt64(UInt32.max) else { return nil }
   return UInt32(integer)

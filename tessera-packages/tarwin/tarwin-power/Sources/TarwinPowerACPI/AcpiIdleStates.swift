@@ -57,6 +57,29 @@ public struct AcpiIdleTables: Equatable, Sendable {
   public let cpuCount: Int
 }
 
+/// Where one decoded idle state came from. The flat output is parallel with
+/// `states`, so a composition can join ACPI `_CSD` evidence — whose index is
+/// the position in the original `_CST` package — with the filtered and
+/// possibly reordered state table.
+public enum AcpiIdleStateOrigin: Equatable, Sendable {
+  /// The architectural wait inserted because firmware gave no state, or
+  /// because the first decoded state does not keep context and the local
+  /// timer. It is not a `_CST` entry.
+  case architecturalWait
+  /// A state decoded from `_LPI`, including one flattened with processor
+  /// containers. `_CSD` never applies to these states.
+  case lowPowerIdle
+  /// A state decoded from the zero-based entry of the processor's `_CST`
+  /// state list, not counting that object's leading state-count element.
+  case cState(UInt32)
+}
+
+/// One decoded state before it is written to the caller's flat table.
+private struct PendingAcpiIdleState {
+  var state: CPUIdleState
+  var origin: AcpiIdleStateOrigin
+}
+
 /// One entry of an `_LPI` package.
 private struct LowPowerIdleEntry {
   enum Method {
@@ -108,13 +131,43 @@ public func acpiIdleStates<Host: AcpiHost>(
   states: UnsafeMutableBufferPointer<CPUIdleState>,
   ranges: UnsafeMutableBufferPointer<CPUIdleRange>
 ) -> Result<AcpiIdleTables, AcpiIdleFailure> {
+  acpiIdleStatesImpl(
+    &acpi, platform: platform, processorUIDs: processorUIDs,
+    states: states, ranges: ranges, origins: nil)
+}
+
+/// Read every CPU's idle states exactly as `acpiIdleStates` does, and also
+/// publish where each flat state came from. The first returned `stateCount`
+/// elements of `stateOrigins` are parallel with the same number of `states`.
+/// For a state decoded from `_CST` the origin is the original zero-based
+/// `_CST` entry index even when unsupported entries were dropped or the
+/// architectural wait was inserted before the table. This is the join key
+/// for `AcpiIdleDependencyEntry.cStateIndex`.
+public func acpiIdleStatesWithOrigins<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, platform: AcpiIdlePlatform, processorUIDs: [UInt64],
+  states: UnsafeMutableBufferPointer<CPUIdleState>,
+  ranges: UnsafeMutableBufferPointer<CPUIdleRange>,
+  stateOrigins: UnsafeMutableBufferPointer<AcpiIdleStateOrigin>
+) -> Result<AcpiIdleTables, AcpiIdleFailure> {
+  acpiIdleStatesImpl(
+    &acpi, platform: platform, processorUIDs: processorUIDs,
+    states: states, ranges: ranges, origins: stateOrigins)
+}
+
+private func acpiIdleStatesImpl<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, platform: AcpiIdlePlatform, processorUIDs: [UInt64],
+  states: UnsafeMutableBufferPointer<CPUIdleState>,
+  ranges: UnsafeMutableBufferPointer<CPUIdleRange>,
+  origins: UnsafeMutableBufferPointer<AcpiIdleStateOrigin>?
+) -> Result<AcpiIdleTables, AcpiIdleFailure> {
   guard !processorUIDs.isEmpty, ranges.count >= processorUIDs.count else {
     return .failure(.capacity)
   }
   guard let nodes = acpi.processorNodes(processorUIDs) else { return .failure(.processors) }
 
   var containers: [AcpiNodeID: [LowPowerIdleEntry]?] = [:]
-  var table: [CPUIdleState] = []
+  var table: [PendingAcpiIdleState] = []
+  var writtenOrigins: [AcpiIdleStateOrigin] = []
   // Where each distinct table already written starts, for CPUs to share,
   // under a digest of its latencies.
   var distinct: [UInt64: [CPUIdleRange]] = [:]
@@ -129,20 +182,24 @@ public func acpiIdleStates<Host: AcpiHost>(
     }
     // Every CPU has the architectural wait, whatever the firmware lists: it
     // goes first when the firmware's own first state takes something away.
-    if table.first.map({ $0.localTimerStops || $0.losesContext }) ?? true {
-      table.insert(.architectural, at: 0)
+    if table.first.map({ $0.state.localTimerStops || $0.state.losesContext }) ?? true {
+      table.insert(
+        PendingAcpiIdleState(state: .architectural, origin: .architecturalWait), at: 0)
     }
 
     // Tables with the same latencies are the few candidates compared.
     var key: UInt64 = UInt64(table.count)
-    for state in table {
-      key = (key ^ state.wakeLatency) &* 0x0000_0100_0000_01b3
-      key = (key ^ state.minResidency) &* 0x0000_0100_0000_01b3
+    for pending in table {
+      key = (key ^ pending.state.wakeLatency) &* 0x0000_0100_0000_01b3
+      key = (key ^ pending.state.minResidency) &* 0x0000_0100_0000_01b3
     }
     var shared: CPUIdleRange?
     for range in distinct[key] ?? [] where range.count == table.count {
       var same = true
-      for index in 0..<table.count where states[range.start + index] != table[index] {
+      for index in 0..<table.count
+      where states[range.start + index] != table[index].state
+        || writtenOrigins[range.start + index] != table[index].origin
+      {
         same = false
         break
       }
@@ -155,11 +212,14 @@ public func acpiIdleStates<Host: AcpiHost>(
       ranges.initializeElement(at: cpu, to: shared)
       continue
     }
+    if let origins, table.count > origins.count - stateCount { return .failure(.capacity) }
     guard table.count <= states.count - stateCount,
       let range = CPUIdleRange(start: stateCount, count: table.count)
     else { return .failure(.capacity) }
     for index in 0..<table.count {
-      states.initializeElement(at: stateCount + index, to: table[index])
+      states.initializeElement(at: stateCount + index, to: table[index].state)
+      origins?.initializeElement(at: stateCount + index, to: table[index].origin)
+      writtenOrigins.append(table[index].origin)
     }
     stateCount += table.count
     distinct[key, default: []].append(range)
@@ -177,7 +237,7 @@ public func acpiIdleStates<Host: AcpiHost>(
 /// One processor's states, in the firmware's order, appended to `table`.
 private func readProcessor<Host: AcpiHost>(
   _ acpi: inout AcpiInterpreter<Host>, _ node: AcpiNodeID, platform: AcpiIdlePlatform,
-  containers: inout [AcpiNodeID: [LowPowerIdleEntry]?], into table: inout [CPUIdleState]
+  containers: inout [AcpiNodeID: [LowPowerIdleEntry]?], into table: inout [PendingAcpiIdleState]
 ) -> AcpiIdleFailure? {
   switch acpi.ownValue(node, acpiName("_LPI")) {
   case .failed: return .evaluation
@@ -253,7 +313,7 @@ func acpiLowPowerIdleEntryCount<Host: AcpiHost>(
 private func flatten<Host: AcpiHost>(
   _ acpi: inout AcpiInterpreter<Host>, _ processor: AcpiNodeID, _ entries: [LowPowerIdleEntry],
   platform: AcpiIdlePlatform, containers: inout [AcpiNodeID: [LowPowerIdleEntry]?],
-  into table: inout [CPUIdleState]
+  into table: inout [PendingAcpiIdleState]
 ) -> AcpiIdleFailure? {
   var level: [CompositeIdleState] = []
   for entry in entries where entry.enabled {
@@ -323,7 +383,7 @@ private func flatten<Host: AcpiHost>(
 }
 
 private func append(
-  _ level: [CompositeIdleState], platform: AcpiIdlePlatform, to table: inout [CPUIdleState]
+  _ level: [CompositeIdleState], platform: AcpiIdlePlatform, to table: inout [PendingAcpiIdleState]
 ) {
   for composite in level {
     guard
@@ -345,7 +405,7 @@ private func append(
         worstCaseWakeLatencyUS: composite.wakeLatency, flags: 1,
         contextLostFlags: composite.contextLost, localTimerStops: timerStops)
     else { continue }
-    table.append(state)
+    table.append(PendingAcpiIdleState(state: state, origin: .lowPowerIdle))
   }
 }
 
@@ -388,12 +448,14 @@ private func idleEntry(_ register: AcpiRegister, address: UInt64, processor: Acp
 /// package of register, type, latency and power per C-state.
 private func readCStates<Host: AcpiHost>(
   _ acpi: inout AcpiInterpreter<Host>, _ value: AcpiValue, platform: AcpiIdlePlatform,
-  into table: inout [CPUIdleState]
+  into table: inout [PendingAcpiIdleState]
 ) -> AcpiIdleFailure? {
   guard case .package(let package) = value, package.elements.count >= 2,
     let counted = acpi.plain(package.elements[0]), case .integer(let count) = counted,
     count == UInt64(package.elements.count - 1)
   else { return .malformedState }
+  var registers: Set<AcpiCStateRegisterAddress> = []
+  registers.reserveCapacity(package.elements.count - 1)
   for index in 1..<package.elements.count {
     guard let element = acpi.plain(package.elements[index]), case .package(let state) = element,
       state.elements.count == 4,
@@ -402,7 +464,9 @@ private func readCStates<Host: AcpiHost>(
       let typeValue = acpi.plain(state.elements[1]), let type = acpiUInt32(typeValue),
       type >= 1, type <= 3,
       let latencyValue = acpi.plain(state.elements[2]), let latency = acpiUInt32(latencyValue),
-      let power = acpi.plain(state.elements[3]), case .integer = power
+      latency <= UInt32(UInt16.max),
+      let powerValue = acpi.plain(state.elements[3]), acpiUInt32(powerValue) != nil,
+      registers.insert(AcpiCStateRegisterAddress(register)).inserted
     else { return .malformedState }
     var entry = idleEntry(register, address: register.address, processor: platform.processor)
     // C1 through a fixed-hardware register the processor cannot use is the
@@ -415,7 +479,8 @@ private func readCStates<Host: AcpiHost>(
         cState: entry, type: UInt8(type), latencyUS: latency,
         residencyFactor: platform.cStateResidencyFactor, timerAlwaysRuns: platform.timerAlwaysRuns)
     else { continue }
-    table.append(made)
+    table.append(
+      PendingAcpiIdleState(state: made, origin: .cState(UInt32(index - 1))))
   }
   return nil
 }

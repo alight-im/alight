@@ -13,14 +13,17 @@ public enum IcmpErrorKind: Equatable, Sendable {
 
 /// The tuple recovered from the embedded original packet. Ports are nil when
 /// the embedded bytes end before the transport header or the original was a
-/// non-first fragment. `embedded` is the byte count of the original packet
-/// present in the message.
+/// non-first fragment. `tcpSequence` is nil unless those bytes also cover the
+/// sequence field; it is the evidence TCP uses to authenticate the error
+/// against sequence space still outstanding. `embedded` is the byte count of
+/// the original packet present in the message.
 public struct IcmpWireError: Equatable, Sendable {
   public let family: IpFamily
   public let kind: IcmpErrorKind
   public let originalProtocol: UInt8
   public let originalSource: NetAddress, originalDestination: NetAddress
   public let sourcePort: UInt16?, destinationPort: UInt16?
+  public let tcpSequence: UInt32?
   public let embedded: Int
 }
 
@@ -62,6 +65,7 @@ private struct IcmpOriginal {
   let proto: UInt8
   let source: NetAddress, destination: NetAddress
   var sourcePort: UInt16?, destinationPort: UInt16?
+  var tcpSequence: UInt32?
 }
 
 /// The embedded original IPv4 packet at `b[at..<limit]`; nil when the
@@ -80,6 +84,9 @@ private func icmpOriginalV4(_ b: PacketBytes, _ at: Int, _ limit: Int) -> IcmpOr
   guard original.proto == 6 || original.proto == 17, limit - at >= ihl + 4 else { return original }
   original.sourcePort = UInt16(word(b, at + ihl))
   original.destinationPort = UInt16(word(b, at + ihl + 2))
+  if original.proto == 6, limit - at >= ihl + 8 {
+    original.tcpSequence = long(b, at + ihl + 4)
+  }
   return original
 }
 
@@ -138,6 +145,9 @@ private func icmpOriginalV6(_ b: PacketBytes, _ at: Int, _ limit: Int) -> IcmpOr
   guard proto == 6 || proto == 17, limit - transport >= 4 else { return original }
   original.sourcePort = UInt16(word(b, transport))
   original.destinationPort = UInt16(word(b, transport + 2))
+  if proto == 6, limit - transport >= 8 {
+    original.tcpSequence = long(b, transport + 4)
+  }
   return original
 }
 
@@ -169,7 +179,7 @@ public func parseIcmpError(_ b: PacketBytes, source: NetAddress, destination: Ne
     family: source.family, kind: kind, originalProtocol: original.proto,
     originalSource: original.source, originalDestination: original.destination,
     sourcePort: original.sourcePort, destinationPort: original.destinationPort,
-    embedded: b.count - 8)
+    tcpSequence: original.tcpSequence, embedded: b.count - 8)
 }
 
 /// An echo request or reply; `body` is a range of the message it was

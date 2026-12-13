@@ -47,6 +47,19 @@ public enum SemaphoreSignalResult: Equatable {
   case invalid
 }
 
+/// Result of a scoped nonblocking semaphore-permit consumption section.
+/// `.acquired` means one immediately available permit was consumed exactly
+/// once before the body ran as that unit's consumer. `.unavailable` means
+/// the count was empty at the admission edge; no waiter was manufactured,
+/// no count changed and the body did not run. A throwing body has no
+/// compensation publication: ownership of the consumed unit had already
+/// transferred, and manufacturing a replacement permit would inflate the
+/// producer's supply.
+public enum KernelSemaphoreScopedTryWaitResult<R: ~Copyable>: ~Copyable {
+  case acquired(R)
+  case unavailable
+}
+
 /// Fixed-storage FIFO counting semaphore.
 ///
 /// A semaphore is not a sleeping mutex and carries no ownership or priority
@@ -171,6 +184,37 @@ public struct KernelSemaphore: ~Copyable {
     let result = tryWaitCritical()
     gate.unlockInterrupts(ticket, restore: restore)
     return result
+  }
+
+  /// Run `body` once as the consumer of one immediately available permit.
+  /// Empty-count evidence consumes nothing, manufactures no waiter and runs
+  /// no body. Consumption is complete before the body because the permit is
+  /// the consumer work's input; a throwing body therefore cannot trigger a
+  /// compensation publication without inflating supply the producer never
+  /// published. Unlike `withTryPermitBlocking`, this scope is for
+  /// producer/consumer accounting and deliberately does not publish the
+  /// unit back afterward.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryWait<R: ~Copyable>(
+    pause: () -> Void = {}, _ body: () throws -> R
+  ) rethrows -> KernelSemaphoreScopedTryWaitResult<R> {
+    guard tryWait(pause: pause) else { return .unavailable }
+    return .acquired(try body())
+  }
+
+  /// Interrupt-safe form of `withTryWait`. The mask covers only the atomic
+  /// empty/free count consumption edge; the arbitrary consumer body runs
+  /// after restoration and is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryWaitInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> KernelSemaphoreScopedTryWaitResult<R> {
+    guard tryWaitInterrupts(pause: pause, mask: mask, restore: restore) else {
+      return .unavailable
+    }
+    return .acquired(try body())
   }
 
   @_semantics("tarwin.context.any")
