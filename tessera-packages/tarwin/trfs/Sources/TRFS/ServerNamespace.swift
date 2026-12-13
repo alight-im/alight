@@ -381,6 +381,100 @@ extension ServerVolume {
       ServerRenameResult(moved: source.node, displaced: displacedNode, changed: true))
   }
 
+  /// Give the regular file `node` the additional name `name` in
+  /// `directory` (decision ST-082). Creation authority on the destination
+  /// directory authorizes the new name; Inspect authority on the source is
+  /// what proves that the object is a regular file before the server is
+  /// asked. The operation publishes no new node number: both names resolve
+  /// to the same volume-local object identity.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
+  public mutating func link(
+    node: TrfsNodeCapability, into directory: TrfsNodeCapability,
+    name: UnsafeRawBufferPointer
+  ) -> Result<Void, TrfsNamespaceError> {
+    if let error = rules.valid(node: node) { return .failure(error) }
+    if let error = rules.valid(node: directory) { return .failure(error) }
+    guard unsafe rules.componentBytes(name) else { return .failure(.invalidArgument) }
+    guard node.rights & TrfsRights.inspect != 0,
+      directory.rights & TrfsRights.create != 0
+    else { return .failure(.accessDenied) }
+    switch attributes(of: node.object) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let found):
+      guard found.type == .file else { return .failure(.invalidArgument) }
+    }
+    switch attributes(of: directory.object) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let found):
+      guard found.type == .directory else { return .failure(.notDirectory) }
+    }
+    if let failure = unsafe link(node.object, into: directory.object, name: name) {
+      return .failure(error(failure))
+    }
+    return .success(())
+  }
+
+  /// The exact value of an extended attribute of `node` (decision ST-081).
+  /// Extended attributes are metadata rather than file contents, so Inspect
+  /// is the authority to read one and the wire value's bytes are otherwise
+  /// opaque to the namespace layer.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
+  public mutating func getXattr(
+    node: TrfsNodeCapability, name: UnsafeRawBufferPointer,
+    into value: UnsafeMutableRawBufferPointer
+  ) -> Result<Int, TrfsNamespaceError> {
+    if let error = rules.valid(node: node) { return .failure(error) }
+    guard node.rights & TrfsRights.inspect != 0 else { return .failure(.accessDenied) }
+    switch unsafe getXattr(of: node.object, name: name, into: value) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let count): return .success(count)
+    }
+  }
+
+  /// Create or replace an extended attribute of `node`. The operation is
+  /// the file-system form of changing object metadata, so SetProperty is
+  /// its authority.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
+  public mutating func setXattr(
+    node: TrfsNodeCapability, name: UnsafeRawBufferPointer,
+    value: UnsafeRawBufferPointer
+  ) -> TrfsNamespaceError? {
+    if let error = rules.valid(node: node) { return error }
+    guard node.rights & TrfsRights.setProperty != 0 else { return .accessDenied }
+    if let failure = unsafe setXattr(on: node.object, name: name, value: value) {
+      return error(failure)
+    }
+    return nil
+  }
+
+  /// Remove an extended attribute of `node` under the same metadata-change
+  /// authority as setting it.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
+  public mutating func removeXattr(
+    node: TrfsNodeCapability, name: UnsafeRawBufferPointer
+  ) -> TrfsNamespaceError? {
+    if let error = rules.valid(node: node) { return error }
+    guard node.rights & TrfsRights.setProperty != 0 else { return .accessDenied }
+    if let failure = unsafe removeXattr(from: node.object, name: name) {
+      return error(failure)
+    }
+    return nil
+  }
+
+  /// Every extended-attribute name of `node` in the server's packed wire
+  /// order, validated by the volume before any byte is exposed.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
+  public mutating func listXattrs(
+    node: TrfsNodeCapability, into names: UnsafeMutableRawBufferPointer
+  ) -> Result<Int, TrfsNamespaceError> {
+    if let error = rules.valid(node: node) { return .failure(error) }
+    guard node.rights & TrfsRights.inspect != 0 else { return .failure(.accessDenied) }
+    switch unsafe listXattrs(of: node.object, into: names) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let count): return .success(count)
+    }
+  }
+
   /// Open a file `Node` into a `File` (`TrfsNamespace.openFile`).
   /// `isUnmapped` says whether no mapping holds bytes of the file in the
   /// range: a truncating open does not cut a file under its mappings.

@@ -249,6 +249,38 @@ final class KMetalTimelineOperationTests: XCTestCase {
     }
   }
 
+  func testSynchronousSubmissionLossDropsPresentationTimelinePinsExactlyOnce() {
+    var backend = ScriptedBackend()
+    backend.submissions = [.fault]
+    withTimelineDriverEvents { events in
+      scripted(backend) { queue, context, textures in
+        guard let outbound = events.create() else { return XCTFail() }
+        let point = KMetalTimelinePoint(timeline: outbound.timelineIdentity, value: 33)
+        XCTAssertNil(
+          queue.signal(
+            point, context: context,
+            beginTimelineUse: { events.beginUse(timelineIdentity: $0) }))
+        XCTAssertEqual(events.state(of: outbound)?.uses, 1)
+        var ended: [UInt64] = []
+        XCTAssertEqual(
+          queue.present(
+            .clear(0), deadline: 9, now: 1, context: context, textures: &textures,
+            endTimelineUse: {
+              ended.append($0)
+              _ = events.endUse(timelineIdentity: $0)
+            }),
+          .refused(.queueLost))
+        XCTAssertEqual(ended, [outbound.timelineIdentity])
+        XCTAssertEqual(events.state(of: outbound)?.uses, 0)
+        XCTAssertEqual(events.signaledValue(of: outbound), 0, "a dropped signal was delivered")
+        XCTAssertTrue(queue.retire(textures: &textures, drained: { true }))
+        XCTAssertEqual(ended.count, 1, "retirement repeated the operation pin release")
+        XCTAssertTrue(events.close(outbound))
+        XCTAssertTrue(events.retire(outbound, drained: { true }))
+      }
+    }
+  }
+
   func testAZeroAcceptedSerialIsTransportFaultAtSynchronousPublication() {
     var backend = ScriptedBackend()
     backend.submissions = [.accepted(serial: 0)]

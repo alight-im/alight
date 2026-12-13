@@ -319,11 +319,14 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   /// interval. `now` is the monotonic clock of the same domain.
   /// `minimumProtectionLevel` is the content's required connector level for
   /// a protected texture; zero asks for the weakest completed protected
-  /// negotiation. It must be zero for an unprotected source.
+  /// negotiation. It must be zero for an unprotected source. If submission
+  /// loss drops object-backed timeline operations, their pins end through
+  /// `endTimelineUse` exactly once before the loss becomes visible.
   public mutating func present(
     _ presentSource: KMetalPresentSource, deadline: UInt64, now: UInt64,
     context: borrowing KMetalContext, textures: inout KMetalTextureTable,
-    minimumProtectionLevel: UInt32 = 0
+    minimumProtectionLevel: UInt32 = 0,
+    endTimelineUse: (UInt64) -> Void = { _ in }
   ) -> KMetalPresentResult {
     guard context.process == process, context.id == self.context, context.epoch == epoch
     else { return .refused(.wrongContext) }
@@ -395,8 +398,9 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       guard serial != 0 else {
         frame = KMetalFrame(serial: 0, signalValue: point, deadline: deadline)
         source = texture
-        fail(point)
         backend.revoke()
+        dropTimelineOperations(endTimelineUse: endTimelineUse)
+        fail(point)
         flight = .failed
         lost = true
         return .refused(.queueLost)
@@ -415,6 +419,7 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       // nothing waits on it, and the source stays referenced until retire.
       frame = KMetalFrame(serial: 0, signalValue: point, deadline: deadline)
       source = texture
+      dropTimelineOperations(endTimelineUse: endTimelineUse)
       fail(point)
       flight = .failed
       lost = true

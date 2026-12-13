@@ -5,7 +5,12 @@
 // it speaks the remote serial protocol — feature negotiation, exact
 // register reads and writes, exact memory reads and writes in
 // hexadecimal and binary form, exact memory-search, memory-checksum
-// and breakpoint-mutation evidence, an out-of-range refusal and detach —
+// and breakpoint-mutation evidence, exact thread-inventory,
+// selection, halt-reason and per-thread register evidence, exact
+// monitor-console and per-processor attribute evidence and exact
+// chunked query-transfer, memory-map, region-info and JSON
+// inventory evidence,
+// an out-of-range refusal and detach —
 // against the production packet parser, stop session and machine
 // operations, then closes. The probe is the
 // kernel, entered through PVH in long mode; the serial line has no
@@ -13,9 +18,10 @@
 // checksum and acknowledgement rule is the byte pump's, exercised against
 // a peer the probe does not control.
 //
-// The probe's debuggee is a machine model with real memory: a fixed
-// 128-byte register file and a flat 2,048-byte memory whose addresses are
-// their offsets, both in ordinary RAM the probe owns. What the peer reads
+// The probe's debuggee is a machine model with real memory: four
+// processors, each with its own 128-byte register window seeded per
+// thread, and a flat 2,048-byte memory whose addresses are
+// their offsets, all in ordinary RAM the probe owns. What the peer reads
 // back is exactly what was written, so the wire evidence covers the whole
 // path from serial register to protocol reply and back.
 //
@@ -52,7 +58,8 @@ private func nanoseconds(frequency: UInt64) -> UInt64 {
     &+ (count % frequency) &* 1_000_000_000 / frequency
 }
 
-/// The debuggee machine model: a fixed register file and a flat memory in
+/// The debuggee machine model: one flat register window per processor
+/// and a flat memory in
 /// ordinary RAM the probe owns, at physical addresses nothing else in the
 /// machine uses. The machine's 256 MiB are identity-mapped, so these are
 /// the addresses the probe reads and writes them through. A
@@ -60,12 +67,24 @@ private func nanoseconds(frequency: UInt64) -> UInt64 {
 /// address zero is the window's first byte.
 private let registerWindowAddress: UInt = 0x0f00_0000
 private let registerByteCount: UInt64 = 128
+/// The debuggee machine model's processors: four remote-protocol
+/// threads, each with its own register window a fixed stride apart
+/// inside the same machine RAM. Thread one's window begins at the
+/// window base exactly as a one-processor model's did; the stride
+/// keeps one thread's bytes out of every other thread's evidence
+/// even under an off-by-one dispatch.
+private let probeThreadCount: UInt64 = 4
+private let registerWindowStride: UInt64 = 0x100
 private let memoryWindowAddress: UInt = 0x0f00_1000
 private let memoryWindowBytes: UInt64 = 2048
 
-/// The register file's initial bytes and the flat memory's initial bytes,
-/// in the exact patterns the peer independently requires back.
-private func registerSeed(_ index: UInt64) -> UInt8 { UInt8((index &* 29 &+ 3) & 0xff) }
+/// The register windows' initial bytes — one per processor, seeded per
+/// thread so the peer's evidence distinguishes the processors — and
+/// the flat memory's initial bytes, in the exact patterns the peer
+/// independently requires back.
+private func registerSeed(_ thread: UInt64, _ index: UInt64) -> UInt8 {
+  UInt8((index &* 29 &+ 3 &+ (thread &- 1) &* 53) & 0xff)
+}
 private func memorySeed(_ index: UInt64) -> UInt8 { UInt8((index &* 41 &+ 7) & 0xff) }
 
 /// The machine's event timer, whose main counter period it states in
@@ -105,9 +124,16 @@ func probeMain() -> UInt64 {
     let memoryWindow = UnsafeMutableRawPointer(bitPattern: memoryWindowAddress)
   else { return 2 }
   var index: UInt64 = 0
-  while index < registerByteCount {
-    registerWindow.storeBytes(of: registerSeed(index), toByteOffset: Int(index), as: UInt8.self)
-    index &+= 1
+  var seedThread: UInt64 = 1
+  while seedThread <= probeThreadCount {
+    index = 0
+    while index < registerByteCount {
+      registerWindow.storeBytes(
+        of: registerSeed(seedThread, index),
+        toByteOffset: Int((seedThread &- 1) &* registerWindowStride &+ index), as: UInt8.self)
+      index &+= 1
+    }
+    seedThread &+= 1
   }
   index = 0
   while index < memoryWindowBytes {
@@ -127,6 +153,10 @@ func probeMain() -> UInt64 {
   var breakpointRemovals: UInt64 = 0
   var breakpointPresent = false
   var breakpointAddress: UInt64 = 0
+  var selectedThread: UInt64 = 1
+  var threadSelections: UInt64 = 0
+  var perThreadBytesRead: UInt64 = 0
+  var perThreadBytesWritten: UInt64 = 0
 
   // The wire protocol of the probe is the debugger's own: the production
   // byte pump parses framed remote-protocol packets out of the serial
@@ -149,15 +179,50 @@ func probeMain() -> UInt64 {
       resumeAll: {},
       registerBytes: registerByteCount,
       getRegisterByte: { index in
+        // Plain register packets act on the processor Hg last
+        // selected: the selection is the machine model's own state,
+        // exactly as the composition contract leaves it.
         registerBytesRead &+= 1
         return index < registerByteCount
-          ? registerWindow.load(fromByteOffset: Int(index), as: UInt8.self) : 0
+          ? registerWindow.load(
+            fromByteOffset: Int((selectedThread &- 1) &* registerWindowStride &+ index),
+            as: UInt8.self) : 0
       },
       setRegisterByte: { index, value in
         guard index < registerByteCount else { return false }
-        registerWindow.storeBytes(of: value, toByteOffset: Int(index), as: UInt8.self)
+        registerWindow.storeBytes(
+          of: value,
+          toByteOffset: Int((selectedThread &- 1) &* registerWindowStride &+ index),
+          as: UInt8.self)
         registerBytesWritten &+= 1
         return true
+      },
+      threadRegisterByte: { thread, index in
+        guard thread >= 1, thread <= probeThreadCount, index < registerByteCount
+        else { return nil }
+        perThreadBytesRead &+= 1
+        return registerWindow.load(
+          fromByteOffset: Int((thread &- 1) &* registerWindowStride &+ index),
+          as: UInt8.self)
+      },
+      setThreadRegisterByte: { thread, index, value in
+        guard thread >= 1, thread <= probeThreadCount, index < registerByteCount
+        else { return false }
+        registerWindow.storeBytes(
+          of: value,
+          toByteOffset: Int((thread &- 1) &* registerWindowStride &+ index),
+          as: UInt8.self)
+        perThreadBytesWritten &+= 1
+        return true
+      },
+      threadProgramCounter: { thread in
+        // The execution point is exact per-processor evidence: a
+        // fixed function of the processor number rather than a
+        // register window byte the debugger could rewrite, so the
+        // stop reply's thread-pcs relation is machine evidence
+        // rather than mutable register state.
+        guard thread >= 1, thread <= probeThreadCount else { return nil }
+        return thread &* 0x1000
       },
       readMemory: { address in
         guard address < memoryWindowBytes else { return nil }
@@ -193,6 +258,31 @@ func probeMain() -> UInt64 {
         breakpointPresent = false
         breakpointRemovals &+= 1
         return true
+      },
+      threadCount: probeThreadCount,
+      currentThread: 1,
+      selectThread: { thread in
+        // Hg's selection is exact dispatch evidence: only a
+        // processor of the machine model may be selected, and
+        // every accepted selection is counted so the probe
+        // proves exactly how many selections the wire carried.
+        guard thread >= 1, thread <= probeThreadCount else { return false }
+        selectedThread = thread
+        threadSelections &+= 1
+        return true
+      },
+      registerSpan: { number -> (offset: UInt64, bytes: UInt64)? in
+        // Sixteen eight-byte registers fill the 128-byte window.
+        guard number < 16 else { return nil }
+        return (offset: number &* 8, bytes: 8)
+      },
+      memoryMapRegionCount: 1,
+      memoryMapRegion: { index -> (start: UInt64, length: UInt64, type: DebugMemoryType)? in
+        // The flat memory window is the machine model's
+        // one exact memory region: ram the debugger may
+        // patch, after which the address space is a hole.
+        guard index == 0 else { return nil }
+        return (start: 0, length: memoryWindowBytes, type: DebugMemoryType.ram)
       })
     if transport.connected { sessionOpened = true }
     // Detach closes the byte pump inside the protocol processing; the
@@ -214,5 +304,13 @@ func probeMain() -> UInt64 {
   // one it inserted; every refusal the peer required never mutated the
   // machine model.
   guard breakpointInsertions == 1, breakpointRemovals == 1 else { return 8 }
+  // The peer selected exactly two processors through Hg —
+  // thread two, then thread one back; the any-thread spelling
+  // never reached the model and out-of-inventory selections
+  // were refused before it.
+  guard threadSelections == 2 else { return 9 }
+  // Explicit per-thread register evidence flowed in both
+  // directions.
+  guard perThreadBytesRead > 0, perThreadBytesWritten > 0 else { return 10 }
   return 0
 }

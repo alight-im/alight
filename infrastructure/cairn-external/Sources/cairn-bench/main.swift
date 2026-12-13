@@ -392,6 +392,45 @@ private struct RestoreBenchPlatform: WorkspacePlatform {
   }
 }
 
+/// One upkeep check held open until the benchmark has measured whether the
+/// other workspaces still finish behind it.
+private actor UpkeepBenchGate {
+  private var held = false
+  private var released = false
+
+  /// The first check to start is the wedge, whichever workspace the restore
+  /// wave happened to put first in the live registry.
+  func holdFirst() -> Bool {
+    guard !held else { return false }
+    held = true
+    return true
+  }
+
+  func wait() async {
+    while !released {
+      try? await Task.sleep(for: .milliseconds(1))
+    }
+  }
+
+  func release() {
+    released = true
+  }
+}
+
+private actor UpkeepBenchCompletions {
+  private(set) var count = 0
+  private(set) var ids: Set<String> = []
+
+  func record(_ id: String) {
+    count += 1
+    ids.insert(id)
+  }
+
+  func uniqueCount() -> Int {
+    ids.count
+  }
+}
+
 struct BenchOptions {
   var files = 10_000
   var fileBytes = 64
@@ -495,6 +534,8 @@ func usage() -> Never {
                           `changes` is the number of shared health probes
     daemon-restore        --workspaces saved workspaces reconnecting together;
                           registration concurrency and elapsed restore time
+    daemon-upkeep         --workspaces upkeep checks with the first held open;
+                          elapsed until every other workspace finishes
     credential-maintenance  --files daemon maintenance checks against an unchanged,
                           unexpired credential (one config stat each, no request)
     credential-refresh-backoff  --files fresh-client maintenance checks after a
@@ -1222,6 +1263,74 @@ do {
       print(
         "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"daemon-restore-concurrency\",\"workspaces\":\(options.workspaces),\"repeat\":\(repeatIndex),\"registrations\":\(registrationAttempts),\"maxConcurrentRegistrations\":\(mostActive)}"
       )
+    }
+  }
+
+  if options.cases.contains("daemon-upkeep") {
+    // The first workspace's check stays open. The measurement is therefore
+    // not raw parallel throughput alone: it is whether the other fifty-nine
+    // checks finish behind a permanent wedge, with only the workers left
+    // after that wedge is occupied.
+    for repeatIndex in 0..<options.repeats {
+      let upkeepHome = options.root.appendingPathComponent(
+        "upkeep-home-\(repeatIndex)", isDirectory: true)
+      let upkeepRoots = options.root.appendingPathComponent(
+        "upkeep-roots-\(repeatIndex)", isDirectory: true)
+      let store = LocalStore(home: upkeepHome)
+      for index in 0..<options.workspaces {
+        let workspaceRoot = upkeepRoots.appendingPathComponent("w\(index)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceRoot, withIntermediateDirectories: true)
+        try store.saveWorkspace(WorkspaceState(
+          id: "upkeep-\(repeatIndex)-\(index)", repo: "bench",
+          root: workspaceRoot.path(percentEncoded: false), base: 1, populated: [""]))
+      }
+      let gate = UpkeepBenchGate()
+      let completions = UpkeepBenchCompletions()
+      let daemon = Daemon(
+        store: store, api: BenchApi(items: []),
+        removeFileProviderDomains: { _ in },
+        removeTreeOperation: { _ in 0 }, treeBytesOperation: { _ in 0 },
+        platform: BackingPlatform(store: store),
+        reconnectDelaySeconds: { _ in 0.01 },
+        workspaceUpkeep: { workspace in
+          if await gate.holdFirst() {
+            await gate.wait()
+            return nil
+          }
+          try? await Task.sleep(nanoseconds: 20_000_000)
+          let id = await workspace.state().id
+          await completions.record(id)
+          return nil
+        })
+      await daemon.restore()
+      _ = try await measure(
+        label: options.label, caseName: "daemon-upkeep", files: options.workspaces,
+        fileBytes: 0, repeatIndex: repeatIndex,
+        changes: { finished in finished }
+      ) {
+        await daemon.scheduleWorkspaceUpkeep()
+        let expected = max(0, options.workspaces - 1)
+        let deadline = ContinuousClock.now + .seconds(30)
+        while await completions.uniqueCount() < expected {
+          guard ContinuousClock.now < deadline else {
+            let unique = await completions.uniqueCount()
+            throw ClientError(
+              "upkeep finished \(unique) of \(expected) unblocked workspaces")
+          }
+          try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        // Once every workspace has finished exactly once, a short settle
+        // window makes an accidental duplicate visible in the count.
+        try await Task.sleep(nanoseconds: 25_000_000)
+        let finished = await completions.count
+        let unique = await completions.uniqueCount()
+        guard unique == expected, finished == expected else {
+          throw ClientError(
+            "upkeep finished \(unique) unique workspaces in \(finished) checks, expected \(expected)")
+        }
+        return finished
+      }
+      await gate.release()
     }
   }
 

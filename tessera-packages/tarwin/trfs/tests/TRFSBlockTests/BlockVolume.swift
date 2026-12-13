@@ -435,6 +435,61 @@ final class BlockVolumeTests: XCTestCase {
     XCTAssertTrue(try XCTUnwrap(bare.io(durableWrites: true)).flush())
     XCTAssertTrue(cacheless.served.isEmpty)
 
+    // The registration's write-cache truth supplies the same evidence:
+    // unknown and write-back caches do not, while no cache and a
+    // write-through cache make a completed write stable without inventing a
+    // flush command.
+    let writeBack = Drive(
+      limits: Kernel.limits(flush: false, writeCache: .writeBack), ram: Ram())
+    let writeBackKernel = Kernel(writeBack)
+    XCTAssertFalse(try XCTUnwrap(writeBackKernel.io()).flush())
+    XCTAssertFalse(
+      try XCTUnwrap(writeBackKernel.io(durableWrites: true)).flush(),
+      "a composition claim cannot override affirmative write-back evidence")
+    let noCache = Drive(
+      limits: Kernel.limits(flush: false, writeCache: .none), ram: Ram())
+    XCTAssertTrue(try XCTUnwrap(Kernel(noCache).io()).flush())
+    let writeThrough = Drive(
+      limits: Kernel.limits(flush: false, writeCache: .writeThrough), ram: Ram())
+    XCTAssertTrue(try XCTUnwrap(Kernel(writeThrough).io()).flush())
+    XCTAssertTrue(writeBack.served.isEmpty)
+    XCTAssertTrue(noCache.served.isEmpty)
+    XCTAssertTrue(writeThrough.served.isEmpty)
+
+    // The same evidence makes flush a no-op even on a device that happens
+    // to expose the command: durability is already true at completed-write
+    // retirement, so the driver is not charged a meaningless round trip.
+    let flushingNoCache = Drive(limits: Kernel.limits(writeCache: .none), ram: Ram())
+    let flushingNoCacheKernel = Kernel(flushingNoCache)
+    XCTAssertTrue(try XCTUnwrap(flushingNoCacheKernel.io()).flush())
+    XCTAssertTrue(flushingNoCache.served.isEmpty)
+    let flushingWriteThrough = Drive(limits: Kernel.limits(writeCache: .writeThrough), ram: Ram())
+    let flushingWriteThroughKernel = Kernel(flushingWriteThrough)
+    XCTAssertTrue(try XCTUnwrap(flushingWriteThroughKernel.io()).flush())
+    XCTAssertTrue(flushingWriteThrough.served.isEmpty)
+
+    // A durable write likewise uses no forced-unit-access command once the
+    // registration proves command retirement stable; a write-back cache still
+    // receives FUA where the device has it.
+    let stableFua = Drive(
+      limits: Kernel.limits(fua: true, writeCache: .writeThrough), ram: Ram())
+    let stableFuaKernel = Kernel(stableFua)
+    stableFuaKernel.stage.bytes.initializeMemory(as: UInt8.self, repeating: 0x33)
+    XCTAssertEqual(
+      try XCTUnwrap(stableFuaKernel.io()).transferDurable(
+        0, physical: stableFuaKernel.stage.physical, count: 4096),
+      4096)
+    XCTAssertEqual(stableFua.served.map(\.op), [.write])
+    let volatileFua = Drive(
+      limits: Kernel.limits(fua: true, writeCache: .writeBack), ram: Ram())
+    let volatileFuaKernel = Kernel(volatileFua)
+    volatileFuaKernel.stage.bytes.initializeMemory(as: UInt8.self, repeating: 0x33)
+    XCTAssertEqual(
+      try XCTUnwrap(volatileFuaKernel.io()).transferDurable(
+        0, physical: volatileFuaKernel.stage.physical, count: 4096),
+      4096)
+    XCTAssertEqual(volatileFua.served.map(\.op), [.fua])
+
     // A read-only device refuses the write before the driver hears of it.
     let sealedDrive = Drive(limits: Kernel.limits(readOnly: true), ram: Ram())
     let readOnly = Kernel(sealedDrive)
@@ -493,7 +548,35 @@ final class BlockVolumeTests: XCTestCase {
     XCTAssertTrue(oversized.served.isEmpty)
 
     let zoned = Drive(limits: Kernel.limits(zoneBlocks: 8), ram: Ram())
-    XCTAssertNil(Kernel(zoned).io(), "in-place anchors and extents cannot be zoned-device writes")
+    XCTAssertNil(Kernel(zoned).io(), "in-place anchors and extents cannot be host-managed zone writes")
     XCTAssertTrue(zoned.served.isEmpty)
+
+    let hostManaged = Drive(
+      limits: Kernel.limits(zoneBlocks: 8, zoneModel: .hostManaged), ram: Ram())
+    XCTAssertNil(Kernel(hostManaged).io())
+    XCTAssertTrue(hostManaged.served.isEmpty)
+
+    let hostAware = Drive(
+      limits: Kernel.limits(zoneBlocks: 8, zoneModel: .hostAware), ram: Ram())
+    let hostAwareKernel = Kernel(hostAware)
+    let io = try XCTUnwrap(
+      hostAwareKernel.io(), "host-aware zones admit the conventional writes TRFS anchors need")
+    hostAwareKernel.stage.bytes.initializeMemory(as: UInt8.self, repeating: 0x5a)
+    XCTAssertEqual(
+      io.transfer(0, physical: hostAwareKernel.stage.physical, count: 4096, read: false), 4096)
+    XCTAssertEqual(hostAware.served.map(\.op), [.write])
+    XCTAssertEqual(hostAware.served.first?.lba, Kernel.firstLBA)
+    XCTAssertEqual(hostAware.violations, 0)
+
+    let narrowZones = Drive(
+      limits: Kernel.limits(zoneBlocks: 4, zoneModel: .hostAware), ram: Ram())
+    XCTAssertNil(
+      Kernel(narrowZones).io(), "a zone smaller than one TRFS sector cannot carry its writes")
+    XCTAssertTrue(narrowZones.served.isEmpty)
+    XCTAssertNil(
+      TrfsBlockIO(
+        channel: hostAwareKernel.channel, partition: Kernel.partition, firstLBA: 65,
+        lbaCount: Kernel.lbaCount, qos: .standard, queue: 0),
+      "an unaligned host-aware partition would cross a zone boundary within a sector")
   }
 }

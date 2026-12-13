@@ -145,11 +145,15 @@ extension WritableVolume {
 /// `offset`; `write` at offset `UInt64.max` appends; `flush` and `sync`
 /// make everything written so far durable; `link` takes the new name as
 /// input, links regular file `node` into directory `other` and has no
-/// output; `symbolicLink` takes `name 0x00 target` and returns the new
-/// node; `readLink` returns the target bytes; extended-attribute requests
-/// carry the attribute name as input (`setXattr` as `name 0x00 value`),
-/// `listXattr` answers every name zero-terminated and sorted. A volume
-/// whose format has nothing for an operation answers unsupported.
+/// output; `symbolicLink` takes `name 0x00 target` with a nonempty
+/// zero-free target no longer than the 4,096-byte readback contract and
+/// returns the new node; `readLink` returns the target bytes;
+/// extended-attribute requests
+/// carry a nonempty zero-free attribute name as input (`setXattr` as
+/// `name 0x00 value`); `listXattr` answers every name zero-terminated and
+/// strictly ordered as exact bytes. A repeated backing name is backing
+/// damage, not a second attribute. A volume whose format has nothing for an
+/// operation answers unsupported.
 public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
   public let volume: V
   public init(_ volume: V) { self.volume = volume }
@@ -193,6 +197,18 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
     (0..<8).map { UInt8(truncatingIfNeeded: id >> ($0 * 8)) }
   }
 
+  /// Whether input bytes can be one directory-entry name in the A.5 object
+  /// model: the same closed shape `FsEntry` can ever carry back. Control
+  /// bytes other than zero remain exact name bytes, as they are there.
+  private func validName(_ name: [UInt8]) -> Bool {
+    guard !name.isEmpty, name.count <= FsEntry.maximumNameBytes,
+      !name.contains(0), !name.contains(47)
+    else { return false }
+    if name.count == 1 { return name[0] != 46 }
+    if name.count == 2 { return name[0] != 46 || name[1] != 46 }
+    return true
+  }
+
   private func serve<S: ReadOnlyShares & ~Copyable>(_ r: FsRecord, shares: inout S) throws
     -> UInt32
   {
@@ -202,7 +218,9 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
     switch r.op {
     case .lookup:
       try require(r.offset == 0 && r.outputBytes >= 8)
-      return try output(r, &shares, word(try volume.lookup(parent: r.node, name: input(r, &shares))))
+      let name = try input(r, &shares)
+      try require(validName(name))
+      return try output(r, &shares, word(try volume.lookup(parent: r.node, name: name)))
     case .getAttributes:
       try require(r.input == 0 && r.offset == 0 && r.outputBytes > 0)
       return try output(r, &shares, try volume.attributes(r.node).bytes())
@@ -225,12 +243,15 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
     case .create:
       try require((r.offset == 1 || r.offset == 2) && r.outputBytes >= 8)
       let name = try input(r, &shares)
+      try require(validName(name))
       // The reply has to fit before the entry exists.
       let id = try volume.create(parent: r.node, name: name, directory: r.offset == 2)
       return try output(r, &shares, word(id))
     case .remove:
       try require(r.output == 0 && r.offset == 0)
-      try volume.remove(parent: r.node, name: input(r, &shares))
+      let name = try input(r, &shares)
+      try require(validName(name))
+      try volume.remove(parent: r.node, name: name)
       return 0
     case .rename:
       // The offset is the A.5 mode. The volume is the only authority that
@@ -241,9 +262,11 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
       guard let mode = FsRenameMode(rawValue: r.offset) else { throw FsFailure(.invalid) }
       let names = try input(r, &shares)
       guard let cut = names.firstIndex(of: 0) else { throw FsFailure(.invalid) }
+      let oldName = Array(names[..<cut])
+      let newName = Array(names[(cut + 1)...])
+      try require(validName(oldName) && validName(newName))
       try volume.rename(
-        parent: r.node, name: Array(names[..<cut]), to: r.other,
-        newName: Array(names[(cut + 1)...]), mode: mode)
+        parent: r.node, name: oldName, to: r.other, newName: newName, mode: mode)
       return 0
     case .allocate:
       // Input is exactly twelve bytes: length u64 at 0, options u32 at 8.
@@ -269,7 +292,9 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
       // Input is the exact new name; `node` is the existing regular file
       // and `other` its destination directory.
       try require(r.output == 0 && r.offset == 0)
-      try volume.link(r.node, into: r.other, name: input(r, &shares))
+      let name = try input(r, &shares)
+      try require(validName(name))
+      try volume.link(r.node, into: r.other, name: name)
       return 0
     case .symbolicLink:
       // Input is the exact byte shape `name 0x00 target`. The target is
@@ -278,9 +303,11 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
       try require(r.offset == 0 && r.outputBytes >= 8)
       let linkInput = try input(r, &shares)
       guard let separator = linkInput.firstIndex(of: 0) else { throw FsFailure(.invalid) }
-      let id = try volume.symbolicLink(
-        parent: r.node, name: Array(linkInput[..<separator]),
-        target: Array(linkInput[(separator + 1)...]))
+      let name = Array(linkInput[..<separator])
+      let target = Array(linkInput[(separator + 1)...])
+      try require(
+        validName(name) && !target.isEmpty && target.count <= 4096 && !target.contains(0))
+      let id = try volume.symbolicLink(parent: r.node, name: name, target: target)
       return try output(r, &shares, word(id))
     case .readLink:
       try require(r.input == 0 && r.offset == 0 && r.outputBytes > 0 && r.outputBytes <= 4096)
@@ -288,13 +315,16 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
     case .getXattr:
       // Input is the exact attribute name; output is its exact value bytes.
       try require(r.offset == 0 && r.outputBytes > 0)
-      return try output(r, &shares, try volume.getXattr(r.node, name: input(r, &shares)))
+      let name = try input(r, &shares)
+      try require(!name.isEmpty && !name.contains(0))
+      return try output(r, &shares, try volume.getXattr(r.node, name: name))
     case .setXattr:
       // Input is `name 0x00 value`; the value is opaque and may itself
       // hold zero bytes. Offset zero is an unconditional create-or-replace.
       try require(r.output == 0 && r.offset == 0)
       let xattrInput = try input(r, &shares)
-      guard let separator = xattrInput.firstIndex(of: 0) else { throw FsFailure(.invalid) }
+      guard let separator = xattrInput.firstIndex(of: 0), separator != xattrInput.startIndex
+      else { throw FsFailure(.invalid) }
       try volume.setXattr(
         r.node, name: Array(xattrInput[..<separator]),
         value: Array(xattrInput[(separator + 1)...]))
@@ -308,10 +338,17 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
         throw FsFailure(.io)
       }
       let sorted = names.sorted { $0.lexicographicallyPrecedes($1) }
+      if sorted.count > 1 {
+        for index in 1..<sorted.count where sorted[index - 1] == sorted[index] {
+          throw FsFailure(.io)
+        }
+      }
       return try output(r, &shares, sorted.flatMap { $0 + [0] })
     case .removeXattr:
       try require(r.output == 0 && r.offset == 0)
-      try volume.removeXattr(r.node, name: input(r, &shares))
+      let name = try input(r, &shares)
+      try require(!name.isEmpty && !name.contains(0))
+      try volume.removeXattr(r.node, name: name)
       return 0
     case .flush, .sync:
       try require(r.input == 0 && r.output == 0 && r.offset == 0)

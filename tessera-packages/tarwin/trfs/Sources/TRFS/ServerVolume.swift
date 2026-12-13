@@ -412,11 +412,13 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   private func stage(_ name: UnsafeRawBufferPointer, at: Int = 0) -> Bool {
     guard name.count >= 1, name.count <= FsEntry.maximumNameBytes else { return false }
+    if name.count == 1, unsafe name[0] == 46 { return false }
+    if name.count == 2, unsafe name[0] == 46, unsafe name[1] == 46 { return false }
     for index in 0..<name.count {
       // A name is one component: the server is never given a path.
       guard unsafe name[index] != 0, unsafe name[index] != UInt8(ascii: "/") else { return false }
-      unsafe input.bytes[at + index] = name[index]
     }
+    for index in 0..<name.count { unsafe input.bytes[at + index] = name[index] }
     return true
   }
 
@@ -721,13 +723,15 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// is opaque and may hold zero bytes. `value` must offer at least one
   /// byte of output-share room even when the attribute's value is empty;
   /// the answer is the produced byte count. Too small a buffer is the
-  /// server's `noSpace`, never a prefix.
+  /// server's `noSpace`, never a prefix. The staged name is scrubbed when
+  /// the request ends, as every other caller-supplied input is.
   // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func getXattr(
     of node: UInt64, name: UnsafeRawBufferPointer, into value: UnsafeMutableRawBufferPointer
   ) -> Result<Int, ServerVolumeError> {
     guard value.count > 0, unsafe value.count <= output.bytes.count, unsafe stageXattrName(name)
     else { return .failure(.invalid) }
+    defer { for index in 0..<name.count { unsafe input.bytes[index] = 0 } }
     switch call(.getXattr, node: node, sent: name.count, room: value.count) {
     case .failure(let error): return .failure(error)
     case .success(let count):
@@ -772,7 +776,8 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// Every extended-attribute name of `node`, each terminated by zero in
   /// the exact order the server returned. An empty list produces zero
   /// bytes. The wire stream is validated before any of it reaches the
-  /// caller: every name is nonempty and terminated.
+  /// caller: every name is nonempty, terminated and strictly ordered before
+  /// the next, which also proves no name occurs twice.
   // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func listXattrs(
     of node: UInt64, into names: UnsafeMutableRawBufferPointer
@@ -784,10 +789,36 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
       guard count <= names.count else { return .failure(damagedVolume()) }
       if count != 0 {
         var at = 0
+        var previousStart = 0
+        var previousLength = 0
+        var havePrevious = false
         while at < count {
           let start = at
           while at < count, unsafe output.bytes[at] != 0 { at += 1 }
           guard at < count, at != start else { return .failure(damagedVolume()) }
+          let length = at - start
+          if havePrevious {
+            var shared = 0
+            while shared < previousLength, shared < length,
+              unsafe output.bytes[previousStart + shared] == output.bytes[start + shared]
+            {
+              shared += 1
+            }
+            let ordered: Bool
+            if shared == previousLength {
+              // A shorter previous name that is this name's prefix sorts
+              // first; equality is not strict order.
+              ordered = shared != length
+            } else if shared == length {
+              ordered = false
+            } else {
+              ordered = unsafe output.bytes[previousStart + shared] < output.bytes[start + shared]
+            }
+            guard ordered else { return .failure(damagedVolume()) }
+          }
+          previousStart = start
+          previousLength = length
+          havePrevious = true
           at += 1
         }
         guard at == count else { return .failure(damagedVolume()) }

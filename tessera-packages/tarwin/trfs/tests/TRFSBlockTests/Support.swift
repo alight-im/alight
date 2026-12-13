@@ -31,10 +31,10 @@ final class Ram {
   }
 }
 
-/// A block device with a volatile write cache and the user-space driver in
-/// front of it, attached to the kernel through a real A.4 ring pair. The
-/// driver sees exactly what a Tarwin driver sees: ring records and the DMA
-/// spans currently granted to it.
+/// A block device whose cache behavior follows its registration and the
+/// user-space driver in front of it, attached to the kernel through a real
+/// A.4 ring pair. The driver sees exactly what a Tarwin driver sees: ring
+/// records and the DMA spans currently granted to it.
 final class Drive: TrfsBlockLink {
   struct Grant: Equatable { var address: UInt64, bytes: Int, deviceWrites: Bool }
   let limits: BlockLimits
@@ -226,8 +226,10 @@ final class Drive: TrfsBlockLink {
       if recording { seen.append(Data(data)) }
       for block in 0..<Int(request.blocks) {
         let lba = request.lba + UInt64(block), bytes = Data(data[block * size..<(block + 1) * size])
-        if durable {
-          // Forced unit access: these blocks, and no other cached block.
+        if durable || limits.writeCache == .none || limits.writeCache == .writeThrough {
+          // Forced unit access, media with no volatile cache and a
+          // write-through cache all retire this write on stable media. FUA
+          // does not flush any other cached block.
           cache[lba] = nil
           stable[Int(lba)] = bytes
         } else {
@@ -267,11 +269,13 @@ final class Kernel {
 
   static func limits(
     flush: Bool = true, readOnly: Bool = false, fua: Bool = false, discard: Bool = false,
-    blockBytes: UInt32 = 512, zoneBlocks: UInt64 = 0
+    blockBytes: UInt32 = 512, zoneBlocks: UInt64 = 0, zoneModel: BlockZoneModel = .none,
+    writeCache: BlockWriteCache = .unknown
   ) -> BlockLimits {
     BlockLimits(
       capacity: 512, blockBytes: blockBytes, maxVectors: 4, flush: flush, fua: fua,
-      discard: discard, zero: false, readOnly: readOnly, zoneBlocks: zoneBlocks)!
+      discard: discard, zero: false, readOnly: readOnly, zoneBlocks: zoneBlocks,
+      writeCache: writeCache, zoneModel: zoneModel)!
   }
 
   init(_ drive: Drive, depth: UInt32 = 4, pending: Int = 4) {

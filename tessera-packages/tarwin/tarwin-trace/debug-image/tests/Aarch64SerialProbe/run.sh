@@ -5,8 +5,12 @@
 # debugger over the machine's own serial port, which QEMU serves on a host
 # port. The host negotiates features, reads and writes exact registers and
 # memory both ways in hexadecimal and binary form, requires exact
-# memory-search, memory-checksum and breakpoint-mutation evidence, is
-# refused exactly out of range and detaches. A serial
+# memory-search, memory-checksum and breakpoint-mutation evidence and exact
+# thread-inventory, selection, halt-reason and per-thread register
+# evidence and exact monitor-console and per-processor
+# attribute evidence and exact chunked
+# query-transfer, memory-map, region-info and JSON inventory
+# evidence, is refused exactly out of range and detaches. A serial
 # line has no handshake, checksum or retransmission of its own, so every
 # framing, checksum and acknowledgement rule exercised is the byte pump's
 # alone. The machine's pass evidence is semihosting's, which shares no

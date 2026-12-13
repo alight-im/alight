@@ -102,10 +102,10 @@ The device owner implements `TrfsBlockLink`: `grant` and `retire` for the one da
 - A driver restart retires the old grants, advances the scheduler epoch and replays the same command on the fresh rings.
 - A malformed, stale or unknown completion completes nothing and is reported as a fault; the command waits for the restart or removal that follows.
 - Removal ends the outstanding command and refuses every later one.
-- An anchor is one forced-unit-access write on a device that states the command, and a write followed by a flush on one that does not (decision ST-068). The sectors it names are flushed first either way.
+- An anchor is one ordinary write where completed writes are already stable, one forced-unit-access write on a device that states the command and needs it, and a write followed by a flush otherwise (decision ST-068). The sectors it names are flushed first whenever the media requires flushing.
 - Formatting discards every sector after the anchors, and `TrfsSwapStore.discardAll` discards the swap extent once per boot. A discard grants the driver nothing, is never sent to a device that does not state the command, and its failure changes nothing.
-- `flush` is the device flush barrier. A device without a flush command reports success only if its registration states that it has no volatile write cache.
-- Device geometry is admitted before a partition view exists: the logical block must divide the 4 KiB TRFS sector exactly, and a zoned device is refused because TRFS rewrites its two anchors in place and reuses reserved extents rather than performing sequential zone writes.
+- `flush` is the device flush barrier where volatility makes one necessary. When the registration's write-cache truth is `none` or `writeThrough`, it is a successful no-op even if the device also exposes a flush command. Where that truth is `unknown`, composition may supply the transitional statement that completed writes are already stable; affirmative `writeBack` evidence cannot be overridden. Otherwise a device without a flush command cannot report success.
+- Device geometry is admitted before a partition view exists: the logical block must divide the 4 KiB TRFS sector exactly. A host-managed zoned device is refused because TRFS rewrites its two anchors in place and reuses reserved extents rather than performing sequential zone writes; host-aware zones are admitted because their model admits conventional writes beside zone management, but only when whole zones are multiples of one TRFS sector transfer and the partition starts on that transfer multiple, so no sector write crosses a zone boundary under the block scheduler's conservative zoned-write rule.
 
 TRFSBlock, TRFSKeys and TRFSCpuAes compile with strict memory safety checking, as Tarwin section 8.1 rule 1 requires of kernel-profile code: every unsafe operation is marked `unsafe` and carries the invariant it relies on, and caller-pinned storage enters each owner exactly once through a small `@safe` slab or cell (`SubmissionTable` for the channel's command storage, the view's channel cell), so the indexing built on it contains no unsafe code of its own. The TRFS namespace and volume core now also compiles with strict memory safety checking: raw media, pager, walk-scratch, server-stage and client-buffer operations are explicitly marked `unsafe`, while the fixed slabs and cells that encapsulate caller-pinned storage are annotated `@safe`. `tests/check-kernel-profile.sh` wires the kernel-profile invariant audit over this core: strict-memory-safety SIL for the three Embedded targets passes `tarwin-kernel-check` for context discipline, unsafe invariants, floating point and recursion, and the objects are checked for unwind tables and aarch64 floating-point or vector registers.
 
@@ -175,8 +175,19 @@ the tree during the walk. The kernel client
 speaks the A.5 hard-link, symbolic-link creation/read, extended-attribute,
 allocation and clone operations as well as the namespace and data
 operations; link targets stay exact bytes the kernel never resolves during
-creation or `readLink`; a backing file system that cannot
-perform one truthfully answers unsupported rather than emulating it. FAT
+creation or `readLink`; hard-link creation requires Create on the destination
+directory and Inspect on the source, proves the source a regular file and the
+destination a directory before the wire request, and publishes no new object
+number. Extended-attribute reads and listings require Inspect, while setting
+and removing them require SetProperty. A list stream is delivered only after
+every name is proved nonempty, terminated and strictly ordered before the
+next as exact bytes, so an unordered or repeated server answer is damage and
+none of its prefix is reshaped into a valid shorter list. The writable
+serving boundary applies the same object model in the other direction:
+empty or embedded-zero request names are invalid before backing, and empty,
+embedded-zero or repeated backing names are backing failure rather than
+malformed wire data. A backing file system that cannot perform one
+truthfully answers unsupported rather than emulating it. FAT
 and exFAT therefore answer unsupported for links, extended attributes,
 backing beyond EOF, hole punching, cloning and exchange of distinct names.
 An exact same-entry rename is still a successful no-op except that

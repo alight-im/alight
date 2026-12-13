@@ -6,8 +6,12 @@
 # resolves the endpoint by ARP, completes the TCP handshake, reads and
 # writes exact registers and memory both ways in hexadecimal and
 # binary form, requires exact memory-search, memory-checksum and
-# breakpoint-mutation evidence, is refused exactly out of range and
-# detaches.
+# breakpoint-mutation evidence and exact thread-inventory, selection,
+# halt-reason and per-thread register evidence and exact
+# monitor-console and per-processor attribute evidence and exact chunked
+# query-transfer, memory-map, region-info and JSON inventory
+# evidence, is refused exactly
+# out of range and detaches.
 #
 # AARCH64_QEMU names the emulator to use; EMBEDDED_SWIFTC names the
 # swift.org toolchain compiler when the `swiftc` on PATH cannot build

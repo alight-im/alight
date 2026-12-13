@@ -49,10 +49,12 @@ public struct TrfsBlockIO<Link: TrfsBlockLink & ~Copyable>: TrfsRetiredBlockIO {
   public let queue: UInt32
 
   /// `firstLBA`/`lbaCount` are in device logical blocks. A trailing fraction
-  /// of a sector is not part of the volume. `durableWrites` is the device
-  /// registration's statement that it has no volatile write cache, so a
-  /// completed write is already stable; without it a device that cannot
-  /// flush cannot carry a writable TRFS volume.
+  /// of a sector is not part of the volume. `durableWrites` is the composing
+  /// system's transitional statement, used only when registration evidence is
+  /// `unknown`, that completed writes are already stable; affirmative
+  /// registration truth wins over it. The registration carries that evidence
+  /// when it is `none` or `writeThrough`. Without one of those statements a
+  /// device that cannot flush cannot carry a writable TRFS volume.
   public init?(
     channel: UnsafeMutablePointer<TrfsBlockChannel<Link>>, partition: TrfsPartitionIdentity,
     firstLBA: UInt64, lbaCount: UInt64, qos: IoQos, queue: UInt32, durableWrites: Bool = false
@@ -64,15 +66,22 @@ public struct TrfsBlockIO<Link: TrfsBlockLink & ~Copyable>: TrfsRetiredBlockIO {
     let cell = unsafe ChannelCell(channel)
     let limits = cell.pointee.limits
     // TRFS rewrites its two anchor sectors in place for the volume's whole
-    // life. The zoned-device contract cannot represent that anchor pair (or
-    // reserved-extent reuse) as sequential zone writes, and the block limits
-    // do not distinguish conventional zones that could carry it, so a zoned
-    // device is refused at composition rather than failing later per command.
-    guard limits.blockBytes <= 4096, 4096 % Int(limits.blockBytes) == 0, limits.zoneBlocks == 0,
+    // life. A host-managed zoned device cannot represent that anchor pair
+    // (or reserved-extent reuse) as sequential zone writes. Host-aware zones
+    // admit conventional writes beside their zone-management operations, so
+    // they carry the same overwrite pattern without weakening the volume's
+    // durability ordering. The block scheduler still never issues a zoned
+    // write across a zone boundary, so a host-aware partition is admitted
+    // only when every 4 KiB sector starts on a transfer multiple and whole
+    // zones are multiples of that transfer size.
+    guard limits.blockBytes <= 4096, 4096 % Int(limits.blockBytes) == 0 else { return nil }
+    let ratio = UInt64(4096 / limits.blockBytes)
+    guard limits.zoneBlocks == 0
+      || (limits.zoneModel == .hostAware && limits.zoneBlocks % ratio == 0
+        && firstLBA % ratio == 0),
       queue < cell.pointee.scheduler.queueCount,
       firstLBA < limits.capacity, lbaCount <= limits.capacity - firstLBA
     else { return nil }
-    let ratio = UInt64(4096 / limits.blockBytes)
     guard lbaCount / ratio >= 4 else { return nil }
     self.channel = cell
     self.partition = partition
@@ -108,17 +117,32 @@ public struct TrfsBlockIO<Link: TrfsBlockLink & ~Copyable>: TrfsRetiredBlockIO {
     return channel.pointee.run(command, data: physical, bytes: count) == .ok ? count : nil
   }
 
+  /// Whether command retirement is itself durability evidence. `unknown`
+  /// is precisely the absence of that evidence; it is never optimism.
+  private var writesStableAtCompletion: Bool {
+    switch channel.pointee.limits.writeCache {
+    case .none, .writeThrough: return true
+    case .writeBack: return false
+    case .unknown: return durableWrites
+    }
+  }
+
   public func flush() -> Bool {
     if channel.pointee.removed { return false }
-    guard channel.pointee.limits.flush else { return durableWrites }
+    if writesStableAtCompletion { return true }
+    guard channel.pointee.limits.flush else { return false }
     let command = BlockCommand(
       op: .flush, lba: 0, blocks: 0, qos: channel.pointee.link.issuer() ?? qos, queue: queue)
     return channel.pointee.run(command) == .ok
   }
 
-  /// One forced-unit-access write where the device has the command; a write
-  /// and a flush where it does not.
+  /// One ordinary write when command retirement is already stable media,
+  /// one forced-unit-access write where the device has the command and one
+  /// is needed, and a write followed by a flush otherwise.
   public func transferDurable(_ block: UInt64, physical: UInt64, count: Int) -> Int? {
+    if writesStableAtCompletion {
+      return transfer(block, physical: physical, count: count, read: false)
+    }
     guard channel.pointee.limits.fua else {
       guard let done = transfer(block, physical: physical, count: count, read: false), flush()
       else { return nil }

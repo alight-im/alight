@@ -1263,6 +1263,16 @@ public actor Daemon {
   /// Workspace ids with a connect in flight. Registration is reentrant and
   /// can take minutes, so `live` alone is not ownership evidence yet.
   private var connectingIds: Set<String> = []
+  /// Periodic workspace upkeep is a queue with a bounded worker pool, never
+  /// one serial pass. A scan wedged in one workspace occupies one worker but
+  /// must not decide whether every later workspace is ever checked again.
+  private var upkeepQueue: [Workspace] = []
+  private var upkeepQueued: Set<String> = []
+  private var upkeepInFlight: Set<String> = []
+  private var upkeepWorkers = 0
+  /// The check itself, injectable so scheduling is tested and benchmarked
+  /// without making its controlled delay part of a real scan.
+  private let workspaceUpkeep: @Sendable (Workspace) async -> String?
   /// Set by `stop`: the daemon finishes what runs and takes nothing new.
   private var stopping = false
   /// Set by the control loop: when the last request arrived (epoch seconds).
@@ -1302,6 +1312,12 @@ public actor Daemon {
     }
   }
 
+  /// The production upkeep check: drift maintenance and a clean background
+  /// sync, as `Workspace.keepCurrent` defines it.
+  package static let defaultWorkspaceUpkeep: @Sendable (Workspace) async -> String? = { workspace in
+    await workspace.keepCurrent()
+  }
+
   public init() throws {
     // Following the file, not a copy read once: a daemon runs for days,
     // and `cairn login` to another server must reach it without a restart.
@@ -1325,6 +1341,7 @@ public actor Daemon {
     self.treeBytesOffExecutor = Self.offloadingTreeWork { treeBytes($0) }
     self.platformOverride = nil
     self.reconnectDelaySeconds = Self.reconnectBackoff
+    self.workspaceUpkeep = Self.defaultWorkspaceUpkeep
   }
 
   /// The real removal: every Cairn File Provider domain of this user.
@@ -1340,7 +1357,9 @@ public actor Daemon {
     store: LocalStore, api: any WorkspaceApi,
     removeFileProviderDomains: @escaping @Sendable (LocalStore) async throws -> Void = { _ in },
     removeTreeOperation: @escaping @Sendable (URL) -> UInt64 = { removeTree($0) },
-    treeBytesOperation: @escaping @Sendable (URL) -> UInt64 = { treeBytes($0) }
+    treeBytesOperation: @escaping @Sendable (URL) -> UInt64 = { treeBytes($0) },
+    workspaceUpkeep: @escaping @Sendable (Workspace) async -> String? =
+      Daemon.defaultWorkspaceUpkeep
   ) {
     self.removeFileProviderDomains = removeFileProviderDomains
     self.api = api
@@ -1353,17 +1372,21 @@ public actor Daemon {
     self.treeBytesOffExecutor = Self.offloadingTreeWork(treeBytesOperation)
     platformOverride = nil
     reconnectDelaySeconds = Self.reconnectBackoff
+    self.workspaceUpkeep = workspaceUpkeep
   }
 
-  /// The configurable daemon package benchmarks use to measure restore and
-  /// reconnect scheduling without the machine's real projection services.
+  /// The configurable daemon package benchmarks use to measure restore,
+  /// reconnect and upkeep scheduling without the machine's real projection
+  /// services.
   package init(
     store: LocalStore, api: any WorkspaceApi,
     removeFileProviderDomains: @escaping @Sendable (LocalStore) async throws -> Void,
     removeTreeOperation: @escaping @Sendable (URL) -> UInt64,
     treeBytesOperation: @escaping @Sendable (URL) -> UInt64,
     platform: (any WorkspacePlatform)?,
-    reconnectDelaySeconds: @escaping @Sendable (Int) -> Double
+    reconnectDelaySeconds: @escaping @Sendable (Int) -> Double,
+    workspaceUpkeep: @escaping @Sendable (Workspace) async -> String? =
+      Daemon.defaultWorkspaceUpkeep
   ) {
     self.removeFileProviderDomains = removeFileProviderDomains
     self.api = api
@@ -1376,6 +1399,7 @@ public actor Daemon {
     self.treeBytesOffExecutor = Self.offloadingTreeWork(treeBytesOperation)
     self.platformOverride = platform
     self.reconnectDelaySeconds = reconnectDelaySeconds
+    self.workspaceUpkeep = workspaceUpkeep
   }
 
   /// Reconnects every workspace mounted before.
@@ -2778,6 +2802,69 @@ public actor Daemon {
     }
   }
 
+  /// Queue every live workspace whose upkeep is not already waiting or
+  /// running, and make sure the bounded worker pool is draining the queue.
+  /// A workspace that never finishes keeps only its worker: it is not
+  /// enqueued again, while the other workers continue through every other
+  /// workspace and through later rounds.
+  package func scheduleWorkspaceUpkeep() {
+    guard !stopping else { return }
+    for mount in live {
+      let id = mount.workspaceId
+      guard !upkeepQueued.contains(id), !upkeepInFlight.contains(id) else { continue }
+      upkeepQueued.insert(id)
+      upkeepQueue.append(mount)
+    }
+    // Two is the floor even on a one-core machine: the pool exists so one
+    // wedged workspace cannot be the reason no other workspace is checked.
+    let parallelism = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount))
+    while upkeepWorkers < parallelism, !upkeepQueue.isEmpty {
+      upkeepWorkers += 1
+      Task.detached { [self] in
+        await self.runWorkspaceUpkeepWorker()
+      }
+    }
+  }
+
+  /// Takes the next queued workspace for one worker. The queue is FIFO:
+  /// later rounds append behind work already waiting, so an early quick
+  /// workspace cannot starve workspaces behind a permanent hang. A queued
+  /// object that is no longer the live workspace for its id is dropped:
+  /// unmounting or converting it must not be followed minutes later by a
+  /// scan the old object had only been waiting to start.
+  private func nextWorkspaceUpkeep() -> Workspace? {
+    while !stopping, !upkeepQueue.isEmpty {
+      let mount = upkeepQueue.removeFirst()
+      upkeepQueued.remove(mount.workspaceId)
+      guard live.contains(where: { $0 === mount }) else { continue }
+      upkeepInFlight.insert(mount.workspaceId)
+      return mount
+    }
+    if stopping {
+      upkeepQueue.removeAll()
+      upkeepQueued.removeAll()
+    }
+    upkeepWorkers -= 1
+    return nil
+  }
+
+  private func finishWorkspaceUpkeep(_ id: String) {
+    upkeepInFlight.remove(id)
+  }
+
+  /// One upkeep worker. It exits when the queue is empty; the next timer
+  /// round starts it again. Finishing workspaces are removed from
+  /// `upkeepInFlight` only after their check really returns, so overlapping
+  /// rounds never pile duplicate scans or syncs onto one workspace.
+  private func runWorkspaceUpkeepWorker() async {
+    while let mount = nextWorkspaceUpkeep() {
+      if let note = await workspaceUpkeep(mount) {
+        FileHandle.standardError.write(Data("cairnd: \(note)\n".utf8))
+      }
+      finishWorkspaceUpkeep(mount.workspaceId)
+    }
+  }
+
   /// Every few minutes, each workspace is checked against main: synced
   /// when that is clean, its would-be conflicts recorded otherwise (see
   /// `Workspace.keepCurrent`). `CAIRN_BACKGROUND_SYNC_SECONDS` sets the
@@ -2794,11 +2881,7 @@ public actor Daemon {
         } catch {
           return
         }
-        for workspace in await self.liveWorkspaces() {
-          if let note = await workspace.keepCurrent() {
-            FileHandle.standardError.write(Data("cairnd: \(note)\n".utf8))
-          }
-        }
+        await self.scheduleWorkspaceUpkeep()
       }
     }
   }
@@ -3105,10 +3188,6 @@ public actor Daemon {
     }
     live = kept
     return freed
-  }
-
-  private func liveWorkspaces() -> [Workspace] {
-    live
   }
 
   private func idleTime() -> UInt64 {

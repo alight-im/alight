@@ -211,6 +211,75 @@ private final class CompletionFlag: @unchecked Sendable {
   }
 }
 
+/// An upkeep operation whose selected workspaces can be held open while the
+/// others prove the scheduler still reaches them.
+private final class UpkeepProbe: @unchecked Sendable {
+  private let lock = NSLock()
+  private let held: Set<String>
+  private var released = false
+  private var starts: [String: Int] = [:]
+  private var finished: [String] = []
+
+  init(holding held: Set<String>) {
+    self.held = held
+  }
+
+  func run(_ id: String) async -> String? {
+    let hold = lock.withLock {
+      starts[id, default: 0] += 1
+      return held.contains(id)
+    }
+    while hold && !isReleased {
+      try? await Task.sleep(nanoseconds: 1_000_000)
+    }
+    lock.withLock {
+      finished.append(id)
+    }
+    return nil
+  }
+
+  private var isReleased: Bool {
+    lock.withLock { released }
+  }
+
+  func release() {
+    lock.withLock {
+      released = true
+    }
+  }
+
+  func startCount(of id: String) -> Int {
+    lock.withLock { starts[id] ?? 0 }
+  }
+
+  func finishedIds() -> Set<String> {
+    lock.withLock { Set(finished) }
+  }
+}
+
+/// A daemon with several tiny live workspaces whose upkeep operation is the
+/// probe rather than a real scan.
+private func upkeepSchedulerFixture(
+  workspaces: Int, probe: UpkeepProbe
+) throws -> (scratch: URL, daemon: Daemon) {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-upkeep-\(UUID().uuidString)", isDirectory: true)
+  let store = LocalStore(home: scratch.appendingPathComponent("home", isDirectory: true))
+  for index in 0..<workspaces {
+    let root = scratch.appendingPathComponent("w\(index)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try store.saveWorkspace(WorkspaceState(
+      id: "w\(index)", repo: "repo", root: root.path(percentEncoded: false), base: 1,
+      populated: [""]))
+  }
+  let daemon = Daemon(
+    store: store, api: HistoryApi([:]),
+    workspaceUpkeep: { workspace in
+      await probe.run(workspace.workspaceId)
+    })
+  return (scratch, daemon)
+}
+
 @Suite("the daemon frees what workspaces leave", .serialized)
 struct DaemonUpkeepTests {
 
@@ -392,5 +461,50 @@ struct DaemonUpkeepTests {
     #expect(results.first?.reason?.contains("secrets") == true)
     #expect(try fixture.read("secrets/key.pem") == "nothing makes this again\n")
     #expect(fixture.store.loadWorkspace(id: id)?.pruned == nil)
+  }
+
+  /// A permanent wedge in the first workspace is one occupied worker, not a
+  /// verdict on every workspace after it. Fleet machines carry dozens of
+  /// workspaces; their upkeep must be independent at that scale.
+  @Test func upkeepBehindAPermanentlyHungWorkspaceStillRuns() async throws {
+    let probe = UpkeepProbe(holding: ["w0"])
+    let (scratch, daemon) = try upkeepSchedulerFixture(workspaces: 3, probe: probe)
+    defer {
+      probe.release()
+      try? FileManager.default.removeItem(at: scratch)
+    }
+    await daemon.restore()
+
+    await daemon.scheduleWorkspaceUpkeep()
+    var reached = false
+    for _ in 0..<300 where !reached {
+      reached = probe.finishedIds().isSuperset(of: ["w1", "w2"])
+      if !reached {
+        try await Task.sleep(nanoseconds: 10_000_000)
+      }
+    }
+
+    #expect(reached)
+  }
+
+  /// A timer round that fires while the previous round is still running
+  /// must not pile another scan or sync onto the same workspace.
+  @Test func overlappingUpkeepRoundsDoNotDuplicateRunningWork() async throws {
+    let probe = UpkeepProbe(holding: ["w0"])
+    let (scratch, daemon) = try upkeepSchedulerFixture(workspaces: 1, probe: probe)
+    defer {
+      probe.release()
+      try? FileManager.default.removeItem(at: scratch)
+    }
+    await daemon.restore()
+
+    await daemon.scheduleWorkspaceUpkeep()
+    for _ in 0..<300 where probe.startCount(of: "w0") == 0 {
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    await daemon.scheduleWorkspaceUpkeep()
+    try await Task.sleep(nanoseconds: 20_000_000)
+
+    #expect(probe.startCount(of: "w0") == 1)
   }
 }

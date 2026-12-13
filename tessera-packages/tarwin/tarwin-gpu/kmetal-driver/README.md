@@ -866,6 +866,23 @@ Run `nice -n 10 swift test -j 2 --filter "KMetalBuffer|KMetalAddressAllocator"` 
 
 It also publishes memory-backed KMetal textures (Tarwin.md section 22.7). The family supplies the trusted texture extent after validating format, layout, compression, dimensions, mips, layers and sample count; the composition checks only portable facts: the extent is nonempty, data-only device memory, inside the unique charged allocation, in the same process/adapter/device epoch as the admission, and protected exactly when the charged memory is protected. System-backed publication composes the exact Memory/DmaBuffer/IOMMU proof and holds object-alias, DMA-translation and GPU-translation references; device-local publication composes the registered aperture proof and has no DMA reference. The family installation callback is the atomic boundary for family-private tiled translation and object state: refusal rolls back every memory reference before publication. Ending a texture lease is explicit after texture destruction and drain, validates the use kinds and allocation pairing before consuming any ticket, and never charges the allocation again. Tests: `KMetalMemoryCompositionTests` and `KMetalTextureMemoryCompositionTests` in `tarwin-gpu/memory`.
 
+`GpuKMetalPresentationMemoryQueue` is the same memory composition for the
+serial presentation lifecycle. It acquires scanout ownership before a
+memory-backed texture frame can be encoded, rolls it back on a definite
+pre-publication refusal, transfers it atomically to compositor ownership at
+GPU completion and releases it only at the compositor release. A deferred
+frame that misses its deadline or loses its protected path before
+publication never enters the device, so scanout ownership ends at that
+failure; explicit frame failure, uncertain submission failure, epoch loss
+or transport loss instead holds the reference until positive retirement
+drain evidence. The composition is a noncopyable fixed-state wrapper:
+memory ownership cannot be duplicated, and a generation that stops
+resolving exactly closes the lane to new memory-backed presentation rather
+than dropping or double-consuming a reference. Object-backed timeline wait
+and signal operations keep the underlying queue's exact pin lifetime: a pin
+begins only when the operation is admitted and ends once when the operation
+passes or queue loss drops it.
+
 ## Explicit-rights sharing
 
 `tarwin-sharing/` is the `TarwinKMetalSharing` package. It composes `GpuShareRegistry` with `KMetalBufferTable`, `KMetalTextureTable` and `KMetalMemoryAccountant` without making either core target depend on the other's layer. Export compares the open object, kernel resource proof, charged allocation, memory-accountant ticket, process, context, adapter and epoch before creating an export capability and a no-extra-charge memory alias as one pair, with protectedness preserved exactly rather than narrowed or added. Import uses the imported alias as the object binding and admits the object only after family installation: a buffer's exact GPU address, byte count and device access are installed atomically before publication, while a texture's copied dimensions, format, layout, compression, sample and mip shape are admitted before publication. Every import also begins a memory-accountant alias for the same unique allocation, so export/import duplication never charges bytes twice but does keep the allocation visible in adapter pressure and blocks premature charge retirement. Refusal rolls back the never-visible sharing alias, memory alias and address/table state. Later command validation resolves the open table object and the sharing alias again under the recipient's live executable/job entitlement intersection. Retirement requires the object table to have released the memory plus positive drain evidence, then retires the sharing and memory aliases together; closing a client reference is not memory retirement. Tests: `TarwinKMetalSharingTests`, including exact pressure aliasing, rollback and a flat-cost import/resolve/retire benchmark.

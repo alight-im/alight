@@ -320,9 +320,66 @@ private final class RoutedCompressedSegments {
 }
 
 
+@Test func foreignCompressedOwnerFailsDestroyBeforeMutation() {
+  withRoutingMemorySpace { space in
+    let segments = RoutedCompressedSegments()
+    segments.references.withUnsafeMutableBufferPointer { referenceBuffer in
+      guard let population = CompressedPoolReferences(references: referenceBuffer) else {
+        Issue.record("population setup")
+        return
+      }
+      guard let object = space.create(kind: .anonymous, pages: 2) else {
+        Issue.record("object creation")
+        return
+      }
+      var input = [UInt8](repeating: 0, count: 8192)
+      for index in 0..<4096 { input[index] = 0x41 }
+      for index in 4096..<8192 { input[index] = 0x62 }
+      let written = input.withUnsafeBytes { bytes in
+        space.write(object, offset: 0, from: bytes)
+      }
+      #expect(written)
+
+      let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+      defer { scratchMemory.deallocate() }
+      let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+      var table = TestTable()
+      let firstCompressed = space.compressPage(
+        object, page: 0, tagged: false, scratch: scratch,
+        pool: &segments.primary.pointee, table: &table)
+      let secondCompressed = space.compressPage(
+        object, page: 1, tagged: false, scratch: scratch,
+        pool: &segments.secondary.pointee, table: &table)
+      #expect(firstCompressed && secondCompressed)
+      let primaryBytesBefore = segments.primary.pointee.usedBytes
+      let secondaryBytesBefore = segments.secondary.pointee.usedBytes
+
+      // Without the population the secondary issuer is foreign. Destruction
+      // must validate every compressed reference before dropping anything:
+      // the primary reference is not retired merely because it appeared
+      // first in page order.
+      let legacyDestroy = space.destroy(object, compressedPool: &segments.primary.pointee)
+      #expect(legacyDestroy == false)
+      let survivingPages = space.info(object)?.pages
+      #expect(survivingPages == 2)
+      #expect(space.backingIdentity(of: object, page: 0)?.compressed?.segmentIdentity == 71)
+      #expect(space.backingIdentity(of: object, page: 1)?.compressed?.segmentIdentity == 97)
+      #expect(segments.primary.pointee.usedBytes == primaryBytesBefore)
+      #expect(segments.secondary.pointee.usedBytes == secondaryBytesBefore)
+
+      let routedDestroy = space.destroy(
+        object, compressedPool: &segments.primary.pointee, compressedPools: population)
+      #expect(routedDestroy)
+      #expect(segments.primary.pointee.usedBytes == 0)
+      #expect(segments.secondary.pointee.usedBytes == 0)
+    }
+  }
+}
+
 /// Shape mutations use the same issuer identity as destruction: shrinking
 /// and decommitting a secondary-backed page releases storage in the
 /// secondary even though the caller's producer pool is the primary.
+
 @Test func resizeAndDecommitDropBackingInTheirIssuingSegments() {
   withRoutingMemorySpace { space in
     let segments = RoutedCompressedSegments()

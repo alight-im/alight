@@ -34,6 +34,8 @@ private final class WatchServer {
   var seen: [TRFS.FsRecord] = []
   var xattrs: [UInt64: [[UInt8]: [UInt8]]] = [:]
   var links: [UInt64: [UInt8]] = [:]
+  var fileNodes: Set<UInt64> = []
+  var hardLinkNames: [[UInt8]] = []
   var nextNode: UInt64 = 100
   /// The node a lookup answers, including zero when a test makes the server
   /// answer a malformed node number. Nil is an ordinary missing name.
@@ -110,9 +112,10 @@ private final class WatchServer {
     case .sync:
       return reply(request, status: .ok, produced: 0)
     case .getAttributes:
-      let type: FsNodeType = links[request.node] == nil ? .directory : .symlink
+      let type: FsNodeType =
+        fileNodes.contains(request.node) ? .file : links[request.node] == nil ? .directory : .symlink
       guard let entry = TarwinFsWire.FsEntry(
-        id: request.node, size: 0, type: type, name: [])
+        id: request.node, size: type == .file ? UInt64(fileBytes.count) : 0, type: type, name: [])
       else { return false }
       let bytes = entry.bytes()
       guard write(bytes, for: request, link: link) else { return false }
@@ -125,6 +128,13 @@ private final class WatchServer {
       for index in 0..<8 { bytes[index] = UInt8(truncatingIfNeeded: id >> (index * 8)) }
       guard write(bytes, for: request, link: link) else { return false }
       return reply(request, status: .ok, produced: UInt32(bytes.count))
+    case .link:
+      guard let input = inputBytes(for: request, link: link), !input.isEmpty,
+        !input.contains(0), !input.contains(UInt8(ascii: "/")), fileNodes.contains(request.node),
+        request.other == 1
+      else { return reply(request, status: .invalid, produced: 0) }
+      hardLinkNames.append(input)
+      return reply(request, status: .ok, produced: 0)
     case .symbolicLink:
       guard let input = inputBytes(for: request, link: link),
         let separator = input.firstIndex(of: 0), separator != input.startIndex,
@@ -786,6 +796,142 @@ final class ServerWatchTests: XCTestCase {
     }
   }
 
+  /// A hard link is a namespace operation, not merely a wire primitive:
+  /// the destination directory needs Create, the source needs Inspect, and
+  /// the namespace proves that the source is a regular file and the
+  /// destination a directory before the exact entry operation reaches the
+  /// server.
+  func testServerHardLinkNamespaceRules() throws {
+    try withServerVolume { volume, server, _ in
+      server.fileNodes.insert(44)
+      let root = volume.rootNode(rights: TrfsRights.namespaceMask)!
+      let file = TrfsNodeCapability(
+        volume: root.volume, mount: root.mount, object: 44, rights: TrfsRights.namespaceMask)
+      let nameBytes = Array("second-name".utf8)
+      let linked: Result<Void, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        volume.link(node: file, into: root, name: name)
+      }
+      guard case .success = linked else {
+        XCTFail("namespace hard link failed: \(linked)")
+        return
+      }
+      XCTAssertEqual(server.hardLinkNames, [nameBytes])
+      let record = server.seen.last
+      XCTAssertEqual(record?.op, .link)
+      XCTAssertEqual(record?.node, 44)
+      XCTAssertEqual(record?.other, root.object)
+
+      let requestsBefore = server.seen.count
+      let uninspected = TrfsNodeCapability(
+        volume: file.volume, mount: file.mount, object: file.object,
+        rights: file.rights & ~TrfsRights.inspect)
+      let sourceDenied: Result<Void, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        volume.link(node: uninspected, into: root, name: name)
+      }
+      guard case .failure(.accessDenied) = sourceDenied else {
+        XCTFail("an uninspected source linked: \(sourceDenied)")
+        return
+      }
+      let createless = TrfsNodeCapability(
+        volume: root.volume, mount: root.mount, object: root.object,
+        rights: root.rights & ~TrfsRights.create)
+      let destinationDenied: Result<Void, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        volume.link(node: file, into: createless, name: name)
+      }
+      guard case .failure(.accessDenied) = destinationDenied else {
+        XCTFail("a createless destination linked: \(destinationDenied)")
+        return
+      }
+      XCTAssertEqual(server.seen.count, requestsBefore, "capability refusals publish no request")
+
+      let linkRequestsBefore = server.seen.filter { $0.op == .link }.count
+      let directoryResult: Result<Void, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        volume.link(node: root, into: root, name: name)
+      }
+      guard case .failure(.invalidArgument) = directoryResult else {
+        XCTFail("a directory source linked: \(directoryResult)")
+        return
+      }
+      XCTAssertEqual(
+        server.seen.filter { $0.op == .link }.count, linkRequestsBefore,
+        "a non-file source reached the wire")
+
+      let fileDestination: Result<Void, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        volume.link(node: file, into: file, name: name)
+      }
+      guard case .failure(.notDirectory) = fileDestination else {
+        XCTFail("a file destination accepted a directory entry: \(fileDestination)")
+        return
+      }
+      XCTAssertEqual(
+        server.seen.filter { $0.op == .link }.count, linkRequestsBefore,
+        "a non-directory destination reached the wire")
+    }
+  }
+
+  /// Extended attributes follow the namespace rights boundary: Inspect
+  /// reads metadata and SetProperty changes it. A refusal is decided from
+  /// the capability before the server can observe the attribute name or
+  /// value.
+  func testServerXattrNamespaceRules() throws {
+    try withServerVolume { volume, server, _ in
+      let root = volume.rootNode(rights: TrfsRights.namespaceMask)!
+      let nameBytes = Array("user.ticket".utf8)
+      let valueBytes: [UInt8] = [7, 0, 8]
+      let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 64, alignment: 1)
+      defer { output.deallocate() }
+
+      let setError: TrfsNamespaceError? = nameBytes.withUnsafeBytes { name in
+        valueBytes.withUnsafeBytes { value in
+          volume.setXattr(node: root, name: name, value: value)
+        }
+      }
+      XCTAssertNil(setError)
+      XCTAssertEqual(server.seen.last?.op, .setXattr)
+
+      let readResult: Result<Int, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        volume.getXattr(node: root, name: name, into: output)
+      }
+      switch readResult {
+      case .failure(let error): XCTFail("namespace getXattr failed: \(error)")
+      case .success(let count):
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(output).prefix(count)), valueBytes)
+      }
+      switch volume.listXattrs(node: root, into: output) {
+      case .failure(let error): XCTFail("namespace listXattrs failed: \(error)")
+      case .success(let count):
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(output).prefix(count)), nameBytes + [0])
+      }
+
+      let requestsBefore = server.seen.count
+      let uninspected = TrfsNodeCapability(
+        volume: root.volume, mount: root.mount, object: root.object,
+        rights: root.rights & ~TrfsRights.inspect)
+      let deniedRead: Result<Int, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        volume.getXattr(node: uninspected, name: name, into: output)
+      }
+      guard case .failure(.accessDenied) = deniedRead else {
+        XCTFail("an uninspected node read an attribute: \(deniedRead)")
+        return
+      }
+      let unsettable = TrfsNodeCapability(
+        volume: root.volume, mount: root.mount, object: root.object,
+        rights: root.rights & ~TrfsRights.setProperty)
+      let deniedWrite: TrfsNamespaceError? = nameBytes.withUnsafeBytes { name in
+        valueBytes.withUnsafeBytes { value in
+          volume.setXattr(node: unsettable, name: name, value: value)
+        }
+      }
+      XCTAssertEqual(deniedWrite, .accessDenied)
+      XCTAssertEqual(server.seen.count, requestsBefore, "capability refusals publish no request")
+
+      XCTAssertNil(nameBytes.withUnsafeBytes { name in
+        volume.removeXattr(node: root, name: name)
+      })
+      XCTAssertEqual(server.seen.last?.op, .removeXattr)
+    }
+  }
+
   /// The kernel mount speaks all four extended-attribute operations of
   /// Appendix A.5: values are opaque bytes, lists are validated before
   /// delivery, and set/remove input leaves nothing in the private stage.
@@ -826,6 +972,9 @@ final class ServerWatchTests: XCTestCase {
       XCTAssertEqual(getRecord?.op, .getXattr)
       XCTAssertEqual(getRecord?.inputBytes, UInt32(nameBytes.count))
       XCTAssertEqual(getRecord?.outputBytes, 64)
+      for index in 0..<nameBytes.count {
+        XCTAssertEqual(link.input[index], 0, "get input left at \(index)")
+      }
 
       switch volume.listXattrs(of: 1, into: output) {
       case .failure(let error): XCTFail("listXattrs failed: \(error)")
@@ -896,6 +1045,23 @@ final class ServerWatchTests: XCTestCase {
     }
   }
 
+  /// A sorted extended-attribute list may use one name as the prefix of
+  /// the next: the shorter name is strictly first.
+  func testServerXattrListAdmitsStrictlyOrderedPrefixes() throws {
+    try withServerVolume { volume, server, _ in
+      let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 32, alignment: 1)
+      defer { output.deallocate() }
+      let packed = Array("a".utf8) + [0] + Array("aa".utf8) + [0]
+      server.listXattrBytes = packed
+      switch volume.listXattrs(of: 1, into: output) {
+      case .failure(let error): XCTFail("strictly ordered prefixes: \(error)")
+      case .success(let count):
+        XCTAssertEqual(count, packed.count)
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(output).prefix(count)), packed)
+      }
+    }
+  }
+
   /// A malformed list is server damage and ends the volume; none of its
   /// prefix is delivered as if it were a shorter valid list.
   func testMalformedXattrListEndsTheVolume() throws {
@@ -912,6 +1078,50 @@ final class ServerWatchTests: XCTestCase {
       XCTAssertTrue(volume.lost)
       XCTAssertTrue(output.allSatisfy { $0 == 0xaa })
       XCTAssertEqual(volume.sync(volume.root), .unmounted)
+    }
+  }
+
+  /// Unsorted, repeated and prefix-reversed names all break the sorted-list
+  /// wire contract; accepting any of them would make namespace order depend
+  /// on one server's violation.
+  func testUnorderedOrRepeatedXattrListEndsTheVolume() throws {
+    let malformed: [[UInt8]] = [
+      Array("b".utf8) + [0] + Array("a".utf8) + [0],
+      Array("same".utf8) + [0] + Array("same".utf8) + [0],
+      Array("aa".utf8) + [0] + Array("a".utf8) + [0],
+    ]
+    for packed in malformed {
+      try withServerVolume { volume, server, _ in
+        let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 32, alignment: 1)
+        defer { output.deallocate() }
+        output.initializeMemory(as: UInt8.self, repeating: 0xaa)
+        server.listXattrBytes = packed
+        switch volume.listXattrs(of: 1, into: output) {
+        case .failure(.damaged): break
+        case .failure(let error): XCTFail("unordered list: \(error)")
+        case .success(let count): XCTFail("unordered list returned \(count)")
+        }
+        XCTAssertTrue(volume.lost)
+        XCTAssertTrue(output.allSatisfy { $0 == 0xaa })
+      }
+    }
+  }
+
+  /// Dot and dot-dot are navigation spellings, never entry names a server
+  /// may be asked to create or remove.
+  func testDotEntryNamesNeverReachServer() throws {
+    try withServerVolume { volume, server, _ in
+      for bytes in [[UInt8(46)], [UInt8(46), UInt8(46)]] {
+        bytes.withUnsafeBytes { name in
+          switch volume.create(in: volume.root, name: name, directory: false) {
+          case .failure(.invalid): break
+          case .failure(let error): XCTFail("dot create: \(error)")
+          case .success(let node): XCTFail("dot create returned \(node)")
+          }
+          XCTAssertEqual(volume.remove(from: volume.root, name: name), .invalid)
+        }
+      }
+      XCTAssertFalse(server.seen.contains { $0.op == .create || $0.op == .remove })
     }
   }
 
