@@ -100,13 +100,26 @@ public struct SeqLockRetryBackoff: Equatable, Sendable {
 /// lock recursively.
 ///
 /// Writers are not reentrant. A reader fallback must not be requested by a
-/// context already writing this lock.
+/// context already writing this lock. Nonblocking writer forms refuse exact
+/// gate contention from either another writer or that fallback without
+/// consuming a ticket or publishing an odd sequence.
 public struct KernelBoundedSeqLock: ~Copyable, Sendable {
   private let sequence = Atomic<UInt64>(0)
   private let writerGate = KernelSpinLock(class: .seqLockWriter)
 
   @_semantics("tarwin.context.any")
   public init() {}
+
+  // Caller holds the writer gate. As in `KernelSeqLock`, the acquire-release
+  // fence behind the odd publication is the two-way edge that keeps the
+  // publication ahead of every payload write of the section.
+  @_semantics("tarwin.context.any")
+  private borrowing func publishWriteBeginLocked() {
+    let value = sequence.load(ordering: .acquiring)
+    assert(value & 1 == 0)
+    sequence.store(value &+ 1, ordering: .sequentiallyConsistent)
+    Builtin.fence_acqrel()
+  }
 
   /// Begin the serialized write section. The odd store is sequentially
   /// consistent because the publication edge must order both ways here: data
@@ -125,10 +138,7 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
   @_semantics("tarwin.context.any")
   public borrowing func writeBegin(pause: () -> Void) {
     writerGate.lock(pause: pause)
-    let value = sequence.load(ordering: .acquiring)
-    assert(value & 1 == 0)
-    sequence.store(value &+ 1, ordering: .sequentiallyConsistent)
-    Builtin.fence_acqrel()
+    publishWriteBeginLocked()
   }
 
   /// End the serialized write section. Publication of the even sequence is
@@ -141,6 +151,19 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
     assert(value & 1 == 1)
     sequence.store(value &+ 1, ordering: .releasing)
     writerGate.unlock()
+  }
+
+  /// Begin a serialized write only when the writer ticket queue is empty.
+  /// False is exact contention evidence whether the gate is held by a writer
+  /// or a bounded reader's starvation fallback: no ticket was consumed, no
+  /// odd publication happened and no queued admission can be overtaken.
+  /// Success must be paired with `writeEnd`; throwing payload compositions
+  /// should use `withTryWrite`, which makes that pairing structural.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryWriteBegin(pause: () -> Void = {}) -> Bool {
+    guard writerGate.tryLock(pause: pause) else { return false }
+    publishWriteBeginLocked()
+    return true
   }
 
   @_semantics("tarwin.context.any")
@@ -158,6 +181,20 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
     writeBegin(pause: pause)
     defer { writeEnd() }
     return try body()
+  }
+
+  /// Run `body` inside one successful nonblocking writer admission and
+  /// release exactly that ownership even when the body throws. Contention
+  /// consumes no ticket, publishes no odd sequence and runs no body. Success
+  /// performs the complete odd/even publication protocol around the body,
+  /// exactly as `KernelSeqLock.withTryWrite` does for the base primitive.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryWrite<R: ~Copyable>(
+    pause: () -> Void = {}, _ body: () throws -> R
+  ) rethrows -> KernelSeqScopedTryWriteResult<R> {
+    guard tryWriteBegin(pause: pause) else { return .contended }
+    defer { writeEnd() }
+    return .completed(try body())
   }
 
   /// Interrupt-safe scoped write. Both sequence publications and the payload
@@ -184,6 +221,24 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
     return try body()
   }
 
+  /// Interrupt-safe scoped nonblocking write. Contention restores the exact
+  /// architecture token inside admission and runs no body. Success keeps the
+  /// complete body, even publication, writer-gate release and exact token
+  /// restoration inside the same masked writer section across normal or
+  /// throwing return, exactly as blocking interrupt-safe bounded writes do.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryWriteInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> KernelSeqScopedTryWriteResult<R> {
+    guard let ticket = tryWriteBeginInterrupts(
+      pause: pause, mask: mask, restore: restore)
+    else { return .contended }
+    defer { writeEndInterrupts(ticket, restore: restore) }
+    return .completed(try body())
+  }
+
   /// Interrupt-masking writer entry for a writer whose data can be touched by
   /// interrupt-level readers. The caller owns the architecture mask operation
   /// and supplies the matching restore to `writeEndInterrupts`.
@@ -200,10 +255,24 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
     mask: () -> UInt64, pause: () -> Void
   ) -> SpinInterruptTicket {
     let ticket = writerGate.lockInterrupts(mask: mask, pause: pause)
-    let value = sequence.load(ordering: .acquiring)
-    assert(value & 1 == 0)
-    sequence.store(value &+ 1, ordering: .sequentiallyConsistent)
-    Builtin.fence_acqrel()
+    publishWriteBeginLocked()
+    return ticket
+  }
+
+  /// Interrupt-safe nonblocking writer entry. Contention restores the exact
+  /// architecture token inside the try edge, consumes no ticket and leaves
+  /// the sequence word unchanged. Success returns the token belonging to
+  /// `writeEndInterrupts` after publishing the odd sequence inside the same
+  /// masked writer ownership.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryWriteBeginInterrupts(
+    pause: () -> Void = {},
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> SpinInterruptTicket? {
+    guard let ticket = writerGate.tryLockInterrupts(
+      pause: pause, mask: mask, restore: restore)
+    else { return nil }
+    publishWriteBeginLocked()
     return ticket
   }
 

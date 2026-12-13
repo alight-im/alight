@@ -127,6 +127,27 @@ private actor HealthProbeTransport: ClientTransport {
   }
 }
 
+/// The first member's health route is down while the second answers healthy.
+/// API requests are recorded separately so the probe's effect on server
+/// selection is visible in the next request's first destination.
+private actor ProbeSelectsHealthyMemberTransport: ClientTransport {
+  private(set) var apiRequestURLs: [String] = []
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    let url = request.url ?? URL(filePath: "/")
+    if url.path.hasSuffix("/api/health") {
+      if url.host() == "down" { throw URLError(.cannotConnectToHost) }
+      return (
+        Data(#"{"ok":true}"#.utf8),
+        try FakeTransport.response(url: url, status: 200)
+      )
+    }
+    apiRequestURLs.append(url.absoluteString)
+    if url.host() == "down" { throw URLError(.cannotConnectToHost) }
+    return (Data("{}".utf8), try FakeTransport.response(url: url, status: 200))
+  }
+}
+
 /// `/health` stays in flight while the API itself answers. Its eventual
 /// negative probe answer is stale and must not erase that positive evidence.
 private actor StaleProbeTransport: ClientTransport {
@@ -251,8 +272,10 @@ private actor FalseNegativeHealthTransport: ClientTransport {
 private actor ProbeCounter {
   private(set) var calls = 0
 
-  func note() {
+  @discardableResult
+  func note() -> Int {
     calls += 1
+    return calls
   }
 }
 
@@ -720,6 +743,17 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   #expect(await api.serverHealth() == .online)
 }
 
+@Test func testHealthyProbePrefersTheAnsweringMember() async throws {
+  let transport = ProbeSelectsHealthyMemberTransport()
+  let api = try testApi(transport, server: "http://down,http://up")
+  #expect(await api.checkServerHealth())
+  _ = try await api.get("/repos")
+  // The probe already proved the first member down and the second healthy:
+  // the retried API request must not pay another refused connection (or, on
+  // a blackholed member, another full request timeout) before failover.
+  #expect(await transport.apiRequestURLs == ["http://up/api/vcs/repos"])
+}
+
 @Test func testStaleNegativeProbeCannotOverwritePositiveRequestEvidence() async throws {
   let transport = StaleProbeTransport()
   let api = try testApi(transport)
@@ -1111,23 +1145,29 @@ func testReadUsesBackoffWhenRetryAfterAllowsIt(value: String) async throws {
   let monitor = ServerHealthMonitor()
   // Nothing recovers: the wait runs its pause and answers false, so the
   // caller retries on its plain backoff schedule without any spread.
-  #expect(try await monitor.waitForRecovery(for: .milliseconds(20)) { false } == false)
+  let group = await monitor.currentServerGroup()
+  #expect(try await monitor.waitForRecovery(for: .milliseconds(20)) {
+    (false, group)
+  } == false)
   // Positive evidence ends the wait early and answers true, so the caller
   // knows its retry is part of the recovery wave and spreads it.
-  await monitor.noteRequestGroupUnreachable()
-  async let recovered = monitor.waitForRecovery(for: .seconds(30)) { false }
+  await monitor.noteRequestGroupUnreachable(serverGroup: group)
+  async let recovered = monitor.waitForRecovery(for: .seconds(30)) {
+    (false, group)
+  }
   try await Task.sleep(for: .milliseconds(50))
-  await monitor.noteRequestAnswered()
+  await monitor.noteRequestAnswered(serverGroup: group)
   #expect(try await recovered == true)
 }
 
 @Test func testServerGroupChangeWakesOldEvidenceWaitersWithoutRecovery() async throws {
   let monitor = ServerHealthMonitor()
   let probes = ProbeCounter()
-  await monitor.noteRequestGroupUnreachable()
+  let group = await monitor.currentServerGroup()
+  await monitor.noteRequestGroupUnreachable(serverGroup: group)
   async let waiting = monitor.waitForRecovery(for: .seconds(30)) {
     await probes.note()
-    return false
+    return (false, group)
   }
   let clock = ContinuousClock()
   let started = clock.now
@@ -1138,7 +1178,7 @@ func testReadUsesBackoffWhenRetryAfterAllowsIt(value: String) async throws {
     }
     try await Task.sleep(for: .milliseconds(1))
   }
-  await monitor.noteServerGroupChanged()
+  await monitor.noteServerGroupChanged(to: group + 1)
   // The waiter retries at once on the new group, but the answer is not
   // positive recovery evidence and must not be spread as part of a wave.
   #expect(try await waiting == false)
@@ -1146,17 +1186,28 @@ func testReadUsesBackoffWhenRetryAfterAllowsIt(value: String) async throws {
 
 @Test func testServerGroupChangeForgetsOldEvidence() async {
   let monitor = ServerHealthMonitor()
-  await monitor.noteRequestGroupUnreachable()
-  await monitor.noteServerGroupChanged()
+  let group = await monitor.currentServerGroup()
+  await monitor.noteRequestGroupUnreachable(serverGroup: group)
+  await monitor.noteServerGroupChanged(to: group + 1)
   #expect(await monitor.state == .unknown)
+}
+
+@Test func testAnOutOfOrderOlderServerGroupBoundaryDoesNotRegressEvidence() async {
+  let monitor = ServerHealthMonitor()
+  let group = await monitor.currentServerGroup()
+  await monitor.noteServerGroupChanged(to: group + 2)
+  await monitor.noteServerGroupChanged(to: group + 1)
+  await monitor.noteRequestAnswered(serverGroup: group + 2)
+  #expect(await monitor.state == .online)
 }
 
 @Test func testServerGroupChangeDiscardsInFlightPositiveProbeFromOldGroup() async throws {
   let monitor = ServerHealthMonitor()
   let gate = ProbeGate()
+  let probeGroup = await monitor.currentServerGroup()
   async let healthy = monitor.check {
     await gate.wait()
-    return true
+    return (true, probeGroup)
   }
   let clock = ContinuousClock()
   let started = clock.now
@@ -1167,13 +1218,29 @@ func testReadUsesBackoffWhenRetryAfterAllowsIt(value: String) async throws {
     }
     try await Task.sleep(for: .milliseconds(1))
   }
-  await monitor.noteServerGroupChanged()
+  let oldGroup = await monitor.currentServerGroup()
+  await monitor.noteServerGroupChanged(to: oldGroup + 1)
   await gate.open()
   // The probe did answer healthy, but on the group the client just left.
   // Positive evidence may race a failure on one group; it may not cross a
   // server-group boundary and wake the new group's waiters as a recovery.
   #expect(await healthy == true)
   #expect(await monitor.state == .unknown)
+}
+
+@Test func testPositiveProbeFromAnotherGroupDoesNotStopRecoveryProbing() async throws {
+  let monitor = ServerHealthMonitor()
+  let probes = ProbeCounter()
+  let group = await monitor.currentServerGroup()
+  async let recovered = monitor.waitForRecovery(for: .seconds(30)) {
+    let call = await probes.note()
+    // The first answer is positive evidence, but not for this group. It
+    // neither recovers the waiter nor ends the probe loop; the next current
+    // positive answer does both.
+    return (true, call == 1 ? group + 1 : group)
+  }
+  #expect(try await recovered == true)
+  #expect(await probes.calls > 1)
 }
 
 @Test func testUploadMissingRejectsAnInterleavedChunkEcho() async throws {

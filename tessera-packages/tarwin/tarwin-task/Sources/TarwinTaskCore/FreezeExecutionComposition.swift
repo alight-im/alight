@@ -135,20 +135,22 @@ extension ProcessExecutionLifecycle {
       scheduling: scheduling)
   }
 
-  /// Accept direct kill authority while treating a member committed to a
-  /// freeze user-return stop as already at the architectural safe point. Such
-  /// a thread cannot execute another user instruction, so it ends and debits
-  /// process membership immediately instead of being scheduled merely to
-  /// rediscover the boundary. Its stopped freeze registration is erased in
+  /// Accept public direct-kill authority while treating a member committed
+  /// to a freeze user-return stop as already at the architectural safe point.
+  /// Such a thread cannot execute another user instruction, so it ends and
+  /// debits process membership immediately instead of being scheduled merely
+  /// to rediscover the boundary. Its stopped freeze registration is erased in
   /// the same edge so thaw cannot release an ended thread. A thread anywhere
-  /// else keeps the ordinary stopping/completion protocol.
-  public mutating func requestThreadStopWithFreeze(
+  /// else keeps the ordinary stopping/completion protocol. As with the
+  /// unfrozen direct-kill edge, created-not-started, already-stopping, ended
+  /// and process-exiting generations are refused before mutation.
+  public mutating func requestDirectThreadKillWithFreeze(
     _ token: ThreadExecutionToken,
     resources: ProcessResourceSummary,
     jobs: inout JobTable,
     freeze: inout JobFreezeController
-  ) -> ProcessExecutionStopRequestOutcome {
-    requestThreadStop(
+  ) -> ProcessExecutionDirectKillOutcome {
+    requestDirectThreadKill(
       token, resources: resources, jobs: &jobs,
       alreadyAtSafePoint: { candidate in
         let location = freeze.location(of: candidate.id)

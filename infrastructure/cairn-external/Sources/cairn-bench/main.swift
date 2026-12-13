@@ -367,6 +367,26 @@ private actor CredentialBenchTransport: ClientTransport {
   }
 }
 
+/// A constant-time account and credential-mint route for concurrent token
+/// logins. Its mint count is the server work the machine-wide login protocol
+/// is required to keep constant however many copies of one login arrive.
+private actor TokenLoginBenchTransport: ClientTransport {
+  private(set) var mintRequests = 0
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    guard let url = request.url,
+      let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+    else {
+      throw ClientError("could not build a token login benchmark response")
+    }
+    if url.path == "/api/auth/cli-token" {
+      mintRequests += 1
+      return (Data(#"{"token":"cairn_cli_bench","expiresInDays":90}"#.utf8), response)
+    }
+    return (Data(#"{"username":"bench"}"#.utf8), response)
+  }
+}
+
 /// A credential-rotation route that always fails. Every later maintenance
 /// pass, even one in a fresh client, must use the machine-wide backoff in the
 /// config instead of adding another request.
@@ -520,7 +540,7 @@ struct BenchOptions {
   var useExisting = false
   var cases: Set<String> = [
     "status-cold", "status-warm", "status-warm-restart", "status-path", "diff-warm",
-    "credential-maintenance", "credential-refresh-backoff", "config-save",
+    "credential-maintenance", "credential-refresh-backoff", "config-save", "token-login",
   ]
   var label = "run"
   var root = FileManager.default.temporaryDirectory
@@ -631,6 +651,8 @@ func usage() -> Never {
                           failed rotation (one machine-wide backoff, no requests)
     config-save             --files saves of an unchanged credential config
                           (no replacement after the first)
+    token-login             --workspaces concurrent copies of one login
+                          (one credential mint across every repeat)
 
   """.utf8))
   exit(2)
@@ -1921,6 +1943,37 @@ do {
       atPath: configFile.path(percentEncoded: false))[.systemFileNumber] as? NSNumber
     if initialInode != finalInode {
       throw ClientError("an unchanged config save replaced config.json")
+    }
+  }
+  if options.cases.contains("token-login") {
+    // Fleet setup launches the same manual sign-in on many agents at once.
+    // Their independent processes are represented by independent tasks; the
+    // only acceptable number of credential mints across all of them, and
+    // across repeated setup passes, is one.
+    let loginHome = options.root.appendingPathComponent("token-login-home", isDirectory: true)
+    try? FileManager.default.removeItem(at: loginHome)
+    let transport = TokenLoginBenchTransport()
+    for repeatIndex in 0..<options.repeats {
+      _ = try await measure(
+        label: options.label, caseName: "token-login", files: options.workspaces,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { logins in logins }
+      ) {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+          for _ in 0..<options.workspaces {
+            group.addTask {
+              _ = try await TokenLogin.signIn(
+                server: "http://bench", token: "cairn_s_bench",
+                homeDirectory: loginHome, transport: transport)
+            }
+          }
+          try await group.waitForAll()
+        }
+        return options.workspaces
+      }
+    }
+    if await transport.mintRequests != 1 {
+      throw ClientError("concurrent copies of one login minted more than one credential")
     }
   }
   if options.cases.contains("inode-renames") {

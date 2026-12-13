@@ -1619,7 +1619,8 @@ final class PageTableEntryValidationTests: XCTestCase {
 
   func testAarch64PermissionIndirectionAndDirtyWriteAuthorityAreDecoded() {
     let page: UInt64 = 0x4000_0000
-    let guarded = ProtectedPageTableFormat.aarch64(lpa2: false, permissionIndirection: true)
+    let guarded = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: true, guardedControlStack: true)
 
     // DBM with the direct read-only bit is the writable-clean dirty-tracking
     // encoding. It is already backing-store write authority even though the
@@ -2025,15 +2026,51 @@ final class PageTableEntryValidationTests: XCTestCase {
     // write authority, not ordinary read-write memory, and their constructors
     // publish only final-level 16 KiB normal-write-back pages.
     let guarded = ProtectedPageTableFormat.aarch64(
-      lpa2: false, permissionIndirection: true)
+      lpa2: false, permissionIndirection: true, guardedControlStack: true)
     let guarded52 = ProtectedPageTableFormat.aarch64(
-      lpa2: true, permissionIndirection: true)
+      lpa2: true, permissionIndirection: true, guardedControlStack: true)
+    let guardedWithoutGCS = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: true)
     let armUserShadow = armGCS(address: page, user: true)
     let armKernelShadow = armGCS(address: page, user: false)
     XCTAssertTrue(
       allowed(armUserShadow, .aarch64, space: .user, role: .anonymous, format: guarded))
     XCTAssertTrue(
       allowed(armKernelShadow, .aarch64, space: .kernel, role: .kernelData, format: guarded))
+    // The guarded permission-indirection layout is exact evidence for its
+    // ordinary indices, not for FEAT_GCS itself. Without machine-wide GCS
+    // evidence neither control-flow index is a produced encoding; ordinary
+    // read-write memory in the same layout remains valid.
+    XCTAssertFalse(
+      allowed(
+        armUserShadow, .aarch64, space: .user,
+        role: .anonymous, format: guardedWithoutGCS))
+    XCTAssertFalse(
+      allowed(
+        armKernelShadow, .aarch64, space: .kernel,
+        role: .kernelData, format: guardedWithoutGCS))
+    XCTAssertNil(
+      decodePageTableEntry(
+        armUserShadow, architecture: .aarch64, depthFromLeaf: 0,
+        space: .user, format: guardedWithoutGCS))
+    let guardedOrdinaryWritable = arm(address: page, userAccess: true)
+      & ~(UInt64(1) << 7)
+    XCTAssertTrue(
+      allowed(
+        guardedOrdinaryWritable, .aarch64, space: .user,
+        role: .anonymous, format: guardedWithoutGCS))
+    let guardedOrdinaryReadOnly = arm(address: page, userAccess: true, readOnly: true)
+      | (UInt64(1) << 51)
+    XCTAssertTrue(
+      allowed(
+        guardedOrdinaryReadOnly, .aarch64, space: .user,
+        role: .signedImageCode, format: guardedWithoutGCS))
+    let guardedOrdinaryCode = arm(
+      address: page, userAccess: true, readOnly: true, uxn: false, pxn: true)
+    XCTAssertTrue(
+      allowed(
+        guardedOrdinaryCode, .aarch64, space: .user,
+        role: .signedImageCode, format: guardedWithoutGCS))
     XCTAssertTrue(
       allowed(
         armGCS(address: page, user: true, lpa2: true), .aarch64, space: .user,
@@ -3088,7 +3125,8 @@ final class PageTableEntryValidationTests: XCTestCase {
   func testValidationCostDoesNotGrowWithTheNumberOfEntriesWritten() throws {
     // Repository performance rule: one store's validation is a fixed decode
     // and one role lookup, including exact root-slot vocabularies on x64 and
-    // aarch64 and protected-memory encryption comparison. Compare the
+    // aarch64, protected-memory encryption comparison and aarch64 optional
+    // control-flow-machine evidence. Compare the
     // per-entry cost of a small and a large mixed leaf/branch batch; a
     // per-entry cost that grew with history would show here.
     let addressing = try XCTUnwrap(
@@ -3100,7 +3138,8 @@ final class PageTableEntryValidationTests: XCTestCase {
       protectedMemoryEncryption: .amdEncrypted, dirtyTracking: true)
     let encryptionBit = UInt64(1) << 46
     let aarch64Format = ProtectedPageTableFormat.aarch64(
-      lpa2: false, permissionIndirection: false, addressing: .architecturalMaximum)
+      lpa2: false, permissionIndirection: true, guardedControlStack: true,
+      addressing: .architecturalMaximum)
     func perEntry(_ count: Int) -> Double {
       var best = UInt64.max
       for _ in 0..<5 {
@@ -3116,9 +3155,14 @@ final class PageTableEntryValidationTests: XCTestCase {
           if aarch64 {
             architecture = .aarch64
             activeFormat = aarch64Format
-            word = branch
-              ? arm(address: address, table: true)
-              : arm(address: address, userAccess: true, readOnly: true)
+            if branch {
+              word = arm(address: address, table: true)
+            } else if index & 64 != 0 {
+              word = armGCS(address: address, user: true)
+            } else {
+              word = arm(address: address, userAccess: true, readOnly: true)
+                | (UInt64(1) << 51)
+            }
           } else {
             architecture = .x64
             activeFormat = format

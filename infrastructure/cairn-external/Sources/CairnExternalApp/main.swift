@@ -951,43 +951,8 @@ func login(_ arguments: Cli.Args) async throws {
     let server = arguments.get(0) ?? ClientConfig.load().server
     return try await BrowserLogin.login(server: server, alight: arguments.has("alight"))
   }
-  var server = try arg(arguments, 0, "server")
-  while server.hasSuffix("/") {
-    server.removeLast()
-  }
-  var config = ClientConfig(server: server, token: try arg(arguments, 1, "token"))
-  let api = try ClientApi(config: config)
-  do {
-    // Authentication is what login is checking, so ask the constant-time
-    // account route rather than the repository index: a large or briefly
-    // unhealthy VCS tree must never make a perfectly valid credential look
-    // unusable or turn every fleet login into a repository-listing read.
-    _ = try await api.getApi("/me")
-  } catch let failure as ClientError {
-    // Only a refusal says anything about the token. Anything else — the
-    // server down, its own dependencies failing (a 500), the network —
-    // means the token could not be checked at all, and blaming it sends
-    // the caller into re-login and config-rewrite churn that fixes nothing.
-    guard failure.httpStatus == 401 || failure.httpStatus == 403 else {
-      throw ClientError("the server could not be asked to check the token (it may be fine)", underlying: failure)
-    }
-    throw ClientError("the server refused the token")
-  } catch {
-    throw ClientError("the server could not be asked to check the token (it may be fine)", underlying: error)
-  }
-  // A Cairn session or CLI credential expires and its age is unknown to the
-  // file format when typed by hand. Exchange it for a fresh CLI credential
-  // whose expiry is known exactly. Alight keys and delegation tokens are
-  // externally managed and cannot be exchanged this way; when the exchange
-  // is unavailable, the valid token is still saved and the daemon retries
-  // the rotation before use.
-  if !config.token.hasPrefix("alk_"), !config.token.hasPrefix("adt1."),
-    let issued = try? await api.issueCliToken()
-  {
-    config.token = issued.token
-    config.tokenExpiresAt = issued.expiresAt
-  }
-  try config.save()
+  let config = try await TokenLogin.signIn(
+    server: try arg(arguments, 0, "server"), token: try arg(arguments, 1, "token"))
   print("signed in to \(config.server)")
 }
 

@@ -59,9 +59,20 @@ actor ServerHealthMonitor {
   private let firstProbePause: Duration = .milliseconds(250)
   private let longestProbePause: Duration = .seconds(5)
 
+  /// The generation of the server group currently configured. Request and
+  /// probe evidence carries it, so a round-trip that was already in flight
+  /// when a login moved the client cannot answer health questions about the
+  /// group it never talked to.
+  func currentServerGroup() -> UInt64 {
+    serverGroupGeneration
+  }
+
   /// A real request reached the server application (even if the application
-  /// refused that request). This is stronger evidence than a probe.
-  func noteRequestAnswered() {
+  /// refused that request). This is stronger evidence than a probe. Evidence
+  /// whose group generation is no longer current belongs to the group just
+  /// left and is discarded.
+  func noteRequestAnswered(serverGroup: UInt64) {
+    guard serverGroup == serverGroupGeneration else { return }
     evidenceGeneration += 1
     state = .online
     resumeEvidenceWaiters(recovered: true)
@@ -69,19 +80,27 @@ actor ServerHealthMonitor {
 
   /// Every server a request was allowed to try failed in transport or
   /// behind an unavailable gateway. One member's failure is never offline
-  /// evidence for the group while another member may still answer.
-  func noteRequestGroupUnreachable() {
+  /// evidence for the group while another member may still answer, and a
+  /// failure from the group just left is no evidence about its replacement.
+  func noteRequestGroupUnreachable(serverGroup: UInt64) {
+    guard serverGroup == serverGroupGeneration else { return }
     evidenceGeneration += 1
     state = .offline
   }
 
-  /// The followed configuration now names another server group. Evidence
-  /// gathered from the old group says nothing about the new one; sleepers
-  /// retry at once because their next request is the first evidence there,
-  /// but the answer is not recovery and must not be spread as a herd wave.
-  func noteServerGroupChanged() {
+  /// The followed configuration now names another server group, identified
+  /// by the client-side generation snapped together with that group's roots.
+  /// Evidence gathered from the old group says nothing about the new one;
+  /// sleepers retry at once because their next request is the first evidence
+  /// there, but the answer is not recovery and must not be spread as a herd
+  /// wave.
+  func noteServerGroupChanged(to generation: UInt64) {
+    // Client generations are monotonic, but publication of two quick logins
+    // can cross between actors. The older boundary must never regress the
+    // monitor after the newer one has landed.
+    guard generation > serverGroupGeneration else { return }
     evidenceGeneration += 1
-    serverGroupGeneration += 1
+    serverGroupGeneration = generation
     state = .unknown
     resumeEvidenceWaiters(recovered: false)
   }
@@ -89,12 +108,11 @@ actor ServerHealthMonitor {
   /// Runs one explicit health check and records only current evidence. A
   /// negative answer that was already in flight when a real request answered
   /// is stale and must not overwrite that newer positive evidence.
-  func check(probe: @Sendable () async -> Bool) async -> Bool {
+  func check(probe: @Sendable () async -> (healthy: Bool, serverGroup: UInt64)) async -> Bool {
     let started = evidenceGeneration
-    let serverGroup = serverGroupGeneration
-    let healthy = await probe()
-    recordProbe(healthy: healthy, started: started, serverGroup: serverGroup)
-    return healthy
+    let answer = await probe()
+    _ = recordProbe(healthy: answer.healthy, started: started, serverGroup: answer.serverGroup)
+    return answer.healthy
   }
 
   /// Waits up to `pause` for positive recovery evidence, running or joining
@@ -107,7 +125,7 @@ actor ServerHealthMonitor {
   /// the ultimate health check.
   func waitForRecovery(
     for pause: Duration,
-    probe: @escaping @Sendable () async -> Bool
+    probe: @escaping @Sendable () async -> (healthy: Bool, serverGroup: UInt64)
   ) async throws -> Bool {
     guard pause > .zero, state != .online else { return state == .online }
     waiters += 1
@@ -172,7 +190,9 @@ actor ServerHealthMonitor {
     }
   }
 
-  private func ensureProbing(_ probe: @escaping @Sendable () async -> Bool) {
+  private func ensureProbing(
+    _ probe: @escaping @Sendable () async -> (healthy: Bool, serverGroup: UInt64)
+  ) {
     guard !probing else { return }
     probing = true
     Task {
@@ -183,14 +203,14 @@ actor ServerHealthMonitor {
   /// Probes while any retry waiter remains, backing off between probes. The
   /// loop never writes a persistent verdict anywhere: its only purpose is to
   /// discover positive evidence early enough to shorten a backoff pause.
-  private func runProbes(probe: @Sendable () async -> Bool) async {
+  private func runProbes(probe: @Sendable () async -> (healthy: Bool, serverGroup: UInt64)) async {
     var pause = firstProbePause
     while waiters > 0 {
       let started = evidenceGeneration
-      let serverGroup = serverGroupGeneration
-      let healthy = await probe()
-      recordProbe(healthy: healthy, started: started, serverGroup: serverGroup)
-      if healthy { break }
+      let answer = await probe()
+      let recovered = recordProbe(
+        healthy: answer.healthy, started: started, serverGroup: answer.serverGroup)
+      if recovered { break }
       // Every client process keeps its own monitor, so one fleet outage
       // otherwise wakes every process's probe loop on the same exponential
       // schedule. Spread each pause around its nominal length while keeping
@@ -215,8 +235,12 @@ actor ServerHealthMonitor {
     probing = false
   }
 
-  private func recordProbe(healthy: Bool, started: UInt64, serverGroup: UInt64) {
-    guard serverGroup == serverGroupGeneration else { return }
+  /// Records one probe answer, answering whether it is current positive
+  /// evidence. A positive answer from a group just left is true of that old
+  /// server but is not recovery here, so probing for current waiters must
+  /// continue rather than stop on it.
+  private func recordProbe(healthy: Bool, started: UInt64, serverGroup: UInt64) -> Bool {
+    guard serverGroup == serverGroupGeneration else { return false }
     if healthy {
       // Positive evidence wins even over a request failure that raced it:
       // the server is reachable again, and the real request retried now is
@@ -224,10 +248,13 @@ actor ServerHealthMonitor {
       evidenceGeneration += 1
       state = .online
       resumeEvidenceWaiters(recovered: true)
-    } else if started == evidenceGeneration {
+      return true
+    }
+    if started == evidenceGeneration {
       // Nothing succeeded while this probe was in flight, so its negative
       // answer is current. It still only shapes backoff; it is not a gate.
       state = .offline
     }
+    return false
   }
 }

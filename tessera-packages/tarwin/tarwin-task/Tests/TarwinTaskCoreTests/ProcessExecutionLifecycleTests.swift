@@ -150,6 +150,83 @@ private func start(
   return false
 }
 
+@Test func directThreadKillIsAcceptedOnceForStartedLiveThread() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      #expect(lifecycle.requestDirectThreadKill(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs) == .badState)
+      #expect(lifecycle.activeThreadCount == 1)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.phase == .suspended)
+
+      #expect(start(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.requestDirectThreadKill(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs) == .stopRequested)
+      #expect(lifecycle.requestDirectThreadKill(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs) == .badState)
+      #expect(lifecycle.activeThreadCount == 1)
+      #expect(lifecycle.completeThreadStop(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs)
+        == .ended(processEmpty: true, termination: ProcessTerminationEffects(
+          reason: .lastThreadExited, exitCode: 0, resources: lifecycleResources())))
+    }
+  }
+
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      guard case .admitted(let second) = lifecycle.admitThread(
+        id: 2, contract: lifecycleThread(id: 2), runtime: lifecycleRuntime(id: 2), jobs: &jobs)
+      else {
+        Issue.record("second-thread admission failed")
+        return
+      }
+      #expect(start(&lifecycle, lifecycle.mainThread))
+      #expect(start(&lifecycle, second))
+      #expect(lifecycle.requestDirectThreadKill(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs) == .stopRequested)
+      #expect(lifecycle.completeThreadStop(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs)
+        == .ended(processEmpty: false, termination: nil))
+      #expect(lifecycle.requestDirectThreadKill(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs) == .badState)
+      #expect(lifecycle.activeThreadCount == 1)
+      #expect(lifecycle.isTerminated == false)
+    }
+  }
+
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      #expect(start(&lifecycle, lifecycle.mainThread))
+      guard case .claimed = lifecycle.terminate(
+        .killedWithManage, terminationCode: 0,
+        authorizedWithManage: true, resources: lifecycleResources(), jobs: &jobs)
+      else {
+        Issue.record("process termination was not accepted")
+        return
+      }
+      #expect(lifecycle.requestDirectThreadKill(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs) == .badState)
+      #expect(lifecycle.activeThreadCount == 1)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.phase == .stopping)
+    }
+  }
+
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      #expect(start(&lifecycle, lifecycle.mainThread))
+      let outcome = lifecycle.requestDirectThreadKill(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs
+      ) { _ in true }
+      guard case .stoppedAtSafePoint(let processEmpty, let termination) = outcome else {
+        Issue.record("direct kill did not use exact safe-point evidence")
+        return
+      }
+      #expect(processEmpty)
+      #expect(termination?.reason == .lastThreadExited)
+      #expect(lifecycle.activeThreadCount == 0)
+    }
+  }
+}
+
 @Test func threadMembershipAndLastExitClaimTerminationAtomically() throws {
   try withLifecycle(capacity: 3) { lifecycle in
     withJobs(maximumThreads: 2) { jobs in

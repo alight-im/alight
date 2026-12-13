@@ -260,16 +260,18 @@ public struct Rv64PageTableAddressing: Equatable, Sendable {
 /// moves output-address and shareability bits, x64 LA57 changes the number of
 /// walk levels, and rv64 Sv57 adds one walk level. Optional encodings are
 /// likewise evidence: x64 1 GiB leaves exist only where the processor has
-/// them, aarch64 leaf bits [62:60] are a POIndex only with FEAT_S1POE, and
-/// rv64 PTE bits 60:59 are nonzero-reserved unless the machine has
-/// Svrsw60t59b.
+/// them, aarch64 leaf bits [62:60] are a POIndex only with FEAT_S1POE,
+/// aarch64 guarded-control-stack permission indices exist only with
+/// machine-wide FEAT_GCS evidence, and rv64 PTE bits 60:59 are
+/// nonzero-reserved unless the machine has Svrsw60t59b.
 ///
 /// The constructors fix every fact for their architecture. Callers that do
 /// not pass a format receive the unconditional base profile: aarch64 48-bit
-/// descriptors with direct permissions and only 32-bit physical output
-/// addressing, x64 four-level paging without 1 GiB leaves and with only
-/// 32-bit unencrypted physical addressing, and Sv48
-/// without extended software bits and with only 32-bit physical addressing.
+/// descriptors with direct permissions, no guarded-control-stack mechanism
+/// and only 32-bit physical output addressing, x64 four-level paging without
+/// 1 GiB leaves and with only 32-bit unencrypted physical addressing, and
+/// Sv48 without extended software bits and with only 32-bit physical
+/// addressing.
 /// Omitting evidence therefore fails closed for a format or feature that has
 /// not been proved, never open.
 public struct ProtectedPageTableFormat: Equatable, Sendable {
@@ -281,6 +283,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   let aarch64TableAccessFlag: Bool
   let aarch64TaggedMemory: Bool
   let aarch64DirtyTracking: Bool
+  let aarch64GuardedControlStack: Bool
   let aarch64ProtectedOverlayIndex: UInt8
   let aarch64Addressing: Aarch64PageTableAddressing
   let x64LA57: Bool
@@ -303,6 +306,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     aarch64UserPermissionOverlay: Bool = false,
     aarch64TableAccessFlag: Bool = false, aarch64TaggedMemory: Bool = false,
     aarch64DirtyTracking: Bool = false,
+    aarch64GuardedControlStack: Bool = false,
     aarch64ProtectedOverlayIndex: UInt8 = 0,
     aarch64Addressing: Aarch64PageTableAddressing = .minimum,
     x64LA57: Bool = false, x64Page1GiB: Bool = false,
@@ -322,6 +326,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     self.aarch64TableAccessFlag = aarch64TableAccessFlag
     self.aarch64TaggedMemory = aarch64TaggedMemory
     self.aarch64DirtyTracking = aarch64DirtyTracking
+    self.aarch64GuardedControlStack = aarch64GuardedControlStack
     self.aarch64ProtectedOverlayIndex = aarch64ProtectedOverlayIndex
     self.aarch64Addressing = aarch64Addressing
     self.x64LA57 = x64LA57
@@ -359,7 +364,11 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// policy carries DBM; guest RAM and device-policy memory remain outside
   /// that lifecycle. Under permission indirection DBM is part of the
   /// architectural permission index instead, so this evidence applies only to
-  /// the direct layout.
+  /// the direct layout. `guardedControlStack` is machine-wide FEAT_GCS
+  /// evidence; Tarwin activates that mechanism exactly when the machine has
+  /// it. Without the evidence the permission-indirection user and kernel
+  /// control-flow indices are foreign encodings, because no Tarwin
+  /// constructor publishes mutable return state the machine cannot enforce.
   /// `protectedOverlayIndex` is exact composition evidence for the nonzero
   /// kernel-half POIndex whose closed/open write state protects protected
   /// records and page-table memory. Zero is ordinary memory's index, not a
@@ -372,6 +381,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     lpa2: Bool, permissionIndirection: Bool, hardwareTableAccessFlag: Bool = false,
     kernelPermissionOverlay: Bool = false, userPermissionOverlay: Bool = false,
     taggedMemory: Bool = false, dirtyTracking: Bool = false,
+    guardedControlStack: Bool = false,
     protectedOverlayIndex: UInt8 = 0,
     addressing: Aarch64PageTableAddressing = .minimum
   ) -> Self {
@@ -383,6 +393,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
       aarch64TableAccessFlag: hardwareTableAccessFlag,
       aarch64TaggedMemory: taggedMemory,
       aarch64DirtyTracking: dirtyTracking,
+      aarch64GuardedControlStack: guardedControlStack,
       aarch64ProtectedOverlayIndex: protectedOverlayIndex,
       aarch64Addressing: addressing)
   }
@@ -452,7 +463,9 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
       rv64DirtyTracking: dirtyTracking, rv64Addressing: addressing)
   }
 
-  static func base(for architecture: CpuArchitecture) -> Self {
+  /// The unconditional fail-closed profile used when no machine format
+  /// evidence is supplied for an architecture.
+  public static func base(for architecture: CpuArchitecture) -> Self {
     switch architecture {
     case .aarch64: return .aarch64(lpa2: false, permissionIndirection: false)
     case .x64: return .x64(la57: false, page1GiB: false)
@@ -462,6 +475,20 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
 
   func matches(_ architecture: CpuArchitecture) -> Bool {
     self.architecture == architecture
+  }
+
+  /// Whether the format's optional control-flow-machine evidence is exactly
+  /// the machine-wide processor evidence. Only aarch64 carries such an
+  /// optional translation input: FEAT_GCS is machine-wide exactly when every
+  /// core has it, and Tarwin activates the mechanism exactly on that machine.
+  /// x64 CET and rv64 Zicfiss are mandatory admission features, so those
+  /// formats have no independent optional input to compare and the relation
+  /// is vacuously true.
+  public func guardedControlStackEvidenceMatches(
+    machineWideFeatures: CpuFeatures
+  ) -> Bool {
+    guard architecture == .aarch64 else { return true }
+    return aarch64GuardedControlStack == machineWideFeatures.contains(.gcs)
   }
 }
 
@@ -776,6 +803,12 @@ private func decodeAArch64(
     default:
       return nil
     }
+    // FEAT_GCS is optional hardware. The guarded permission layout can be
+    // active without it for ordinary memory, but then neither control-flow
+    // index has a producer: a word claiming mutable return-state authority
+    // would describe a mechanism the machine does not enforce. This is
+    // machine evidence in the format, not a backing-role policy choice.
+    guard !controlFlowWritable || format.aarch64GuardedControlStack else { return nil }
     // AP[2] is outside the architectural permission index under FEAT_S1PIE,
     // but it is not noise in a protected write. Tarwin's constructors and the
     // dirty-sealing edit preserve the direct-layout read-only marker as exact
@@ -1316,7 +1349,9 @@ public func decodePageTableEntry(
 /// authority for the backing-page role even though ordinary stores cannot use
 /// the mapping. Such control-flow memory also has an exact owner: user control
 /// stacks only ordinary anonymous backing and kernel control stacks only
-/// kernel-data backing. AArch64 tagged normal memory likewise has exact
+/// kernel-data backing. AArch64 control-flow permission indices additionally
+/// require exact machine-wide FEAT_GCS evidence. AArch64 tagged normal memory
+/// likewise has exact
 /// backing ownership: user translations carry the tagged-memory contract of
 /// ordinary anonymous backing, while kernel translations carry it for kernel
 /// data only. Supervisor device memory on x64 and rv64 is also bound to the

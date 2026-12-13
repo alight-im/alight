@@ -240,6 +240,32 @@ public struct ClientConfig: Codable, Sendable, Equatable {
     try writeUnlocked(homeDirectory: homeDirectory)
   }
 
+  /// How long one credential mint waits for another. Unlike a config write,
+  /// the critical section can include one network exchange, so the wait is
+  /// longer than that exchange rather than the small file-write bound. Waiting
+  /// clients are the storm being prevented; they must not give up halfway
+  /// through a slow-but-live mint and mint replacements of their own.
+  static let cliCredentialMintLockWait: TimeInterval = 60
+
+  /// Runs `operation` with the machine-wide CLI credential minting lock
+  /// held. Unlike the config lock, this one may span the credential
+  /// request: whether a login is exchanging a session or the daemon is
+  /// rotating before expiry, only one client on the machine may be minting
+  /// that replacement at a time. It is the same lock file the rotation path
+  /// tries, so either kind of mint excludes the other; config writes remain
+  /// independent and can never be stalled behind the network request.
+  package static func withCliCredentialMintLock<T>(
+    homeDirectory: URL = ClientConfig.home(),
+    operation: () async throws -> T
+  ) async throws -> T {
+    guard let lock = try ConfigFileLock.acquire(
+      homeDirectory: homeDirectory, blocking: true,
+      file: "config.json.refresh.lock", maximumWait: cliCredentialMintLockWait)
+    else { throw ClientError("could not lock CLI credential minting") }
+    defer { lock.unlock() }
+    return try await operation()
+  }
+
   /// Writes this config when the caller already holds the config lock.
   ///
   /// The write is a merge into the object already on disk, not a bare encode
@@ -349,11 +375,13 @@ public struct ClientConfig: Codable, Sendable, Equatable {
 /// making every request wait behind a login or refresh would turn one stuck
 /// writer into a machine-wide outage.
 final class ConfigFileLock: @unchecked Sendable {
-  /// The longest a writer may wait for another writer. Every critical
-  /// section below is a small file read, rename and fsync and never spans a
-  /// network request, so a lock still held after this long means the holder
+  /// The longest a writer may wait for another writer by default. Config
+  /// critical sections are a small file read, rename and fsync and never span
+  /// a network request, so a lock still held after this long means the holder
   /// is wedged or stopped; failing the new write with a clear error is then
-  /// the only safe answer, since stealing a flock would race its write.
+  /// the only safe answer, since stealing a flock would race its write. The
+  /// one network-sized critical section (credential minting) passes its own
+  /// bounded wait instead of stretching this file-write bound.
   static let maximumLockWait: TimeInterval = 10
   private static let lockPollInterval: TimeInterval = 0.01
 

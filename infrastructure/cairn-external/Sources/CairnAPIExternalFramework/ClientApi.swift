@@ -152,6 +152,10 @@ public actor ClientApi {
   public private(set) var server: String
   /// The server that answered last — Rust's `AtomicUsize`.
   private var current = 0
+  /// Incremented in the same actor-critical section that replaces `roots`,
+  /// so an in-flight request carries the exact generation its evidence
+  /// belongs to even when another login crosses before its answer arrives.
+  private var serverGroupVersion: UInt64 = 0
   private var token: String
   private var tokenExpiresAt: TimeInterval?
   private let transport: any ClientTransport
@@ -321,10 +325,11 @@ public actor ClientApi {
       // Offline or online evidence gathered from the group just left says
       // nothing about this one. In particular a recovered old server must
       // not shortcut the first backoff on the new one, nor an old outage
-      // keep probing the wrong address. The local settings are all in
-      // place before this suspension, so a request entering while it is
-      // awaited never sees half of the login.
-      await health.noteServerGroupChanged()
+      // keep probing the wrong address. The generation advances in the same
+      // actor-critical section as the roots it names; the suspension only
+      // publishes that boundary to the health monitor.
+      serverGroupVersion += 1
+      await health.noteServerGroupChanged(to: serverGroupVersion)
     }
   }
 
@@ -390,9 +395,12 @@ public actor ClientApi {
     var rotatingFileToken: String?
     refreshingCliToken = true
     defer { refreshingCliToken = false }
-    // One machine-wide refresh may be in flight. This separate lock may
-    // span the network request because logins and config writes never take
-    // it; a stalled server therefore cannot stall a person logging in.
+    // One machine-wide credential mint may be in flight. This separate lock
+    // may span the network request because ordinary config writes never take
+    // it; a stalled server therefore cannot stall a settings edit. Manual
+    // token login takes the same lock only around its adoption-or-exchange
+    // decision: it may wait behind a slow live mint, but must never answer
+    // that wait by minting an independent credential of its own.
     // Config-lock critical sections below still never span the network. It is
     // held into the failure epilogue as well: the machine-wide backoff is
     // written before another process may become the next minter.
@@ -651,6 +659,23 @@ public actor ClientApi {
     return Int64(delay) ?? Int64.max
   }
 
+  /// Positive transport evidence, published only while the group that
+  /// produced it is still the group this client is configured with. The
+  /// monitor keeps its own generation check as well; this actor-local check
+  /// is the authoritative boundary because it is made beside the roots that
+  /// generated the evidence, with no cross-actor ordering window.
+  private func noteRequestAnswered(serverGroup: UInt64) async {
+    guard serverGroup == serverGroupVersion else { return }
+    await health.noteRequestAnswered(serverGroup: serverGroup)
+  }
+
+  /// Negative transport evidence, bounded to its server group in the same
+  /// way as positive evidence.
+  private func noteRequestGroupUnreachable(serverGroup: UInt64) async {
+    guard serverGroup == serverGroupVersion else { return }
+    await health.noteRequestGroupUnreachable(serverGroup: serverGroup)
+  }
+
   /// Sends a request to the servers in turn until one answers with
   /// something other than "unavailable" — Rust `Api::send`. A write moves
   /// to the next server only when the failure proves it never arrived:
@@ -662,15 +687,25 @@ public actor ClientApi {
   ) async throws -> (Data, HTTPURLResponse) {
     await followConfig()
     await refreshFollowedCliTokenIfNeeded()
+    // The actor is re-entered while the network request is in flight, and a
+    // concurrent request may follow a login to another server group. Snapshot
+    // the group membership, its credential and the health generation this
+    // attempt is evidence about. Otherwise failover after a login could index
+    // a replaced `roots` array, send the replacement login's token to the
+    // group just left, or let the old group's late answer mark its
+    // replacement online.
+    let attemptedRoots = roots
+    let attemptedToken = token
+    let evidenceServerGroup = serverGroupVersion
     let start = current
     var lastError: Error? = nil
     var groupAnswered = false
     var groupUnreachable = false
-    for offset in 0..<roots.count {
-      let index = (start + offset) % roots.count
-      var request = try makeRequest(roots[index])
+    for offset in 0..<attemptedRoots.count {
+      let index = (start + offset) % attemptedRoots.count
+      var request = try makeRequest(attemptedRoots[index])
       request.timeoutInterval = ordinaryRequestTimeout
-      request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+      request.setValue("Bearer \(attemptedToken)", forHTTPHeaderField: "Authorization")
       // The server refuses clients older than it serves, saying to update.
       request.setValue(String(CairnClientRelease.current), forHTTPHeaderField: CairnClientRelease.header)
       // Packs and archives come back as LZFSE, which every platform
@@ -682,26 +717,28 @@ public actor ClientApi {
           // The load shedder is part of the server application and answers
           // before routing. Busy is not offline.
           groupAnswered = true
-          await health.noteRequestAnswered()
+          await noteRequestAnswered(serverGroup: evidenceServerGroup)
         } else if [502, 503, 504].contains(reply.1.statusCode) {
           groupUnreachable = true
         } else {
           // Any other HTTP answer proves that the server application was
           // reached, even when it refuses this particular request.
           groupAnswered = true
-          await health.noteRequestAnswered()
+          await noteRequestAnswered(serverGroup: evidenceServerGroup)
         }
-        if offset + 1 < roots.count,
+        if offset + 1 < attemptedRoots.count,
           (idempotent && [502, 503, 504].contains(reply.1.statusCode))
             || Self.loadShedRetryAfter(reply.1) != nil
         {
-          lastError = ClientError("\(roots[index]) is unavailable")
+          lastError = ClientError("\(attemptedRoots[index]) is unavailable")
           continue
         }
-        if offset + 1 == roots.count, groupUnreachable, !groupAnswered {
-          await health.noteRequestGroupUnreachable()
+        if offset + 1 == attemptedRoots.count, groupUnreachable, !groupAnswered {
+          await noteRequestGroupUnreachable(serverGroup: evidenceServerGroup)
         }
-        current = index
+        if roots == attemptedRoots {
+          current = index
+        }
         return reply
       } catch let error as URLError {
         // Cancellation and client-side URL mistakes are not evidence about
@@ -715,8 +752,8 @@ public actor ClientApi {
           // A write whose fate is uncertain may not ask the other members,
           // so their reachability stays unknown; with only one member the
           // failure already is the group's answer.
-          if roots.count == 1, groupUnreachable {
-            await health.noteRequestGroupUnreachable()
+          if attemptedRoots.count == 1, groupUnreachable {
+            await noteRequestGroupUnreachable(serverGroup: evidenceServerGroup)
           }
           throw error
         }
@@ -731,7 +768,7 @@ public actor ClientApi {
     // over says nothing by itself; only when every server the request was
     // allowed to try has failed without any answer is the group offline.
     if groupUnreachable, !groupAnswered {
-      await health.noteRequestGroupUnreachable()
+      await noteRequestGroupUnreachable(serverGroup: evidenceServerGroup)
     }
     throw lastError ?? ClientError("no server answered")
   }
@@ -742,29 +779,40 @@ public actor ClientApi {
   /// is feeding. Any server whose health route answers `ok` makes the group
   /// reachable; a request that needs a route that is still down will discover
   /// that authoritative fact when it is retried.
-  private func probeServersOnce() async -> Bool {
+  private func probeServersOnce() async -> (healthy: Bool, serverGroup: UInt64) {
     await followConfig()
-    guard !roots.isEmpty else { return false }
+    let probedRoots = roots
+    let probedToken = token
+    let evidenceServerGroup = serverGroupVersion
+    guard !probedRoots.isEmpty else { return (false, evidenceServerGroup) }
     let start = current
-    for offset in 0..<roots.count {
-      let index = (start + offset) % roots.count
+    for offset in 0..<probedRoots.count {
+      let index = (start + offset) % probedRoots.count
       do {
-        var request = URLRequest(url: try endpoint(roots[index], "/health"))
+        var request = URLRequest(url: try endpoint(probedRoots[index], "/health"))
         request.httpMethod = "GET"
         request.timeoutInterval = transientRetry.probeTimeoutInterval
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(probedToken)", forHTTPHeaderField: "Authorization")
         request.setValue(String(CairnClientRelease.current), forHTTPHeaderField: CairnClientRelease.header)
         let (body, response) = try await transport.data(for: request)
         guard response.statusCode == 200 else { continue }
         let answer = try? JSONDecoder().decode(JSONValue.self, from: body)
         if answer?["ok"]?.boolean == true {
-          return true
+          // The healthy member answers the retried request first as well.
+          // Without this, recovery detection can know the second member is
+          // healthy while every real retry still pays the first member's
+          // blackhole timeout before failover reaches it. A login replacing
+          // the roots while the probe was in flight keeps its own ordering.
+          if roots == probedRoots {
+            current = index
+          }
+          return (true, evidenceServerGroup)
         }
       } catch {
         continue
       }
     }
-    return false
+    return (false, evidenceServerGroup)
   }
 
   /// Non-2xx becomes a `ClientError` carrying the server's

@@ -347,6 +347,107 @@ final class MachineSecurityBootTests: XCTestCase {
     }
   }
 
+  /// Aarch64 GCS is optional machine evidence, not a format preference. The
+  /// immutable translation format must agree with the intersection of every
+  /// hardening CPU's feature inventory in both directions.
+  func testAarch64GuardedControlStackFormatEvidenceMustMatchMachineWideFeatures() throws {
+    let gcsFeatures = machineBootArmFeatures.union(CpuFeatures.gcs)
+    let gcsHardening = CpuHardeningState(
+      features: gcsFeatures,
+      active: requiredKernelHardening(.aarch64, features: gcsFeatures)!)
+    let gcsFormat = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: true, guardedControlStack: true)
+    let formatWithoutGCS = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: true)
+
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort()
+      guard
+        let boot = admitMachineSecurityBoot(
+          hardening: [gcsHardening], backing: backing, port: port,
+          pageTableFormat: gcsFormat)
+      else { return XCTFail("matching machine-wide GCS evidence was refused") }
+      XCTAssertEqual(boot.protectedData.pageTableFormat, gcsFormat)
+      let bootRefused = machineBootWasRefused(consume boot)
+      XCTAssertFalse(bootRefused)
+      backing.deinitializeControlMemory()
+    }
+
+    do {
+      // The format may not claim a control-flow mechanism absent from even
+      // the one CPU in the machine inventory.
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort()
+      XCTAssertTrue(
+        machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port, pageTableFormat: gcsFormat)))
+      XCTAssertTrue(backing.untouched)
+    }
+
+    do {
+      // Omitting the encoding is equally inconsistent on a machine whose
+      // whole inventory has FEAT_GCS: section 25.2 makes the mechanism
+      // mandatory there, and a format without it could never publish the
+      // required control-stack translations.
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort()
+      XCTAssertTrue(
+        machineBootWasRefused(
+          admitMachineSecurityBoot(
+            hardening: [gcsHardening], backing: backing, port: port,
+            pageTableFormat: formatWithoutGCS)))
+      XCTAssertTrue(backing.untouched)
+    }
+
+    do {
+      // Omitting the format is not outside this relation: it selects the
+      // base profile's false control-flow evidence, which is still a mismatch
+      // on a machine whose CPUs all have FEAT_GCS.
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort()
+      XCTAssertTrue(
+        machineBootWasRefused(
+          admitMachineSecurityBoot(
+            hardening: [gcsHardening], backing: backing, port: port)))
+      XCTAssertTrue(backing.untouched)
+    }
+
+    do {
+      // Presence is the section 5.1 intersection. One core without FEAT_GCS
+      // makes the machine a no-GCS machine even when another core has it.
+      let backing = MachineSecurityBootBacking(cpus: 2)
+      let port = machineBootPort(cpus: 2)
+      let speculationState = machineBootSpeculation()[0]
+      XCTAssertTrue(
+        machineBootWasRefused(
+          admitMachineSecurityBoot(
+            hardening: [gcsHardening, machineBootReadyHardening()],
+            speculation: [speculationState, speculationState],
+            backing: backing, port: port, pageTableFormat: gcsFormat)))
+      XCTAssertTrue(backing.untouched)
+    }
+
+    do {
+      // The same heterogeneous inventory is a valid no-GCS machine when the
+      // format agrees with that intersection rather than over-refusing the
+      // ordinary guarded-layout translations.
+      let backing = MachineSecurityBootBacking(cpus: 2)
+      let port = machineBootPort(cpus: 2)
+      let speculationState = machineBootSpeculation()[0]
+      guard
+        let boot = admitMachineSecurityBoot(
+          hardening: [gcsHardening, machineBootReadyHardening()],
+          speculation: [speculationState, speculationState],
+          backing: backing, port: port, pageTableFormat: formatWithoutGCS)
+      else { return XCTFail("matching heterogeneous no-GCS evidence was refused") }
+      let bootRefused = machineBootWasRefused(consume boot)
+      XCTAssertFalse(bootRefused)
+      backing.deinitializeControlMemory()
+    }
+  }
+
   /// A keyed machine's exact-once activation evidence is constructed in the
   /// same write-boundary as the rest of boot security.
   func testProtectionKeyAdmissionJoinsMachineBoot() throws {

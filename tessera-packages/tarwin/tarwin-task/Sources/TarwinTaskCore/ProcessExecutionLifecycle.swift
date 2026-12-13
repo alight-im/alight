@@ -254,6 +254,27 @@ public enum ProcessExecutionStopRequestOutcome: Equatable, Sendable {
   case inconsistentRealtimeAccounting
 }
 
+/// Result of the public `Thread.kill` operation. Unlike the lower-level stop
+/// request used by process termination, direct kill is accepted exactly once
+/// and only for a started generation: a created-not-started, already-stopping,
+/// ended or process-exiting member is bad state and is not mutated. A running
+/// generation either owes one machine safe point or, when architecture/freeze
+/// evidence already proves that boundary, ends inside the request.
+public enum ProcessExecutionDirectKillOutcome: Equatable, Sendable {
+  case stopRequested
+  case stoppedAtSafePoint(processEmpty: Bool, termination: ProcessTerminationEffects?)
+  case badState
+  case invalidToken
+  /// The resource summary names another job. No direct kill is allowed to
+  /// turn that input into death accounting for the wrong job.
+  case inconsistentProcessMembership
+  case inconsistentThreadAccounting
+  /// The execution and job reservation ledgers diverged after a stop that
+  /// ended immediately at a safe point. This is machine-integrity evidence,
+  /// never user input.
+  case inconsistentRealtimeAccounting
+}
+
 /// Outcome of installing or replacing a deadline reservation through the
 /// process lifecycle. Job capacity, caller entitlement, execution state and
 /// malformed policy are distinct because they are owned and remediated by
@@ -1641,10 +1662,12 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     }
   }
 
-  /// Accept `Thread.kill` authority for one member. A running member merely
-  /// enters `stopping`; only its later safe point debits process membership.
-  /// A suspended member ends immediately and is debited here because no user
-  /// instruction or kernel boundary can still be in flight.
+  /// Accept execution-stop authority for one member. This is the lower-level
+  /// primitive used by process termination and by the narrower public
+  /// direct-kill edge after that edge has proved started-live state. A running
+  /// member merely enters `stopping`; only its later safe point debits process
+  /// membership. A suspended member ends immediately and is debited here
+  /// because no user instruction or kernel boundary can still be in flight.
   public mutating func requestThreadStop(
     _ token: ThreadExecutionToken,
     resources: ProcessResourceSummary,
@@ -1698,6 +1721,49 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       return .alreadyEnded
     case .invalidToken:
       return .invalidToken
+    }
+  }
+
+  /// Accept public `Thread.kill` authority for one exact generation. This is
+  /// deliberately narrower than `requestThreadStop`: direct kill is a user
+  /// operation accepted once for a started thread of a live process, whereas
+  /// the lower-level stop request is also the process-termination sweep
+  /// primitive and must be able to retire a never-started member. The state
+  /// validation and stop mutation happen in this one serialized lifecycle
+  /// edge, so a start, exit, process-death claim or prior kill cannot
+  /// interpose between them.
+  public mutating func requestDirectThreadKill(
+    _ token: ThreadExecutionToken,
+    resources: ProcessResourceSummary,
+    jobs: inout JobTable,
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
+  ) -> ProcessExecutionDirectKillOutcome {
+    guard resources.job == job else { return .inconsistentProcessMembership }
+    guard let snapshot = threadSnapshot(of: token) else { return .invalidToken }
+    guard !termination.isTerminated, snapshot.phase == .running else { return .badState }
+    switch requestThreadStop(
+      token,
+      resources: resources,
+      jobs: &jobs,
+      alreadyAtSafePoint: alreadyAtSafePoint)
+    {
+    case .stopRequested:
+      return .stopRequested
+    case .stoppedAtSafePoint(let processEmpty, let termination):
+      return .stoppedAtSafePoint(processEmpty: processEmpty, termination: termination)
+    case .inconsistentProcessMembership:
+      return .inconsistentProcessMembership
+    case .inconsistentThreadAccounting:
+      return .inconsistentThreadAccounting
+    case .inconsistentRealtimeAccounting:
+      return .inconsistentRealtimeAccounting
+    case .invalidToken:
+      return .invalidToken
+    case .stoppedBeforeStart(_, _), .alreadyStopping, .alreadyEnded:
+      // The exact generation was proved running above in the same serialized
+      // edge. Reaching one of these states means owner corruption or forbidden
+      // reentrant mutation, not user-visible thread state.
+      return .inconsistentThreadAccounting
     }
   }
 

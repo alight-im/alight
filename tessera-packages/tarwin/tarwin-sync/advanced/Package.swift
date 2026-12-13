@@ -2,7 +2,9 @@
 import PackageDescription
 
 // Advanced synchronization semantics of Tarwin section 15: starvation-bounded
-// sequence-lock reads, race-exact thread parking, two-phase wait-queue edge
+// sequence-lock reads and nonblocking sequence-lock writer sections whose
+// exact contention evidence publishes no odd sequence, race-exact thread
+// parking, two-phase wait-queue edge
 // handling, mutex/condition-variable composition, fixed-storage counting
 // semaphores, reusable fixed-party barriers, dynamically registered phase
 // barriers with atomic caller-sized registration and retirement batches,

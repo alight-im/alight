@@ -202,12 +202,15 @@ public enum LifecycleThreadManagementResolution {
     }
   }
 
-  /// Request a direct kill stop for the exact resident generation behind one
-  /// pinned thread object. A returned `.stopRequested` is the exact point at
-  /// which kill authority has been accepted; the architecture or scheduler
-  /// owner may then perform its machine stop outside this backing
-  /// serialization. Immediate before-start and safe-point completion outcomes
-  /// already include their exact membership and process-death accounting.
+  /// Request the lower-level execution stop primitive for the exact resident
+  /// generation behind one pinned thread object. This is the primitive used
+  /// by process termination and other execution-owner machinery: unlike the
+  /// public direct-kill operation it can retire a never-started member.
+  /// A returned `.stopRequested` is the exact point at which stop authority
+  /// has been accepted; the architecture or scheduler owner may then perform
+  /// its machine stop outside this backing serialization. Immediate
+  /// before-start and safe-point completion outcomes already include their
+  /// exact membership and process-death accounting.
   @_semantics("tarwin.context.any")
   public static func requestStop<Backing: LifecycleTaskExecutionMutationBacking>(
     backing: Backing,
@@ -222,6 +225,50 @@ public enum LifecycleThreadManagementResolution {
         resources: resources,
         jobs: &jobs,
         alreadyAtSafePoint: alreadyAtSafePoint)
+    }
+  }
+
+  /// Request public `Thread.kill` authority for the exact resident generation
+  /// behind one pinned thread object. Object identity, owner-slot association,
+  /// generation, started-thread state and live-process state are validated in
+  /// the same backing-serialized edge as the stop mutation, so no start, exit,
+  /// prior kill or process-death claim can interpose. A returned
+  /// `.stopRequested` is the sole outcome that owes machine stop delivery;
+  /// an already-at-safe-point outcome is already membership-complete.
+  @_semantics("tarwin.context.any")
+  public static func requestDirectKill<Backing: LifecycleTaskExecutionMutationBacking>(
+    backing: Backing,
+    object: UnsafePointer<ObjectHeader>,
+    resources: ProcessResourceSummary,
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
+  ) -> LifecycleThreadMutationResolution<ProcessExecutionDirectKillOutcome> {
+    unsafe withResolvedThread(backing: backing, object: object) {
+      lifecycle, jobs, token in
+      lifecycle.requestDirectThreadKill(
+        token,
+        resources: resources,
+        jobs: &jobs,
+        alreadyAtSafePoint: alreadyAtSafePoint)
+    }
+  }
+
+  /// Complete the machine safe point owed by a previously accepted kill or
+  /// process-termination stop for the exact resident generation behind one
+  /// pinned thread object. The architecture or scheduler invokes this only
+  /// after it has driven that generation to the boundary outside backing
+  /// serialization. The completion itself re-enters backing serialization so
+  /// membership debit, realtime release and process-death accounting remain
+  /// atomic with job-table mutation and association withdrawal cannot
+  /// interpose.
+  @_semantics("tarwin.context.any")
+  public static func completeStop<Backing: LifecycleTaskExecutionMutationBacking>(
+    backing: Backing,
+    object: UnsafePointer<ObjectHeader>,
+    resources: ProcessResourceSummary
+  ) -> LifecycleThreadMutationResolution<ProcessExecutionThreadEndOutcome> {
+    unsafe withResolvedThread(backing: backing, object: object) {
+      lifecycle, jobs, token in
+      lifecycle.completeThreadStop(token, resources: resources, jobs: &jobs)
     }
   }
 }

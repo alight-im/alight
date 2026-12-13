@@ -4,6 +4,8 @@ import XCTest
 
 @testable import TarwinSync
 
+private struct ScopedSeqWriteFailure: Error {}
+
 /// Seqlock payload fixture. The pair is written non-atomically inside the
 /// write section; a reader that observes inequality with a validating
 /// sequence is a torn-read failure, while any observation the sequence
@@ -118,6 +120,115 @@ final class SeqLockTests: XCTestCase {
     lock.writeEnd()
   }
 
+  /// A successful scoped try write performs the complete odd/even
+  /// publication protocol around its body and leaves the writer gate free.
+  func testScopedTryWritePublishesExactlyOneGeneration() {
+    let lock = KernelSeqLock()
+    guard let before = lock.readBegin() else { return XCTFail("initial sequence odd") }
+
+    let result: KernelSeqScopedTryWriteResult<Int> = lock.withTryWrite { 11 }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("uncontended scoped try write did not complete")
+    }
+    XCTAssertEqual(value, 11)
+    XCTAssertFalse(lock.readValidate(before))
+    guard let after = lock.readBegin() else { return XCTFail("final sequence odd") }
+    XCTAssertTrue(lock.readValidate(after))
+    XCTAssertTrue(lock.tryWriteBegin())
+    lock.writeEnd()
+  }
+
+  /// Try contention is exact non-mutation: the running writer's odd sequence
+  /// is the only publication, no ticket is stolen for the attempt and no body
+  /// runs. After the owner finishes, readers again have an even sequence.
+  func testScopedTryWriteContentionRunsNoBodyAndPublishesNothing() {
+    let lock = KernelSeqLock()
+    lock.writeBegin()
+
+    var bodyRuns = 0
+    let result: KernelSeqScopedTryWriteResult<Int> = lock.withTryWrite {
+      bodyRuns += 1
+      return 1
+    }
+    guard case .contended = consume result else {
+      return XCTFail("contended scoped try write was not exact refusal evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertFalse(lock.tryWriteBegin())
+    XCTAssertNil(lock.readBegin())
+
+    lock.writeEnd()
+    guard let after = lock.readBegin() else {
+      return XCTFail("contended try attempt disturbed the owner's generation")
+    }
+    XCTAssertTrue(lock.readValidate(after))
+  }
+
+  /// A throwing payload body cannot strand the sequence odd or the writer
+  /// gate: the scope performs the even publication and release before the
+  /// error escapes, exactly as the blocking scoped writer does.
+  func testScopedTryWriteThrowStillPublishesEvenAndReleases() {
+    let lock = KernelSeqLock()
+    guard let before = lock.readBegin() else { return XCTFail("initial sequence odd") }
+
+    do {
+      let throwing: KernelSeqScopedTryWriteResult<Int> = try lock.withTryWrite { () -> Int in
+        throw ScopedSeqWriteFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped try write returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedSeqWriteFailure)
+    }
+    XCTAssertFalse(lock.readValidate(before))
+    guard let after = lock.readBegin() else { return XCTFail("throwing scoped try write stranded odd") }
+    XCTAssertTrue(lock.readValidate(after))
+    lock.withWrite { }
+  }
+
+  /// Interrupt-safe try success keeps the architecture mask across the same
+  /// writer body as the blocking interrupt form; contention restores before
+  /// returning and runs no body.
+  func testScopedTryWriteInterruptsOrdersMaskBodyAndRestore() {
+    let lock = KernelSeqLock()
+    var events: [String] = []
+    func mask(_ token: UInt64) -> UInt64 {
+      events.append("mask")
+      return token
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: KernelSeqScopedTryWriteResult<Int> = lock.withTryWriteInterrupts(
+      mask: { mask(40) }, restore: restore
+    ) {
+      events.append("body")
+      return 6
+    }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("uncontended interrupt scoped try write did not complete")
+    }
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(events, ["mask", "body", "restore:40"])
+
+    lock.writeBegin()
+    events.removeAll()
+    let refusal: KernelSeqScopedTryWriteResult<Int> = lock.withTryWriteInterrupts(
+      mask: { mask(41) }, restore: restore
+    ) {
+      events.append("refused-body")
+      return 7
+    }
+    guard case .contended = consume refusal else {
+      return XCTFail("contended interrupt scoped try write was not exact refusal evidence")
+    }
+    XCTAssertEqual(events, ["mask", "restore:41"])
+    lock.writeEnd()
+    guard let after = lock.readBegin() else { return XCTFail("final sequence odd") }
+    XCTAssertTrue(lock.readValidate(after))
+  }
+
   /// Read snapshots need no equality operation: validation is the sequence
   /// comparison, never a payload comparison, so a non-`Equatable` copied
   /// result is a valid snapshot type.
@@ -197,6 +308,33 @@ final class SeqLockTests: XCTestCase {
         }
       }
     }
+    guard let end = lock.readBegin() else { return XCTFail("final sequence odd") }
+    XCTAssertTrue(lock.readValidate(end))
+  }
+
+  /// Uncontended scoped try turnover is the nonblocking writer hot path:
+  /// one empty-ticket admission, the odd/even publication pair and release,
+  /// with no retry loop or compensation edge. The sequence remains even for
+  /// every rotation.
+  func testScopedTryWriteUncontendedTurnoverBenchmark() {
+    var lock = KernelSeqLock()
+    var sections = 0
+    var failed = false
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for _ in 0..<1_024 {
+          let section: KernelSeqScopedTryWriteResult<Void> =
+            lockPointer.pointee.withTryWrite {}
+          guard case .completed = consume section else {
+            failed = true
+            continue
+          }
+          sections &+= 1
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
     guard let end = lock.readBegin() else { return XCTFail("final sequence odd") }
     XCTAssertTrue(lock.readValidate(end))
   }

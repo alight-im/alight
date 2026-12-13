@@ -2,7 +2,10 @@ import Dispatch
 import Synchronization
 import XCTest
 
+import TarwinSync
 @testable import TarwinSyncAdvanced
+
+private struct BoundedScopedSeqWriteFailure: Error {}
 
 final class BoundedSeqLockTests: XCTestCase {
   func testUncontendedReadUsesSequencePath() {
@@ -185,6 +188,126 @@ final class BoundedSeqLockTests: XCTestCase {
     }
     XCTAssertEqual(events, ["mask", "body", "restore:134"])
     XCTAssertEqual(lock.rawSequence(), 2)
+  }
+
+  /// A successful scoped try write performs the same complete odd/even
+  /// publication as the blocking writer while leaving the gate available for
+  /// the next admission.
+  func testScopedTryWritePublishesExactlyOneGeneration() {
+    let lock = KernelBoundedSeqLock()
+    let result: KernelSeqScopedTryWriteResult<Int> = lock.withTryWrite { 31 }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("uncontended bounded scoped try write did not complete")
+    }
+    XCTAssertEqual(value, 31)
+    XCTAssertEqual(lock.rawSequence(), 2)
+    XCTAssertTrue(lock.tryWriteBegin())
+    lock.writeEnd()
+    XCTAssertEqual(lock.rawSequence(), 4)
+  }
+
+  /// Writer contention is exact non-mutation: the attempt consumes no ticket,
+  /// adds no odd publication and runs no body beside the owner's section.
+  func testScopedTryWriteContentionRunsNoBodyAndPublishesNothing() {
+    let lock = KernelBoundedSeqLock()
+    lock.writeBegin()
+
+    var bodyRuns = 0
+    let result: KernelSeqScopedTryWriteResult<Int> = lock.withTryWrite {
+      bodyRuns += 1
+      return 1
+    }
+    guard case .contended = consume result else {
+      return XCTFail("contended bounded scoped try write was not exact refusal evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertFalse(lock.tryWriteBegin())
+    XCTAssertEqual(lock.rawSequence(), 1)
+
+    lock.writeEnd()
+    XCTAssertEqual(lock.rawSequence(), 2)
+  }
+
+  /// A bounded reader's writer-exclusion fallback holds the same ticket gate.
+  /// Nonblocking writer admission therefore refuses it exactly rather than
+  /// publishing concurrently with the terminal locked copy.
+  func testTryWriteRefusesReaderExclusionFallbackWithoutMutation() {
+    let shared = SharedPair()
+    var bodyRuns = 0
+    let result: KernelSeqScopedTryWriteResult<Int> = shared.lock.withReaderExclusion {
+      shared.lock.withTryWrite {
+        bodyRuns += 1
+        return 3
+      }
+    }
+    guard case .contended = consume result else {
+      return XCTFail("reader fallback did not refuse nonblocking writer admission")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(shared.lock.rawSequence(), 0)
+  }
+
+  /// The scoped defer edge is part of nonblocking writer ownership too: a
+  /// throwing payload body still publishes even and releases the gate before
+  /// its error escapes.
+  func testScopedTryWriteThrowStillPublishesEvenAndReleases() {
+    let lock = KernelBoundedSeqLock()
+    do {
+      let throwing: KernelSeqScopedTryWriteResult<Int> = try lock.withTryWrite { () -> Int in
+        throw BoundedScopedSeqWriteFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing bounded scoped try write returned normally")
+    } catch {
+      XCTAssertTrue(error is BoundedScopedSeqWriteFailure)
+    }
+    XCTAssertEqual(lock.rawSequence(), 2)
+    XCTAssertTrue(lock.tryWriteBegin())
+    lock.writeEnd()
+  }
+
+  /// Interrupt-safe try success keeps the architecture mask across the same
+  /// writer body as the blocking interrupt form; contention restores before
+  /// returning and runs no body.
+  func testScopedTryWriteInterruptsOrdersMaskBodyAndRestore() {
+    let lock = KernelBoundedSeqLock()
+    var events: [String] = []
+    let result: KernelSeqScopedTryWriteResult<Int> = lock.withTryWriteInterrupts(
+      mask: {
+        events.append("mask")
+        return 140
+      },
+      restore: { events.append("restore:\($0)") }
+    ) {
+      events.append("body")
+      return 6
+    }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("uncontended bounded interrupt scoped try write did not complete")
+    }
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(events, ["mask", "body", "restore:140"])
+    XCTAssertEqual(lock.rawSequence(), 2)
+
+    lock.writeBegin()
+    events.removeAll()
+    let refusal: KernelSeqScopedTryWriteResult<Int> = lock.withTryWriteInterrupts(
+      mask: {
+        events.append("mask")
+        return 141
+      },
+      restore: { events.append("restore:\($0)") }
+    ) {
+      events.append("refused-body")
+      return 7
+    }
+    guard case .contended = consume refusal else {
+      return XCTFail("contended bounded interrupt scoped try write was not exact refusal evidence")
+    }
+    XCTAssertEqual(events, ["mask", "restore:141"])
+    XCTAssertEqual(lock.rawSequence() & 1, 1)
+    lock.writeEnd()
+    XCTAssertEqual(lock.rawSequence() & 1, 0)
   }
 
   /// The interrupt-safe reader fallback masks before taking the writer gate
@@ -372,5 +495,30 @@ final class BoundedSeqLockTests: XCTestCase {
         }
       }
     }
+  }
+
+  /// Uncontended scoped try turnover is the bounded seqlock's nonblocking
+  /// writer hot path: one empty-ticket admission, the odd/even publication
+  /// pair and release, with no retry loop or fallback-reader interaction.
+  func testScopedTryWriteUncontendedTurnoverBenchmark() {
+    var lock = KernelBoundedSeqLock()
+    var sections = 0
+    var failed = false
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for _ in 0..<1_024 {
+          let section: KernelSeqScopedTryWriteResult<Void> =
+            lockPointer.pointee.withTryWrite {}
+          guard case .completed = consume section else {
+            failed = true
+            continue
+          }
+          sections &+= 1
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertEqual(lock.rawSequence() & 1, 0)
   }
 }

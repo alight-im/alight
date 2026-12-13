@@ -734,7 +734,9 @@ final class LifecycleObjectInformationPublicationTests: XCTestCase {
             XCTAssertEqual(processBytes, 96)
             var expectedProcess = [UInt8](repeating: 0, count: 96)
             expectedProcess.withUnsafeMutableBytes { raw in
-              XCTAssertEqual(ProcessInformationWire.write(lifecycle.information, into: raw), .written)
+              XCTAssertEqual(
+                ProcessInformationWire.write(lifecyclePointer.pointee.information, into: raw),
+                .written)
             }
             XCTAssertEqual(Array(primitive.memory[..<96]), expectedProcess)
 
@@ -746,7 +748,8 @@ final class LifecycleObjectInformationPublicationTests: XCTestCase {
               object: threadObject,
               request: threadRequest)
             guard case .written(let threadBytes) = threadOutcome,
-              let threadInformation = lifecycle.threadInformation(of: lifecycle.mainThread)
+              let threadInformation = lifecyclePointer.pointee.threadInformation(
+                of: lifecyclePointer.pointee.mainThread)
             else {
               XCTFail("expected thread write, got \(threadOutcome)")
               return
@@ -772,7 +775,9 @@ final class LifecycleObjectInformationPublicationTests: XCTestCase {
             XCTAssertEqual(jobBytes, 48)
             var expectedJob = [UInt8](repeating: 0, count: 48)
             expectedJob.withUnsafeMutableBytes { raw in
-              XCTAssertEqual(jobs.writeInformation(of: jobObject.pointee.koid, into: raw), .written)
+              XCTAssertEqual(
+                jobsPointer.pointee.writeInformation(of: jobObject.pointee.koid, into: raw),
+                .written)
             }
             XCTAssertEqual(Array(primitive.memory[..<48]), expectedJob)
 

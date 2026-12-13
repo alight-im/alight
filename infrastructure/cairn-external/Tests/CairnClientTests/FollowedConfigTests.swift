@@ -29,6 +29,57 @@ private actor RecordingTransport: ClientTransport {
   }
 }
 
+/// Holds the old server's answer in flight while the followed login moves to
+/// another server group. The answer — success or transport failure — is then
+/// released across that boundary.
+private actor HeldOldServerTransport: ClientTransport {
+  enum Answer: Equatable {
+    case success
+    case cannotFindHost
+  }
+
+  private let answer: Answer
+  private var isOpen = false
+  private var waiters: [CheckedContinuation<Void, Never>] = []
+  private(set) var oldStarted = false
+
+  init(answer: Answer) {
+    self.answer = answer
+  }
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    guard let url = request.url else { throw ClientError("a request without a URL") }
+    if url.host() == "old.example" {
+      oldStarted = true
+      await waitUntilOpen()
+      if answer == .cannotFindHost { throw URLError(.cannotFindHost) }
+    }
+    guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+    else { throw ClientError("could not build a test response") }
+    return (Data("{}".utf8), response)
+  }
+
+  func open() {
+    isOpen = true
+    let waiting = waiters
+    waiters.removeAll()
+    for waiter in waiting {
+      waiter.resume()
+    }
+  }
+
+  private func waitUntilOpen() async {
+    if isOpen { return }
+    await withCheckedContinuation { continuation in
+      if isOpen {
+        continuation.resume()
+      } else {
+        waiters.append(continuation)
+      }
+    }
+  }
+}
+
 /// A fresh home holding `config.json` with this server and token.
 private func home(server: String, token: String, tokenExpiresAt: TimeInterval? = nil) throws -> URL {
   let home = FileManager.default.temporaryDirectory
@@ -147,6 +198,80 @@ private actor CancellingRefreshTransport: ClientTransport {
   }
 }
 
+/// Holds the first member of one group down while a login crosses, then lets
+/// failover reach the second member. The credential failover sends is the
+/// boundary being pinned.
+private actor FailoverAcrossLoginTransport: ClientTransport {
+  private var isOpen = false
+  private var waiters: [CheckedContinuation<Void, Never>] = []
+  private(set) var firstStarted = false
+  private(set) var secondAuthorization: String?
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    guard let url = request.url else { throw ClientError("a request without a URL") }
+    if url.host() == "old-a" {
+      firstStarted = true
+      await waitUntilOpen()
+      throw URLError(.cannotConnectToHost)
+    }
+    if url.host() == "old-b" {
+      secondAuthorization = request.value(forHTTPHeaderField: "Authorization")
+    }
+    guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+    else { throw ClientError("could not build a test response") }
+    return (Data("{}".utf8), response)
+  }
+
+  func open() {
+    isOpen = true
+    let waiting = waiters
+    waiters.removeAll()
+    for waiter in waiting {
+      waiter.resume()
+    }
+  }
+
+  private func waitUntilOpen() async {
+    if isOpen { return }
+    await withCheckedContinuation { continuation in
+      if isOpen {
+        continuation.resume()
+      } else {
+        waiters.append(continuation)
+      }
+    }
+  }
+}
+
+/// Crosses a followed login while one request to the server just left is
+/// still in flight, then releases that request and answers what health state
+/// the replacement group ended with.
+private func healthAfterOldServerAnswerCrossesLogin(
+  answer: HeldOldServerTransport.Answer
+) async throws -> ServerHealthState {
+  let home = try home(server: "http://old.example:8800", token: "first")
+  defer { try? FileManager.default.removeItem(at: home) }
+  let transport = HeldOldServerTransport(answer: answer)
+  let api = try ClientApi(
+    following: FollowedConfig(homeDirectory: home, environment: [:]), transport: transport)
+  let request = Task {
+    _ = try? await api.getApi("/ping")
+  }
+  let clock = ContinuousClock()
+  let started = clock.now
+  while await transport.oldStarted == false {
+    guard started.duration(to: clock.now) < .seconds(2) else {
+      throw ClientError("the old server request never started")
+    }
+    try await Task.sleep(for: .milliseconds(1))
+  }
+  try ClientConfig(server: "https://new.example", token: "second").save(homeDirectory: home)
+  _ = await api.settings()
+  await transport.open()
+  await request.value
+  return await api.serverHealth()
+}
+
 @Suite("a client that follows config.json")
 struct FollowedConfigTests {
 
@@ -181,6 +306,46 @@ struct FollowedConfigTests {
     try ClientConfig(server: "https://new.example", token: "second").save(homeDirectory: home)
     _ = await api.settings()
     #expect(await api.serverHealth() == .unknown)
+  }
+
+  @Test func aLateSuccessFromTheOldServerDoesNotMarkTheNewGroupOnline() async throws {
+    // The successful round-trip never touched the replacement group. Without
+    // a generation boundary its late answer would manufacture online evidence
+    // and wake recovery waiters on a server that has not answered once.
+    #expect(try await healthAfterOldServerAnswerCrossesLogin(answer: .success) == .unknown)
+  }
+
+  @Test func aLateFailureFromTheOldServerDoesNotMarkTheNewGroupOffline() async throws {
+    // The same boundary applies to negative evidence: a dead server the
+    // client just left must not put its replacement into backoff.
+    #expect(try await healthAfterOldServerAnswerCrossesLogin(answer: .cannotFindHost) == .unknown)
+  }
+
+  @Test func failoverAcrossALoginKeepsTheAttemptedGroupsCredential() async throws {
+    let home = try home(server: "http://old-a,http://old-b", token: "first")
+    defer { try? FileManager.default.removeItem(at: home) }
+    let transport = FailoverAcrossLoginTransport()
+    let api = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: transport)
+    let request = Task {
+      _ = try? await api.getApi("/ping")
+    }
+    let clock = ContinuousClock()
+    let started = clock.now
+    while await transport.firstStarted == false {
+      guard started.duration(to: clock.now) < .seconds(2) else {
+        Issue.record("the first server request never started")
+        return
+      }
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    try ClientConfig(server: "https://new.example", token: "second").save(homeDirectory: home)
+    _ = await api.settings()
+    await transport.open()
+    await request.value
+    // The replacement login's credential belongs only to the replacement
+    // group, however the failover of the old attempt ends.
+    #expect(await transport.secondAuthorization == "Bearer first")
   }
 
   @Test func anUnreadableConfigKeepsTheServerLastRead() async throws {

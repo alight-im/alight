@@ -40,6 +40,15 @@ private func aarch64Entry(address: UInt64) -> UInt64 {
     | (UInt64(1) << 6) | (UInt64(1) << 11) | (UInt64(1) << 54) | (UInt64(1) << 53)
 }
 
+/// A final-level 48-bit guarded-layout GCS leaf: user PIIndex 14 or kernel
+/// PIIndex 9 over a 16 KiB normal-write-back frame.
+private func aarch64GCSEntry(address: UInt64, user: Bool) -> UInt64 {
+  address | 1 | 2 | (UInt64(1) << 10) | (UInt64(3) << 8) | (UInt64(1) << 54)
+    | (user
+      ? (UInt64(1) << 11) | (UInt64(1) << 51) | (UInt64(1) << 53)
+      : UInt64(1) << 6)
+}
+
 /// Section 25.2.1 over a kernel composition's protected translation tables:
 /// the memory manager can store an entry only through the protected-data
 /// gate, and the store is judged from the entry's exact hardware encoding.
@@ -685,6 +694,60 @@ final class KernelProtectedPageTableTests: XCTestCase {
           targetRole: { _, _ in .anonymous }),
         .invalid)
       XCTAssertEqual(baseFixture.data.readPageTableEntry(0), 0)
+    }
+  }
+
+  func testConstructionGuardedControlStackEvidenceReachesTheProtocolEntryPoint() throws {
+    let format = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: true, guardedControlStack: true)
+    let fixture = try XCTUnwrap(
+      Fixture(pageWordCount: 2048, pageTablePages: 1, pageTableFormat: format))
+    let (port, data) = (fixture.port, fixture.data)
+    let userShadow = aarch64GCSEntry(address: 0x4000_0000, user: true)
+    let kernelShadow = aarch64GCSEntry(address: 0x4000_0000, user: false)
+    port.run(cpu: 0) {
+      // The memory manager's no-extra-argument protocol entry point uses the
+      // immutable machine evidence installed in protected data. With exact
+      // FEAT_GCS evidence both halves' control-flow permission indices reach
+      // their exact backing roles through the gate.
+      XCTAssertEqual(data.pageTableFormat, format)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: userShadow, architecture: .aarch64, depthFromLeaf: 0,
+          space: .user, targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(0), userShadow)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1, value: kernelShadow, architecture: .aarch64, depthFromLeaf: 0,
+          space: .kernel, targetRole: { _, _ in .kernelData }),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(1), kernelShadow)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+
+    // Permission indirection alone is not control-flow-machine evidence. In
+    // a boot whose otherwise identical format omits FEAT_GCS the same words
+    // are foreign encodings and the gate writes nothing.
+    let unprovenFormat = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: true)
+    let unprovenFixture = try XCTUnwrap(
+      Fixture(
+        pageWordCount: 2048, pageTablePages: 1, pageTableFormat: unprovenFormat))
+    unprovenFixture.port.run(cpu: 0) {
+      XCTAssertEqual(
+        unprovenFixture.data.writeProtectedPageTableEntry(
+          0, value: userShadow, architecture: .aarch64, depthFromLeaf: 0,
+          space: .user, targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(
+        unprovenFixture.data.writeProtectedPageTableEntry(
+          1, value: kernelShadow, architecture: .aarch64, depthFromLeaf: 0,
+          space: .kernel, targetRole: { _, _ in .kernelData }),
+        .invalid)
+      XCTAssertEqual(unprovenFixture.data.readPageTableEntry(0), 0)
+      XCTAssertEqual(unprovenFixture.data.readPageTableEntry(1), 0)
     }
   }
 

@@ -290,16 +290,19 @@ private func startFreezeTestThread(
       freeze: &freeze, jobs: &jobs, installStop: { _ in true })
     #expect(returnOutcome == .stoppedByFreeze)
 
-    let killOutcome = lifecycle.requestThreadStopWithFreeze(
+    let killOutcome = lifecycle.requestDirectThreadKillWithFreeze(
       lifecycle.mainThread, resources: freezeTestResources(), jobs: &jobs, freeze: &freeze)
     guard case .stoppedAtSafePoint(let processEmpty, let termination) = killOutcome else {
       Issue.record("direct kill did not use the frozen user-return safe point")
       return
     }
     let activeCount = lifecycle.activeThreadCount
+    let repeatedKill = lifecycle.requestDirectThreadKillWithFreeze(
+      lifecycle.mainThread, resources: freezeTestResources(), jobs: &jobs, freeze: &freeze)
     #expect(processEmpty)
     #expect(termination?.reason == .lastThreadExited)
     #expect(activeCount == 0)
+    #expect(repeatedKill == .badState)
 
     let thaw = freeze.thaw(2, in: &jobs) { _ in true }
     #expect(thaw == .complete(released: 0))

@@ -307,7 +307,12 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
   /// `pageTableFormat` is the immutable machine translation-format evidence
   /// protected translation-table validation uses for the life of the kernel.
   /// It must describe this boot's exact `architecture`; omitting it admits
-  /// only that architecture's unconditional base profile.
+  /// only that architecture's unconditional base profile. On aarch64 its
+  /// optional guarded-control-stack evidence must also be exactly the
+  /// machine-wide intersection of the hardening CPU inventory: present when
+  /// every core has FEAT_GCS and absent when any core does not. Omitting the
+  /// format selects base-profile false evidence and is therefore valid only
+  /// on a no-GCS machine.
   public init?(
     securityByte: UInt8,
     architecture: CpuArchitecture,
@@ -343,7 +348,29 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
     guard port.cpuCount == hardeningCpus.count,
       hardeningCpus.count == speculationCpus.count
     else { return nil }
-    if let pageTableFormat, pageTableFormat.architecture != architecture { return nil }
+    if let pageTableFormat {
+      guard pageTableFormat.architecture == architecture else { return nil }
+    }
+    if architecture == .aarch64 {
+      // The optional translation encoding and the CPU inventory are two
+      // copies of one machine fact. Section 5.1 makes FEAT_GCS present only
+      // when every core has it, while section 25.2 makes the mechanism
+      // mandatory on exactly that machine; either direction of mismatch is
+      // therefore malformed boot evidence rather than a conservative format
+      // choice. Computing the intersection here keeps the refusal pure,
+      // before the first backing initialization write.
+      guard let firstCpu = hardeningCpus.first else { return nil }
+      var machineWideFeatures = firstCpu.features
+      for cpu in hardeningCpus {
+        machineWideFeatures.formIntersection(cpu.features)
+      }
+      // The omitted form is not outside the comparison: it is the same
+      // unconditional base profile validation uses for every write.
+      let effectiveFormat = pageTableFormat ?? .base(for: architecture)
+      guard effectiveFormat.guardedControlStackEvidenceMatches(
+        machineWideFeatures: machineWideFeatures)
+      else { return nil }
+    }
 
     var activationBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>? = nil
     var activationControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil
