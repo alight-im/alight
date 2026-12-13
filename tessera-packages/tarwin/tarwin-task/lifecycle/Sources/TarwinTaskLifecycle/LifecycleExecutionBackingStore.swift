@@ -264,6 +264,28 @@ public struct LifecycleTaskExecutionBackingStorage: ~Copyable {
     else { return nil }
     return unsafe body(&lifecycle.pointee, &jobs.pointee, evidence.processObjectKoid)
   }
+
+  /// Serialized mutable access to the live process lifecycle named directly
+  /// by one process object. The directory lookup and indexed owner-slot check
+  /// are the same atomic association evidence as thread-object lookup; the
+  /// only difference is that a process association already names its exact
+  /// object identity, so no separate owning-process proof needs to be carried
+  /// into the closure.
+  fileprivate func withMutatingProcessLifecycle<R>(
+    forProcessObjectKoid objectKoid: UInt64,
+    _ body: (inout ProcessExecutionLifecycle, inout JobTable) -> R
+  ) -> R? {
+    gate.lock()
+    defer { gate.unlock() }
+    guard let owner = unsafe directory.pointee.owner(forProcessObjectKoid: objectKoid)
+    else { return nil }
+    let index = Int(owner)
+    guard unsafe index < slots.count, unsafe slots[index].live,
+      unsafe slots[index].objectKoid == objectKoid,
+      let lifecycle = unsafe slots[index].lifecycle
+    else { return nil }
+    return unsafe body(&lifecycle.pointee, &jobs.pointee)
+  }
 }
 
 /// Copyable machine capability to one pinned
@@ -274,7 +296,7 @@ public struct LifecycleTaskExecutionBackingStorage: ~Copyable {
 /// evidence; it allocates nothing, scans nothing and outlives the pinned
 /// storage never.
 public struct LifecycleTaskExecutionBackingStore: LifecycleTaskExecutionBacking,
-  LifecycleTaskExecutionMutationBacking
+  LifecycleTaskProcessMutationBacking
 {
   private let storage: UnsafeMutablePointer<LifecycleTaskExecutionBackingStorage>
 
@@ -306,5 +328,14 @@ public struct LifecycleTaskExecutionBackingStore: LifecycleTaskExecutionBacking,
   ) -> R? {
     unsafe storage.pointee.withMutatingProcessLifecycle(
       forThreadObjectKoid: objectKoid, body)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func withMutatingProcessLifecycle<R>(
+    forProcessObjectKoid objectKoid: UInt64,
+    _ body: (inout ProcessExecutionLifecycle, inout JobTable) -> R
+  ) -> R? {
+    unsafe storage.pointee.withMutatingProcessLifecycle(
+      forProcessObjectKoid: objectKoid, body)
   }
 }
