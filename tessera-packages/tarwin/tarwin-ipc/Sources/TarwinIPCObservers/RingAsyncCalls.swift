@@ -59,9 +59,11 @@ public struct PortRingAsyncCallSlot {
 /// stream, GPU, fence and service-backed asynchronous calls are owned by
 /// their own kernel packages. This table is how a composition joins those
 /// owners without giving IPC a dependency on any of them. Registration is a
-/// boot-time operation in storage pinned by the composition; submission is
-/// an open-addressed probe of that fixed storage and never scans unrelated
-/// operations or allocates.
+/// boot-time operation in storage pinned by the composition and keeps the
+/// fixed slots sorted by train call number; submission is one binary search
+/// of that dense prefix, so its worst case is logarithmic in the registered
+/// kinds rather than a probe chain whose length depends on their values. It
+/// never allocates or scans unrelated operations.
 ///
 /// Register every handler before publishing the table to ring backends. A
 /// table value is copyable so a kernel can give each port turn the same
@@ -85,31 +87,59 @@ public struct PortRingAsyncCallTable: PortRingAsyncCallBackend, @unchecked Senda
     unsafe self.slots = storage
   }
 
-  /// Probe the table for `call`, returning either the exact slot or the
-  /// first empty slot on its probe chain. -1 means the fixed table is full.
-  // Invariant: `slots` is the pinned initialized storage of init.
+  /// The first position of the dense sorted prefix whose call is not less
+  /// than `call`. Every registration occupies the prefix, so equality of the
+  /// entry at the answer is exact duplicate/lookup evidence.
+  // Invariant: `slots` is the pinned initialized storage of init, and the
+  // first `registered` slots hold initialized entries in nondecreasing order.
   @_semantics("tarwin.context.any")
-  private func probe(_ call: UInt64) -> Int {
-    let count = unsafe slots.count
-    var slot = fixedBucket(call, slots: count)
-    for _ in 0..<count {
-      guard let entry = unsafe slots[slot].entry else { return slot }
-      if entry.call == call { return slot }
-      slot = slot + 1 == count ? 0 : slot + 1
+  private func lowerBound(_ call: UInt64) -> Int {
+    var low = 0
+    var high = registered
+    while low < high {
+      let middle = low + (high - low) / 2
+      guard let entry = unsafe slots[middle].entry else {
+        preconditionFailure("unregistered asynchronous ring-call slot inside the sorted prefix")
+      }
+      if entry.call < call { low = middle + 1 } else { high = middle }
     }
-    return -1
+    return low
+  }
+
+  /// The registered entry of `call`, or nil without touching unrelated
+  /// registrations beyond the binary-search index path.
+  // Invariant: as for `lowerBound`.
+  @_semantics("tarwin.context.any")
+  private func registration(for call: UInt64) -> PortRingAsyncCallEntry? {
+    let slot = lowerBound(call)
+    guard slot < registered, let entry = unsafe slots[slot].entry, entry.call == call
+    else { return nil }
+    return entry
   }
 
   /// Register `entry`. False means the call was already registered or the
   /// fixed storage is full. Registration is intentionally not a ring-turn
-  /// operation; it is for boot composition.
-  // Invariant: as for `probe`.
+  /// operation; it is for boot composition. Keeping submissions bounded may
+  /// move existing boot registrations one slot within the pinned table, but
+  /// moves only their small routing values: the invoked backend state never
+  /// moves. Registering in ascending train-call order is the no-movement
+  /// case; any other order is still exact, with insertion movement bounded
+  /// by the fixed registration count.
+  // Invariant: as for `lowerBound`.
   @_semantics("tarwin.context.any")
   public mutating func register(_ entry: PortRingAsyncCallEntry) -> Bool {
     guard entry.call != 0, entry.call <= 0x00ff_ffff else { return false }
-    let slot = probe(entry.call)
-    guard slot >= 0, unsafe slots[slot].entry == nil else { return false }
-    unsafe slots[slot].entry = entry
+    guard registered < unsafe slots.count else { return false }
+    let position = lowerBound(entry.call)
+    if position < registered, let existing = unsafe slots[position].entry,
+      existing.call == entry.call
+    { return false }
+    var index = registered
+    while index > position {
+      unsafe slots[index].entry = unsafe slots[index - 1].entry
+      index -= 1
+    }
+    unsafe slots[position].entry = entry
     registered += 1
     return true
   }
@@ -125,8 +155,7 @@ public struct PortRingAsyncCallTable: PortRingAsyncCallBackend, @unchecked Senda
     process: UInt64, call: PortCallSubmission, table: inout HandleTable,
     at now: UInt64, port: UInt64, queue: inout CompletionPort
   ) -> RingCallOutcome {
-    let slot = probe(call.call)
-    guard slot >= 0, let entry = unsafe slots[slot].entry else { return .unsupported(call.call) }
+    guard let entry = registration(for: call.call) else { return .unsupported(call.call) }
     var outcome = RingCallOutcome.unsupported(call.call)
     withUnsafeMutablePointer(to: &table) { tablePointer in
       withUnsafeMutablePointer(to: &queue) { queuePointer in
