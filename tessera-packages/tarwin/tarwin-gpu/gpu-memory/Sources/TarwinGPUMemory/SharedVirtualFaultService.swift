@@ -97,27 +97,6 @@ public struct GpuSharedVirtualDevicePublicationProof: Equatable, Sendable {
   }
 }
 
-/// The device/IOMMU owner's half of one joint shared-virtual publication.
-///
-/// The memory owner deliberately does not know how a PRI response or ATS
-/// grant becomes visible. The device owner supplying this function does. It
-/// must treat the publication as one atomic operation: prepare the exact
-/// device answer, invoke the shared-table closure exactly once, complete the
-/// response/grant only after that table edit succeeded, and return proof
-/// naming the same consumer, page and permission. Returning nil before
-/// invoking the closure publishes nothing. Once the closure has succeeded the
-/// operation is committed: the owner must not silently drop the answer and
-/// leave the device fault outstanding.
-///
-/// The function is deliberately supplied already formed. This package does
-/// not capture a mutable device object into an escaping closure in the
-/// kernel: in a freestanding composition the production value is a
-/// noncapturing machine-specific function or the composition's fixed
-/// publication dispatch edge, never closure-boxed driver state.
-public typealias GpuSharedVirtualDevicePublish = (
-  GpuSharedVirtualDevicePublication, () -> Bool
-) -> GpuSharedVirtualDevicePublicationProof?
-
 /// The memory-owner result of one nonwaiting directed device-fault attempt.
 public struct GpuSharedVirtualFaultAttempt: Equatable, Sendable {
   public let resolution: ObjectFaultResolution
@@ -139,10 +118,14 @@ public struct GpuSharedVirtualFaultAttempt: Equatable, Sendable {
 /// the second operation) pressure wait, converting consumer kind, address
 /// space, device and PASID exactly, carrying object, object page, cache
 /// policy and large-page evidence unchanged, and mapping read-only, writable
-/// and executable publication permissions one-for-one. It must not weaken
+/// and executable publication permissions one-for-one. Publication is the
+/// machine's fixed allocation-free device operation selected by the request's
+/// device group, not a closure formed anew for each fault. It must not weaken
 /// the contract while adapting:
 /// stale table epochs fail, write-and-execute is never serviced, publication
-/// is the joint operation above, and a wait attempt publishes nothing.
+/// prepares the device answer, edits the shared table exactly once and
+/// completes the device answer only after that edit, and a wait attempt
+/// publishes nothing.
 ///
 /// `invalidateDevice` is supplied anew for each invocation and is not
 /// escaping. Implementations forward it as the memory owner's device
@@ -152,7 +135,6 @@ public protocol GpuSharedVirtualDirectedMemoryOwner: ~Copyable {
   @_semantics("tarwin.context.sleepable")
   func serviceSharedVirtualDeviceFault(
     _ request: DevicePageRequest,
-    publishDevice: @escaping GpuSharedVirtualDevicePublish,
     fileReadAhead: FileReadAheadContext?,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> GpuSharedVirtualFaultAttempt?
@@ -160,7 +142,6 @@ public protocol GpuSharedVirtualDirectedMemoryOwner: ~Copyable {
   @_semantics("tarwin.context.sleepable")
   func serviceSharedVirtualDeviceFaultWaitingForMemory(
     _ request: DevicePageRequest,
-    publishDevice: @escaping GpuSharedVirtualDevicePublish,
     fileReadAhead: FileReadAheadContext?,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ObjectFaultResolution?
@@ -290,9 +271,9 @@ extension GpuSharedVirtualFaultServiceMachine {
   /// service/fail answer; the directed memory owner has already unwound or
   /// refused any incomplete publication before false returns.
   ///
-  /// `publishDevice` is the already formed device-owner operation. This
-  /// package forwards the same function value; it does not copy mutable
-  /// driver state into another closure context.
+  /// The directed owner supplies the device-owner publication operation from
+  /// fixed composition state. No mutable driver state is copied into a
+  /// per-request closure context.
   @_semantics("tarwin.context.sleepable")
   public func serviceSharedVirtualDevicePage(
     domain: borrowing SvaDomain,
@@ -300,7 +281,6 @@ extension GpuSharedVirtualFaultServiceMachine {
     address: UInt64,
     access: SvaPagePermissions,
     kind: DevicePageRequestKind = .pageRequestInterface,
-    publishDevice: @escaping GpuSharedVirtualDevicePublish,
     fileReadAhead: FileReadAheadContext? = nil
   ) -> Bool {
     guard
@@ -308,7 +288,7 @@ extension GpuSharedVirtualFaultServiceMachine {
         domain: domain, objectProcess: objectProcess, address: address,
         access: access, kind: kind),
       let attempt = serviceSharedVirtualDeviceFault(
-        request, publishDevice: publishDevice, fileReadAhead: fileReadAhead,
+        request, fileReadAhead: fileReadAhead,
         invalidateDevice: { device, pasid, base, size in
           invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
         }),
@@ -339,7 +319,6 @@ extension GpuSharedVirtualFaultServiceMachine {
     address: UInt64,
     access: SvaPagePermissions,
     kind: DevicePageRequestKind = .pageRequestInterface,
-    publishDevice: @escaping GpuSharedVirtualDevicePublish,
     fileReadAhead: FileReadAheadContext? = nil
   ) -> Bool {
     guard
@@ -347,7 +326,7 @@ extension GpuSharedVirtualFaultServiceMachine {
         domain: domain, objectProcess: objectProcess, address: address,
         access: access, kind: kind),
       let resolution = serviceSharedVirtualDeviceFaultWaitingForMemory(
-        request, publishDevice: publishDevice, fileReadAhead: fileReadAhead,
+        request, fileReadAhead: fileReadAhead,
         invalidateDevice: { device, pasid, base, size in
           invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
         })

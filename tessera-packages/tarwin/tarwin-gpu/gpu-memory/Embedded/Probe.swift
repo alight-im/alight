@@ -236,14 +236,12 @@ struct ProbeMachine: GpuFenceTraceServiceMachine, GpuSharedVirtualFaultServiceMa
 
   func serviceSharedVirtualDeviceFault(
     _ request: DevicePageRequest,
-    publishDevice: @escaping GpuSharedVirtualDevicePublish,
     fileReadAhead: FileReadAheadContext?,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> GpuSharedVirtualFaultAttempt? { nil }
 
   func serviceSharedVirtualDeviceFaultWaitingForMemory(
     _ request: DevicePageRequest,
-    publishDevice: @escaping GpuSharedVirtualDevicePublish,
     fileReadAhead: FileReadAheadContext?,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ObjectFaultResolution? { nil }
@@ -394,8 +392,8 @@ func probe(
   }
   if let domain = SvaDomain(group: 7, capacity: 1, storage: svaStorage),
     machine.serviceSharedVirtualDevicePage(
-      domain: domain, objectProcess: 9, address: 0, access: .read,
-      publishDevice: probeDevicePublishOperation)
+      domain: domain, objectProcess: 9, address: 0, access: .read
+    )
   { status &+= 32768 }
   machine.donate(fence: 9, group: 7, priority: 5)
   if let processSpaces = GpuSharedVirtualProcessSpaces(

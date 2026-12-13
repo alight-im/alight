@@ -94,6 +94,38 @@ _start:
     sd t1, 328(t0)
     csrr t1, htimedelta
     sd t1, 336(t0)
+    /* The live hypervisor context-exchange ownership word at the same first
+     * instruction.  It is not interrupt control: a residue still names trap
+     * memory of the replaced hypervisor and becomes live with the first
+     * hypervisor trap after entry.  It occupies evidence index 87. */
+    csrr t1, hscratch
+    sd t1, 696(t0)
+    /* The AIA virtual interrupt enable word at the same first instruction.
+     * A one is not yet proof of residue because the architecture permits
+     * read-only-one enable bits; the rediscovery sample at index 89 below
+     * separates that fixed hardware policy from writable ownership. */
+    csrr t1, 0x608                /* hvien */
+    sd t1, 704(t0)
+    /* The AIA virtual trap-injection control and priority policy at the
+     * same first instruction.  These are hypervisor composition independent
+     * of the pending and enable files: hvictl can redirect or reshape later
+     * guest interrupt evidence and the two priority words order it.  They
+     * occupy evidence indexes 84 through 86. */
+    csrr t1, 0x609                /* hvictl */
+    sd t1, 672(t0)
+    csrr t1, 0x646                /* hviprio1 */
+    sd t1, 680(t0)
+    csrr t1, 0x647                /* hviprio2 */
+    sd t1, 688(t0)
+    /* The live hypervisor trap-specific evidence at the same first
+     * instruction.  These two words are not part of the dormant
+     * virtual-supervisor bank: htval can still attribute a guest-memory or
+     * access address of the replaced machine and htinst its trapped-instruction
+     * evidence.  They occupy evidence indexes 81 and 82. */
+    csrr t1, htval
+    sd t1, 648(t0)
+    csrr t1, htinst
+    sd t1, 656(t0)
     /* The dormant virtual-supervisor register bank at the same first
      * instruction.  These ten words are sampled before the entered image
      * installs any trap or virtual-machine composition: their exact reset
@@ -120,6 +152,8 @@ _start:
     sd t1, 608(t0)
     csrr t1, vstimecmp
     sd t1, 616(t0)
+    csrr t1, 0x250                /* vsiselect: dormant indirect-window cursor */
+    sd t1, 720(t0)                /* evidence index 90 */
     /* The trap vector and supervisor interrupt-enable file at the same
      * first instruction.  They are recorded before this image installs its
      * own trap composition below. */
@@ -139,6 +173,26 @@ _start:
      * instruction-counter sample keeps its existing index. */
     csrr t1, sscratch
     sd t1, 368(t0)
+    /* The live supervisor trap frame at the same first instruction.  These
+     * are evidence rather than control of the next trap, but until a later
+     * trap overwrites them they still attribute an interrupted instruction,
+     * cause and trap-specific memory or instruction value to a machine the
+     * handoff replaced.  The entered kernel has had no trap yet, so all
+     * three must be zero.  They occupy evidence indexes 78 through 80 in the
+     * formerly unused fixed-width tail before the vector-reduction window. */
+    csrr t1, sepc
+    sd t1, 624(t0)
+    csrr t1, scause
+    sd t1, 632(t0)
+    csrr t1, stval
+    sd t1, 640(t0)
+    /* The live supervisor countdown cursor at the same first instruction.
+     * Sstc has no separate enable bit: even with timer delivery masked, an
+     * inherited nonzero compare is a deadline chosen by the machine being
+     * replaced rather than entered-kernel composition.  It occupies evidence
+     * index 83. */
+    csrr t1, stimecmp
+    sd t1, 664(t0)
     csrr t1, 0x10c                /* sstateen0...3 */
     sd t1, 392(t0)
     csrr t1, 0x10d
@@ -156,11 +210,15 @@ _start:
     csrr t1, 0x60f
     sd t1, 448(t0)
     /* The supervisor interrupt file at the same first instruction.  The
-     * selector itself is only the cursor of the indirect window and is not
-     * file state, so reading it is unnecessary.  Delivery and threshold are
+     * selector is control of the indirect window rather than file contents:
+     * it decides which register the next sireg access names, so exact zero
+     * is required before the entered kernel publishes a cursor.  Delivery
+     * and threshold are
      * individual control words.  The pending and enable arrays are OR-reduced
      * across the machine's four implemented even rv64 banks; one surviving
      * bit anywhere in either implemented array is fixed-width residue. */
+    csrr t1, 0x150                /* siselect */
+    sd t1, 728(t0)                /* evidence index 91 */
     li t2, 0x70                   /* eidelivery */
     csrw 0x150, t2                /* siselect */
     csrr t1, 0x151                /* sireg */
@@ -249,6 +307,18 @@ _start:
     bnez t5, 1b
     sd t2, 504(t0)
 .Lprobe_vector_entry_done:
+    /* Rediscover hvien's read-only-one hardware policy after every inherited
+     * first-instruction word above has been captured.  hvip is already zero,
+     * so the transient all-ones write cannot inject an interrupt.  Changing
+     * an enable from zero to one can make the matching independent vsie bit
+     * unspecified; restore that dormant bank to the zero image already
+     * sampled before reporting either word. */
+    li t1, -1
+    csrw 0x608, t1                /* hvien: expose writable and fixed-one bits */
+    csrw 0x608, zero              /* hvien: clear every writable bit again */
+    csrr t1, 0x608
+    sd t1, 712(t0)
+    csrw vsie, zero
     csrw sie, zero
     lla t1, probe_trap
     csrw stvec, t1
@@ -388,6 +458,8 @@ function probe_enter_trampoline
     csrs sstatus, t1
     li t1, 0x6600
     csrc sstatus, t1                /* FS/VS off: positive lazy-state residue */
+    li t1, 0x80
+    csrw 0x150, t1                /* positive siselect indirect-cursor residue */
     li t1, 0x3000000f1            /* PMM=11, cache access and FIOM */
     csrs senvcfg, t1
     li t1, 0x2007010e0             /* VSXL=2 with trap/access/SPV residue */
@@ -401,6 +473,19 @@ function probe_enter_trampoline
     li t1, 4
     csrw hvip, t1
     csrw hie, t1
+    /* Positive AIA virtual interrupt injection and priority residue.  The
+     * hvictl value sets VTI, a nonzero local interrupt identity, default
+     * priority rank, priority mode and priority number; the priority words
+     * are all-ones WARL poison.  Pending and enable control remain armed
+     * separately above, so these writes prove control and priority erasure
+     * rather than observing reset state. */
+    li t1, -1
+    csrw 0x608, t1                /* hvien: positive writable-enable residue */
+    li t1, 0x40100301
+    csrw 0x609, t1                /* hvictl */
+    li t1, -1
+    csrw 0x646, t1                /* hviprio1 */
+    csrw 0x647, t1                /* hviprio2 */
     li t1, 1
     csrw hcounteren, t1
     slli t1, t1, 63
@@ -424,6 +509,17 @@ function probe_enter_trampoline
     csrw hgeie, t1
     li t1, 0x1000
     csrw htimedelta, t1
+    csrw hscratch, t1              /* positive live hypervisor context ownership */
+    /* Positive live hypervisor trap evidence.  htval's nonzero aligned value
+     * is the attribution shape of a guest-memory or access fault; htinst is
+     * armed with the architectural addi-zero instruction bit pattern.  Both
+     * registers are WARL, so positive evidence exists where the machine
+     * retains the write, while every implementation must still observe exact
+     * zero after the copied trampoline. */
+    li t1, 0x1000
+    csrw htval, t1
+    li t1, 0x13                  /* addi zero, zero, 0 */
+    csrw htinst, t1
     /* Positive dormant virtual-supervisor bank residue.  None of these
      * controls executes while V=0, so the old kernel can arm the complete
      * architectural image without changing the few instructions before the
@@ -438,6 +534,8 @@ function probe_enter_trampoline
     csrw vsstatus, t1
     li t1, 0x222                  /* SSIE, STIE and SEIE */
     csrw vsie, t1
+    li t1, 0x80
+    csrw 0x250, t1                /* vsiselect positive indirect-cursor residue */
     lla t1, probe_trap
     andi t1, t1, -4               /* direct mode */
     csrw vstvec, t1
@@ -468,6 +566,26 @@ function probe_enter_trampoline
     lla t1, probe_trap
     csrw stvec, t1
     csrw sscratch, sp
+    /* Positive live trap-frame evidence.  No trap is taken after these
+     * writes, so the words are dormant attribution residue rather than
+     * execution control; they can survive only if the copied trampoline
+     * fails to erase them.  sepc uses the IALIGN=16 form already used for
+     * the dormant guest bank, scause carries the interrupt bit with a
+     * supervisor external cause and stval is a nonzero memory value. */
+    li t1, 0x4000
+    csrw sepc, t1
+    li t1, 1
+    slli t1, t1, 63
+    addi t1, t1, 9
+    csrw scause, t1
+    li t1, 0x5a5a5a5a
+    csrw stval, t1
+    /* Positive live countdown ownership.  The compare is deliberately in
+     * the past while global interrupts remain disabled and the copied
+     * trampoline closes sie before entry; it proves the inherited cursor is
+     * erased rather than merely masked. */
+    li t1, 1
+    csrw stimecmp, t1
     li t1, 0x222                  /* SSIE, STIE and SEIE */
     csrw sie, t1
     /* Positive supervisor counter-access residue: time, cycle and instret

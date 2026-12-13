@@ -298,6 +298,12 @@ _start:
      * memory and fault composition owned by the machine being replaced. */
     mov %cr2, %rax
     mov %rax, probe_evidence_words + 1248(%rip)
+    /* CR8 is the interrupt-priority acceptance mask at the same first
+     * instruction.  It is a control register rather than local-APIC device
+     * state, so its zero is the boot boundary independent of how the
+     * interrupt controllers were quiesced. */
+    mov %cr8, %rax
+    mov %rax, probe_evidence_words + 1256(%rip)
     /* IDTR at the same first instruction.  sidt's packed ten-byte form is
      * expanded into independent base and limit evidence words before any
      * descriptor-table composition of this kernel.  The evidence page itself
@@ -4083,6 +4089,11 @@ function probe_enter_trampoline
      * sample, and no later instruction is allowed to depend on the address. */
     movabs $0x515151515000, %rax
     mov %rax, %cr2
+    /* CR8 is positive interrupt-priority control residue.  The maximum
+     * priority is the strongest positive evidence and is inert in the poison
+     * window because no interrupt controller source is left unmasked. */
+    mov $15, %eax
+    mov %rax, %cr8
     /* AC, DF, IF, IOPL and NT are positive execution-control residue in one
      * immutable POPFQ image.  It is the final write before the jump: no
      * interrupt controller source is left unmasked to consume the deliberately

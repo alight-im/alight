@@ -490,18 +490,16 @@ func releaseBacking(root: URL, files: URL?) throws {
   } catch {
     throw posixFailure("remove", path: files)
   }
-  // `<id>.inodes` and `<id>.port` go with it.
-  do {
-    try FileManager.default.removeItem(
-      at: siblingURL(files, extension: "inodes"))
-  } catch {
-    noteFailure("remove inode journal", error)
-  }
-  do {
-    try FileManager.default.removeItem(
-      at: siblingURL(files, extension: "port"))
-  } catch {
-    noteFailure("remove port file", error)
+  // `<id>.inodes` and `<id>.port` go with it. Either may never have
+  // existed — a backing shadow is not necessarily a live projection — and
+  // absence is the state this cleanup wants, not a failure worth logging.
+  for (file, label) in [
+    (siblingURL(files, extension: "inodes"), "remove inode journal"),
+    (siblingURL(files, extension: "port"), "remove port file"),
+  ] {
+    if posixUnlink(file.path(percentEncoded: false)) != 0 && errno != ENOENT {
+      noteFailure(label, posixFailure("remove", path: file))
+    }
   }
 }
 

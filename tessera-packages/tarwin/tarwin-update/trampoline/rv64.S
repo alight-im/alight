@@ -7,8 +7,9 @@
  * page holding this code mapped at its physical address.  It leaves the hart
  * in the kernel entry state of section 6.6: S-mode, satp = 0, interrupts
  * disabled, a0 = hart identifier, a1 = physical address of the boot
- * information block.  Trap-vector, supervisor-scratch, interrupt-enable,
- * control-flow, hypervisor and dormant virtual-supervisor system state,
+ * information block.  Trap-vector, supervisor-scratch, trap-frame,
+ * countdown, interrupt-enable, control-flow, live hypervisor trap-evidence
+ * and dormant virtual-supervisor system state,
  * state-enable, memory-access/endianness, cache-maintenance/I/O-fence and
  * supervisor-access control of the kernel being replaced is neutralized
  * before the branch, scalar floating-point and vector lane state is erased,
@@ -51,6 +52,28 @@ tarwin_soft_reboot_trampoline:
      * timer source by quiesce. */
     csrw stvec, zero
     csrw sscratch, zero
+    /* sepc, scause and stval are the live supervisor trap-frame evidence of
+     * the kernel or stopped thread being replaced.  They do not choose the
+     * next trap the way stvec does, but until another trap overwrites them
+     * they still name an interrupted instruction, its cause and the memory
+     * or instruction evidence attributed to it.  No trap of the entered
+     * kernel has occurred yet, so exact zero is the only boot-equivalent
+     * handoff; every later trap is reported by that kernel's own exception
+     * composition.  Clear them with the trap-control state before any later
+     * copied instruction can trap. */
+    csrw sepc, zero
+    csrw scause, zero
+    csrw stval, zero
+    /* stimecmp is the live supervisor countdown cursor: an inherited
+     * compare is a deadline chosen by the replaced kernel and becomes live
+     * again if a later timer interrupt is enabled before the replacement
+     * publishes its own timer composition.  Sstc has no separate enable bit
+     * and zero is itself an already reached compare once time has advanced;
+     * the architecture's fail-closed cursor is the maximum unsigned word.
+     * Write it while sie remains zero, leaving every later deadline to the
+     * entered kernel's own timer composition. */
+    li t3, -1
+    csrw stimecmp, t3
     /* senvcfg bits 33...32 (PMM), 7 (CBZE), 6 (CBCFE), 5...4 (CBIE),
      * 3 (SSE), 2 (LPE) and 0 (FIOM) are the user pointer-masking,
      * cache-maintenance access, control-flow and memory-ordering enables of
@@ -153,6 +176,19 @@ tarwin_soft_reboot_trampoline:
     csrw hideleg, zero
     csrw hvip, zero
     csrw hie, zero
+    /* hvien, hvictl and hviprio1/2 are the AIA's virtual interrupt enable,
+     * trap-injection control and priority policy, machine composition
+     * independent of the pending bits already erased.  hvien zero clears
+     * every writable enable; bits the architecture makes read-only one are
+     * fixed hardware policy rather than residue and are distinguished by the
+     * entered kernel's rediscovery proof.  hvictl zero selects no
+     * virtual-trap injection; every priority byte zero is representable
+     * whether a field is writable or read-only zero.  Numeric addresses keep
+     * this boundary independent of assembler AIA extension spelling. */
+    csrw 0x608, zero              /* hvien */
+    csrw 0x609, zero              /* hvictl */
+    csrw 0x646, zero              /* hviprio1 */
+    csrw 0x647, zero              /* hviprio2 */
     csrw hcounteren, zero
     csrw henvcfg, zero
     csrw 0x60c, zero              /* hstateen0...3 */
@@ -161,13 +197,30 @@ tarwin_soft_reboot_trampoline:
     csrw 0x60f, zero
     csrw hgeie, zero
     csrw htimedelta, zero
+    /* hscratch is the live hypervisor context-exchange ownership word: a
+     * residue still names trap-handler memory of the machine being replaced
+     * and becomes live again with the first hypervisor trap after entry.
+     * The entered kernel has installed no such context, so zero is the
+     * fail-closed boundary until it publishes its own trap composition. */
+    csrw hscratch, zero
+    /* htval and htinst are the live hypervisor trap-specific evidence bank:
+     * the first can still name guest memory or a faulting access of the
+     * replaced machine and the second its instruction evidence.  They are not
+     * virtual-supervisor bank state erased below and they are not made inert
+     * by closing interrupt or delegation control.  No hypervisor trap of the
+     * entered kernel has occurred, so exact zero is the boot-equivalent
+     * boundary; every later trap is reported through that kernel's own
+     * hypervisor composition. */
+    csrw htval, zero
+    csrw htinst, zero
     /* The virtual-supervisor register bank is dormant machine composition,
      * not per-guest memory that ceased to exist when hypervisor quiesce
      * stopped the last vCPU.  vstvec and the trap-frame words choose or
      * describe a later guest's first exception, vsscratch is that machine's
      * context-exchange ownership word, vsatp names its first-stage root and
-     * ASID, vsie/vsip are its interrupt-enable and pending composition, and
-     * vstimecmp is its architectural timer cursor.  A surviving image is not
+     * ASID, vsie/vsip are its interrupt-enable and pending composition,
+     * vstimecmp is its architectural timer cursor and vsiselect is the cursor
+     * of its indirect interrupt-file window.  A surviving image is not
      * initial machine state: it becomes live again when the entered kernel
      * publishes a virtual machine, exactly like the dormant non-host bank of
      * the other reference architectures.  hvip/hie are already closed above,
@@ -186,6 +239,7 @@ tarwin_soft_reboot_trampoline:
     csrw vsepc, zero
     csrw vsscratch, zero
     csrw vstvec, zero
+    csrw 0x250, zero              /* vsiselect: no inherited indirect cursor */
     csrw vsie, zero
     li t3, 0x200000000            /* UXL = 2: the mandatory 64-bit reset image */
     csrw vsstatus, t3
@@ -245,6 +299,7 @@ tarwin_soft_reboot_trampoline:
     li t0, 0x72                   /* eithreshold */
     csrw 0x150, t0
     csrwi 0x151, 1                /* no implemented identity is below one */
+    csrw 0x150, zero              /* siselect: no inherited indirect cursor */
     /* sstateen0...3 are the supervisor state-enable boundary.  A nonzero
      * grant can expose custom state, Zcmt's jvt or future extension state
      * which has no sstatus.XS field and which Tarwin does not context-switch.

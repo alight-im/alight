@@ -2187,6 +2187,28 @@ public enum SoftRebootTrampolineEntryControl {
     cr2 == 0
   }
 
+  /// x64: whether inherited task-priority interrupt control is neutral.
+  ///
+  /// CR8 is the processor's interrupt-priority acceptance mask. It is a
+  /// control register of long mode rather than memory-mapped local-APIC
+  /// device state: the same task-priority function is reached through the
+  /// x2APIC MSR interface, but the CR8 interface exists on every x64
+  /// processor admitted to long mode and is the architectural register
+  /// tarboot hands over exactly zero. A nonzero inherited value would
+  /// suppress delivery of lower-priority interrupts inside the entered
+  /// kernel's first unmasked window even after that kernel published its
+  /// own interrupt composition, so it is execution control of the machine
+  /// being replaced rather than inert residue. Zero is the exact neutral
+  /// boundary: with RFLAGS.IF clear and the null interrupt table installed
+  /// no interrupt can deliver regardless, and when the entered kernel later
+  /// unmasks its own composition no priority filtering the old kernel chose
+  /// survives inside it. The upper sixty bits are architecturally reserved
+  /// zero, so exact zero of the whole word is the correct contract and
+  /// there is no optional-feature dimension.
+  public static func x64TaskPriorityControlNeutral(cr8: UInt64) -> Bool {
+    cr8 == 0
+  }
+
   /// x64: whether inherited global-descriptor-table control is neutral.
   ///
   /// The current code segment's hidden long-mode state is enough to reach
@@ -2460,6 +2482,47 @@ public enum SoftRebootTrampolineEntryControl {
     sscratch == 0
   }
 
+  /// rv64: whether inherited live supervisor trap-frame evidence is neutral.
+  ///
+  /// `sepc`, `scause` and `stval` are the values at the first instruction of
+  /// the entered kernel, and every word must be exactly zero. These registers
+  /// do not choose the next trap the way `stvec` does, but neither are they
+  /// inert scratch data: until another trap overwrites them they still name
+  /// the interrupted instruction, its interrupt/exception cause and the
+  /// address or instruction evidence attributed to it. That attribution can
+  /// belong to the kernel being replaced or to a thread stopped with it, and
+  /// it can become observable through the first diagnostic or trap path that
+  /// reads machine state before a new exception has occurred.
+  ///
+  /// Exact zero is the boot-equivalent boundary because no trap of the
+  /// entered kernel has occurred yet. The first later exception or interrupt
+  /// publishes all three words through the replacement kernel's own trap
+  /// composition; no legitimate initial frame can be inherited from the
+  /// machine being replaced.
+  public static func rv64SupervisorTrapFrameNeutral(
+    sepc: UInt64, scause: UInt64, stval: UInt64
+  ) -> Bool {
+    sepc == 0 && scause == 0 && stval == 0
+  }
+
+  /// rv64: whether inherited supervisor countdown-timer ownership is neutral.
+  ///
+  /// `stimecmp` is the value at the first instruction of the entered kernel
+  /// and must be exactly `UInt64.max`. Sstc has no separate countdown enable
+  /// bit: an inherited compare is the replaced kernel's deadline choice and
+  /// becomes live again if a later timer interrupt is enabled before the
+  /// replacement publishes its own timer composition. Masking `sie` prevents
+  /// immediate delivery but does not erase the cursor. Zero is not neutral:
+  /// once the time counter has advanced it is itself an already reached
+  /// compare. The maximum unsigned word is the architecture's fail-closed
+  /// cursor and the same disarmed state as the kernel timer composition;
+  /// the entered kernel programs and owns every later deadline before
+  /// enabling timer delivery. The dormant virtual-machine cursor `vstimecmp`
+  /// is separate guest state and remains part of `rv64GuestSystemStateNeutral`.
+  public static func rv64SupervisorTimerNeutral(stimecmp: UInt64) -> Bool {
+    stimecmp == UInt64.max
+  }
+
   /// rv64: whether user counter access control is neutral.
   ///
   /// `scounteren` must be exactly zero. Its bits grant lower privilege levels
@@ -2564,31 +2627,120 @@ public enum SoftRebootTrampolineEntryControl {
       && hie == 0 && hcounteren == 0 && henvcfg == 0 && hgeie == 0 && htimedelta == 0
   }
 
+  /// rv64: whether inherited live hypervisor scratch ownership is neutral.
+  ///
+  /// `hscratch` is the value at the first instruction of the entered kernel
+  /// and must be exactly zero. It is not another hypervisor enable or
+  /// evidence word: it is the context-exchange ownership word a hypervisor
+  /// trap handler uses to exchange machine context. A residue still names
+  /// memory of the machine being replaced and becomes live again with the
+  /// first hypervisor trap after entry. The entered kernel has published no
+  /// hypervisor trap composition, so exact zero is the boot-equivalent
+  /// boundary until it installs its own context ownership.
+  public static func rv64HypervisorScratchNeutral(hscratch: UInt64) -> Bool {
+    hscratch == 0
+  }
+
+  /// rv64: whether inherited AIA virtual interrupt enables contain no
+  /// writable residue.
+  ///
+  /// `hvien` is the value at the first instruction of the entered kernel,
+  /// after the trampoline has written zero. `fixedOnes` is the value obtained
+  /// by that kernel before installing interrupt composition when it writes
+  /// all ones to `hvien`, writes zero again, reads the result and restores
+  /// the dormant `vsie` bank to zero. The two words must be exactly equal.
+  ///
+  /// The AIA permits individual enable bits for interrupts 13 through 63 to
+  /// be writable, read-only zero or read-only one. A one in the entered
+  /// sample is therefore not automatically residue: it may be fixed hardware
+  /// policy the architecture forbids software from clearing. The rediscovery
+  /// write-read sequence separates the cases without trusting the replaced
+  /// kernel. A writable one left by the replaced hypervisor disappears from
+  /// `fixedOnes`, while a fixed one remains in both words. Exact equality is
+  /// the boot-equivalent boundary: every writable enable is clear and every
+  /// surviving one is hardware policy rather than replaced-kernel ownership.
+  /// The proof is run with `hvip` already zero and before any virtual machine
+  /// is published, so the transient all-ones write cannot inject an interrupt;
+  /// it can make independent `vsie` bits unspecified, which is why the proof
+  /// contract includes restoring that dormant bank to zero.
+  public static func rv64VirtualInterruptEnableNeutral(
+    hvien: UInt64, fixedOnes: UInt64
+  ) -> Bool {
+    hvien == fixedOnes
+  }
+
+  /// rv64: whether inherited AIA virtual interrupt control and priority
+  /// policy is neutral.
+  ///
+  /// The three samples are `hvictl`, `hviprio1` and `hviprio2` at the first
+  /// instruction of the entered kernel, and every word must be exactly zero.
+  /// `hvictl` is the AIA's virtual trap-injection control: a nonzero VTI,
+  /// interrupt identity, default-priority or priority-mode field is the
+  /// replaced hypervisor's policy over a later guest's trap and interrupt
+  /// composition, not state erased by clearing the pending or enable files.
+  /// `hviprio1` and `hviprio2` are the hardware priority bytes for the
+  /// major-interrupt subset. Zero is representable in every byte whether the
+  /// field is writable or read-only zero, and no priority policy of the
+  /// replaced kernel may survive for a virtual machine it did not publish.
+  /// `hvien` is deliberately outside this exact predicate because the AIA
+  /// permits individual enable bits to be read-only one; separating fixed
+  /// hardware policy from writable residue requires machine evidence this
+  /// three-word proof does not represent.
+  public static func rv64VirtualInterruptControlNeutral(
+    hvictl: UInt64, hviprio1: UInt64, hviprio2: UInt64
+  ) -> Bool {
+    hvictl == 0 && hviprio1 == 0 && hviprio2 == 0
+  }
+
+  /// rv64: whether inherited live hypervisor trap-specific evidence is neutral.
+  ///
+  /// `htval` and `htinst` are the values at the first instruction of the
+  /// entered kernel, and both must be exactly zero. They are the hypervisor
+  /// extension's additional trap-evidence words beside the live supervisor
+  /// frame: `htval` can still name guest memory or a faulting access of the
+  /// machine being replaced, while `htinst` can carry its trapped-instruction
+  /// evidence. Closing delegation, interrupt and translation control does not
+  /// erase either attribution, and neither register belongs to the dormant
+  /// virtual-supervisor bank proved separately.
+  ///
+  /// Exact zero is the boot-equivalent boundary because no hypervisor trap of
+  /// the entered kernel has occurred. The first later trap publishes these
+  /// words through the replacement kernel's own hypervisor composition; no
+  /// legitimate initial evidence can be inherited from the machine being
+  /// replaced.
+  public static func rv64HypervisorTrapEvidenceNeutral(htval: UInt64, htinst: UInt64) -> Bool {
+    htval == 0 && htinst == 0
+  }
+
   /// rv64: whether the inherited dormant virtual-supervisor system register
   /// bank is exactly the architectural reset image.
   ///
-  /// These ten samples are the entered kernel's first-instruction `vsstatus`,
-  /// `vsie`, `vstvec`, `vsscratch`, `vsepc`, `vscause`, `vstval`, `vsip`,
-  /// `vsatp` and `vstimecmp` values. Hypervisor quiesce stopping the last vCPU
-  /// does not erase the physical register bank: the trap vector and frame
-  /// words choose or describe a later guest's first exception, the scratch
-  /// word is its context-exchange ownership, `vsatp` names its first-stage
-  /// root and ASID, the interrupt pair is enable and pending composition, and
-  /// the timer compare is a live cursor once a later virtual machine is
-  /// published. The exact boundary is therefore the architectural reset image
-  /// used for a new rv64 vCPU: `vsstatus` carries only UXL = 2 (a 64-bit
-  /// virtual user), translation is Bare, no trap, interrupt or timer residue
-  /// survives and every other word is zero. `htimedelta` is hypervisor policy
-  /// rather than a VS bank register and remains part of
+  /// These eleven samples are the entered kernel's first-instruction
+  /// `vsstatus`, `vsie`, `vstvec`, `vsscratch`, `vsepc`, `vscause`, `vstval`,
+  /// `vsip`, `vsatp`, `vstimecmp` and `vsiselect` values. Hypervisor quiesce
+  /// stopping the last vCPU does not erase the physical register bank: the
+  /// trap vector and frame words choose or describe a later guest's first
+  /// exception, the scratch word is its context-exchange ownership, `vsatp`
+  /// names its first-stage root and ASID, the interrupt pair is enable and
+  /// pending composition, the timer compare is a live cursor once a later
+  /// virtual machine is published and `vsiselect` is the cursor deciding
+  /// which indirect interrupt-file register a later `vsireg` access names.
+  /// The exact boundary is therefore the architectural reset image used for a
+  /// new rv64 vCPU: `vsstatus` carries only UXL = 2 (a 64-bit virtual user),
+  /// translation is Bare, no trap, interrupt or timer residue survives and
+  /// every other word is zero. Zero in `vsiselect` selects no indirect
+  /// interrupt-file register, so no replaced-kernel cursor can reinterpret the
+  /// first later `vsireg` access. `htimedelta` is hypervisor policy rather
+  /// than a VS bank register and remains part of
   /// `rv64HypervisorControlNeutral`.
   public static func rv64GuestSystemStateNeutral(
     vsstatus: UInt64, vsie: UInt64, vstvec: UInt64, vsscratch: UInt64,
     vsepc: UInt64, vscause: UInt64, vstval: UInt64, vsip: UInt64,
-    vsatp: UInt64, vstimecmp: UInt64
+    vsatp: UInt64, vstimecmp: UInt64, vsiselect: UInt64
   ) -> Bool {
     vsstatus == UInt64(2) << 32 && vsie == 0 && vstvec == 0 && vsscratch == 0
       && vsepc == 0 && vscause == 0 && vstval == 0 && vsip == 0 && vsatp == 0
-      && vstimecmp == 0
+      && vstimecmp == 0 && vsiselect == 0
   }
 
   /// rv64: whether inherited supervisor and hypervisor state-enable control is
@@ -2638,13 +2790,17 @@ public enum SoftRebootTrampolineEntryControl {
   /// reductions must be zero: an enabled identity is dormant interrupt policy
   /// of the replaced kernel, while a pending edge is an unclaimed message
   /// whose attribution belongs to the machine being replaced. The indirect
-  /// selector is deliberately not sampled: it is only the cursor of the
-  /// `siselect`/`sireg` window, not interrupt-file state, and every use
-  /// publishes its selector before accessing the register it names.
+  /// selector is not file contents, but it is still control of the indirect
+  /// window: it decides which register the next `sireg` access names. It is
+  /// therefore sampled as `selector` and must be exactly zero, selecting no
+  /// interrupt-file register until the entered kernel publishes a cursor of
+  /// its own. A residue could otherwise reinterpret the first indirect access
+  /// as state of the machine being replaced.
   public static func rv64InterruptFileNeutral(
-    delivery: UInt64, threshold: UInt64, pendingOr: UInt64, enableOr: UInt64
+    delivery: UInt64, threshold: UInt64, pendingOr: UInt64, enableOr: UInt64,
+    selector: UInt64
   ) -> Bool {
-    delivery == 0 && threshold == 1 && pendingOr == 0 && enableOr == 0
+    delivery == 0 && threshold == 1 && pendingOr == 0 && enableOr == 0 && selector == 0
   }
 
   /// Whether the sampled non-argument integer registers are neutral.

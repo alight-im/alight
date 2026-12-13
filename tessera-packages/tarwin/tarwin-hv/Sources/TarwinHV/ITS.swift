@@ -610,6 +610,16 @@ public struct VGicv3ITS {
     slotIndex(device: device, event: event) != nil
   }
 
+  /// True when a live translation slot exists for the pair, regardless of
+  /// whether its collection currently has a redistributor target. Physical
+  /// edge delivery needs this target-independent fact: a blocked edge of an
+  /// existing translation and a spurious edge naming no translation at all
+  /// are different machine evidence even though neither latches.
+  public func translationExists(device: UInt32, event: UInt32) -> Bool {
+    guard let index = slotIndex(device: device, event: event) else { return false }
+    return slots[index].occupied
+  }
+
   public func invalidateDevice(_ device: UInt32) -> Bool {
     validDevice(device) && devices[Int(device)].valid
   }

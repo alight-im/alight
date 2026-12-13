@@ -1,7 +1,7 @@
 import Foundation
 import TarwinGPU
 @testable import TarwinGPUMemoryObjects
-@testable import TarwinKMetal
+import TarwinKMetal
 import XCTest
 
 /// A presentation backend whose device answers are scripted exactly. The
@@ -244,18 +244,22 @@ final class KMetalPresentationMemoryCompositionTests: XCTestCase {
   }
 
   func testForeignAllocationAdmissionNeverBeginsScanoutOrEncoding() {
-    withMemoryBackedPresentation { queue, accountant, textures, context, lease, admission in
-      let foreign = GpuKMetalMemoryAllocationAdmission(
-        ticket: KMetalMemoryAllocationTicket(raw: admission.ticket.raw + 1),
-        charge: admission.charge, backing: admission.backing)
-      let result = queue.present(
-        .texture(lease, foreign), deadline: 20, now: 1,
-        context: context, textures: &textures, accountant: &accountant)
-      XCTAssertEqual(result, .memoryRefused(.wrongComposition))
-      XCTAssertFalse(queue.scanoutOwned)
-      XCTAssertEqual(accountant.snapshot().useCount, 2)
-      XCTAssertEqual(queue.withBackend { $0.submitted.count }, 0)
-      endTexture(lease, textures: &textures, accountant: &accountant)
+    withMemoryBackedPresentation { queue, accountant, textures, context, lease, _ in
+      withChargedSystemComposition(allocationID: 142) { foreignAllocation, foreignProof, _ in
+        guard case .admitted(let foreign) = GpuKMetalMemoryComposition.admit(
+          allocation: foreignAllocation, backing: .system(foreignProof),
+          adapter: compositionAdapterFacts, accountant: &accountant, charge: 0x9701)
+        else { return XCTFail("foreign allocation admission refused") }
+        let result = queue.present(
+          .texture(lease, foreign), deadline: 20, now: 1,
+          context: context, textures: &textures, accountant: &accountant)
+        XCTAssertEqual(result, .memoryRefused(.wrongComposition))
+        XCTAssertFalse(queue.scanoutOwned)
+        XCTAssertEqual(accountant.snapshot().useCount, 2,
+          "validation began scanout ownership of the foreign allocation")
+        XCTAssertEqual(queue.withBackend { $0.submitted.count }, 0)
+        endTexture(lease, textures: &textures, accountant: &accountant)
+      }
     }
   }
 
@@ -315,8 +319,80 @@ final class KMetalPresentationMemoryCompositionTests: XCTestCase {
       XCTAssertEqual(
         queue.retire(textures: &textures, accountant: &accountant, drained: { true }),
         .retired(.scanoutEnded))
+      XCTAssertFalse(queue.scanoutOwned)
+      XCTAssertNil(queue.outstanding)
+      XCTAssertEqual(accountant.snapshot().useCount, initialUses)
       XCTAssertEqual(pins.ended, 1,
         "retirement consumed a timeline pin already ended by submission loss")
+      endTexture(lease, textures: &textures, accountant: &accountant)
+    }
+  }
+
+  func testFailedCompletionTransferPreservesExposureUntilPositiveRelease() {
+    withMemoryBackedPresentation { queue, accountant, textures, context, lease, admission in
+      let initialUses = accountant.snapshot().useCount
+      guard case .submitted(let frame) = queue.present(
+        .texture(lease, admission), deadline: 20, now: 1,
+        context: context, textures: &textures, accountant: &accountant)
+      else { return XCTFail("exact texture presentation refused") }
+      queue.withBackend { $0.events.append(.rendered(serial: frame.serial)) }
+      withCompositionAccountant { foreign in
+        let completed = queue.poll(now: 2, textures: &textures, accountant: &foreign)
+        XCTAssertEqual(completed.event, .gpuCompleted(frame, late: false))
+        XCTAssertEqual(completed.memory, .memoryLeaseInvalid)
+      }
+      XCTAssertTrue(queue.memoryLeaseInvalid)
+      XCTAssertTrue(queue.scanoutOwned,
+        "a failed atomic handoff must not drop scanout ownership")
+      XCTAssertFalse(queue.compositorOwned)
+      XCTAssertEqual(accountant.snapshot().useCount, initialUses + 1)
+
+      queue.withBackend { $0.events.append(.released(serial: frame.serial)) }
+      let released = queue.poll(now: 3, textures: &textures, accountant: &accountant)
+      XCTAssertEqual(released.event, .released(frame))
+      XCTAssertEqual(released.memory, .scanoutEnded,
+        "a failed atomic handoff must not leak the retained scanout reference")
+      XCTAssertFalse(queue.scanoutOwned)
+      XCTAssertFalse(queue.compositorOwned)
+      XCTAssertEqual(accountant.snapshot().useCount, initialUses)
+      endTexture(lease, textures: &textures, accountant: &accountant)
+    }
+  }
+
+  func testForeignAccountantCannotRetireFrameMemoryAndClosesNewPresentation() {
+    var backend = ScriptedPresentationBackend()
+    backend.submissions = [.fault]
+    withMemoryBackedPresentation(backend: backend) {
+      queue, accountant, textures, context, lease, admission in
+      let initialUses = accountant.snapshot().useCount
+      XCTAssertEqual(
+        queue.present(
+          .texture(lease, admission), deadline: 20, now: 1,
+          context: context, textures: &textures, accountant: &accountant),
+        .refused(.queueLost))
+      XCTAssertTrue(queue.scanoutOwned)
+      XCTAssertEqual(accountant.snapshot().useCount, initialUses + 1)
+
+      withCompositionAccountant { foreign in
+        XCTAssertEqual(
+          queue.retire(textures: &textures, accountant: &foreign, drained: { true }),
+          .memoryLeaseInvalid)
+      }
+      XCTAssertTrue(queue.memoryLeaseInvalid)
+      XCTAssertTrue(queue.scanoutOwned,
+        "failed validation preserved the ownership ticket as corruption evidence")
+      XCTAssertNotNil(queue.outstanding,
+        "the foreign accountant must not release the object reference either")
+      XCTAssertEqual(accountant.snapshot().useCount, initialUses + 1)
+      XCTAssertEqual(
+        queue.present(
+          .clear(0), deadline: 30, now: 2,
+          context: context, textures: &textures, accountant: &accountant),
+        .memoryRefused(.memoryLeaseInvalid))
+      XCTAssertEqual(
+        queue.retire(textures: &textures, accountant: &accountant, drained: { true }),
+        .retired(.scanoutEnded),
+        "the sticky corruption flag must not prevent exact exposure reduction")
       XCTAssertFalse(queue.scanoutOwned)
       XCTAssertNil(queue.outstanding)
       XCTAssertEqual(accountant.snapshot().useCount, initialUses)
@@ -347,6 +423,46 @@ final class KMetalPresentationMemoryCompositionTests: XCTestCase {
       XCTAssertEqual(accountant.snapshot().useCount, initialUses)
       XCTAssertEqual(queue.withBackend { $0.submitted.count }, 0,
         "the deadline failure still reached the device")
+      endTexture(lease, textures: &textures, accountant: &accountant)
+    }
+  }
+
+  func testDeferredPublicationCarriesScanoutMemoryToTheExactPublishedSerial() {
+    withMemoryBackedPresentation { queue, accountant, textures, context, lease, admission in
+      let initialUses = accountant.snapshot().useCount
+      let waitPoint = KMetalTimelinePoint(timeline: 81, value: 6)
+      XCTAssertNil(queue.wait(on: waitPoint, context: context))
+      guard case .submitted(let waiting) = queue.present(
+        .texture(lease, admission), deadline: 30, now: 1,
+        context: context, textures: &textures, accountant: &accountant)
+      else { return XCTFail("deferred texture presentation refused") }
+      XCTAssertEqual(waiting.serial, 0)
+      XCTAssertTrue(queue.scanoutOwned)
+      XCTAssertEqual(queue.withBackend { $0.submitted.count }, 0)
+
+      let publishedEvent = queue.service(
+        now: 2, textures: &textures, accountant: &accountant,
+        reached: { $0 == waitPoint }, signal: { _ in })
+      guard case .deferredPublication(let published) = publishedEvent.event
+      else { return XCTFail("satisfied wait did not publish the memory-backed frame") }
+      XCTAssertEqual(publishedEvent.memory, .none)
+      XCTAssertEqual(published.signalValue, waiting.signalValue)
+      XCTAssertNotEqual(published.serial, 0)
+      XCTAssertTrue(queue.scanoutOwned)
+      XCTAssertFalse(queue.compositorOwned)
+      XCTAssertEqual(accountant.snapshot().useCount, initialUses + 1)
+
+      queue.withBackend {
+        $0.events.append(.rendered(serial: published.serial))
+        $0.events.append(.released(serial: published.serial))
+      }
+      XCTAssertEqual(
+        queue.poll(now: 3, textures: &textures, accountant: &accountant).memory,
+        .compositorBegan)
+      XCTAssertEqual(
+        queue.poll(now: 4, textures: &textures, accountant: &accountant).memory,
+        .compositorEnded)
+      XCTAssertEqual(accountant.snapshot().useCount, initialUses)
       endTexture(lease, textures: &textures, accountant: &accountant)
     }
   }

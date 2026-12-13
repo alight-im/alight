@@ -1039,13 +1039,15 @@ public enum GpuKMetalMemoryComposition {
     return GpuKMetalCompositorLease(allocation: lease.allocation, compositor: compositor)
   }
 
-  /// End scanout ownership without GPU completion: the frame failed
-  /// explicitly, its submission was never published, or the queue drained
-  /// under reset. Failure ends memory ownership by the same exact drain as
-  /// success; nothing here completes or advances the frame's timeline. The
-  /// ticket is validated against its allocation and kind before it is
-  /// consumed, so a stale or foreign lease ends nothing. False when the
-  /// lease named no live scanout use of its allocation.
+  /// End scanout ownership without GPU completion after the composition has
+  /// positive evidence that the GPU no longer owns the frame: publication
+  /// never happened, or reset/teardown drain completed. This primitive does
+  /// not decide an ambiguous explicit failure or transport loss; the caller
+  /// supplies that provenance and holds ownership until the evidence exists.
+  /// Nothing here completes or advances the frame's timeline. The ticket is
+  /// validated against its allocation and kind before it is consumed, so a
+  /// stale or foreign lease ends nothing. False when the lease named no live
+  /// scanout use of its allocation.
   public static func endScanout(
     _ lease: GpuKMetalScanoutLease,
     accountant: inout KMetalMemoryAccountant

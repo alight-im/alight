@@ -78,8 +78,8 @@ public struct GpuSharedVirtualPublicationEntry: ~Copyable {
   }
 }
 
-/// The fixed dispatch table beneath a kernel composition's already formed
-/// `GpuSharedVirtualDevicePublish` function.
+/// The fixed dispatch table beneath a kernel composition's static
+/// shared-virtual publication operation.
 ///
 /// A PRI or ATS service knows the device group of the request. This table
 /// turns that identity into the one pinned adapter for the group without

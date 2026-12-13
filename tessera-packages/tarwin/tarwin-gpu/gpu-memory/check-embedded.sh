@@ -53,13 +53,21 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinSyncCalls tarwin-syscall/providers/Sources/TarwinSyncCalls
     compile_module TarwinKernelCalls tarwin-syscall/providers/Sources/TarwinKernelCalls
     compile_module TarwinCallKernel tarwin-syscall/providers/Sources/TarwinCallKernel
+    compile_module TarwinSecurityKernel tarwin-security/security-kernel/Sources/TarwinSecurityKernel
     compile_module TarwinDeviceKernel tarwin-device/kernel/Sources/TarwinDeviceKernel
     compile_module TarwinGPU tarwin-gpu/Sources/TarwinGPU ""
     compile_module TarwinGPUKernel tarwin-gpu/gpu-kernel/Sources/TarwinGPUKernel
     compile_module TarwinMM tarwin-mm/Sources/TarwinMM
+    compile_module TarwinMMVirt tarwin-mm/virt/Sources/TarwinMMVirt
+    compile_module TarwinMMReclaim tarwin-mm/reclaim/Sources/TarwinMMReclaim
+    compile_module TarwinMMVirtReclaim tarwin-mm/virt/Sources/TarwinMMVirtReclaim
+    compile_module TarwinMMCalls tarwin-mm/calls/Sources/TarwinMMCalls
+    compile_module TarwinMemoryKernel tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel
     compile_module TarwinGPUMemory tarwin-gpu/gpu-memory/Sources/TarwinGPUMemory
+    compile_module TarwinGPUMemoryKernel tarwin-gpu/gpu-memory/Sources/TarwinGPUMemoryKernel
+    compile_module TarwinGPUMemoryKernelProbe tarwin-gpu/gpu-memory/EmbeddedKernel
     # Specialize the machine-composition witnesses with one concrete machine;
     # generic module typechecking alone does not prove their embedded code.
     compile_module TarwinGPUMemoryProbe tarwin-gpu/gpu-memory/Embedded
-    echo "Compiled TarwinGPUMemory: $target"
+    echo "Compiled TarwinGPUMemory and TarwinGPUMemoryKernel: $target"
 done

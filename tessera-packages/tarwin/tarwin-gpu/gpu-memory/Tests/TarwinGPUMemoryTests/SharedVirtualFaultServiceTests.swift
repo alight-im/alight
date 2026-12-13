@@ -35,7 +35,6 @@ final class SharedVirtualFaultServiceTests: XCTestCase {
 
     func serviceSharedVirtualDeviceFault(
       _ request: DevicePageRequest,
-      publishDevice: @escaping GpuSharedVirtualDevicePublish,
       fileReadAhead: FileReadAheadContext?,
       invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
     ) -> GpuSharedVirtualFaultAttempt? {
@@ -50,7 +49,6 @@ final class SharedVirtualFaultServiceTests: XCTestCase {
 
     func serviceSharedVirtualDeviceFaultWaitingForMemory(
       _ request: DevicePageRequest,
-      publishDevice: @escaping GpuSharedVirtualDevicePublish,
       fileReadAhead: FileReadAheadContext?,
       invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
     ) -> ObjectFaultResolution? {
@@ -70,15 +68,6 @@ final class SharedVirtualFaultServiceTests: XCTestCase {
       recorder: recorder, objectProcess: process, memorySpace: memorySpace, epoch: 77)
   }
 
-  private func publish(
-    _ publication: GpuSharedVirtualDevicePublication, _ shared: () -> Bool
-  ) -> GpuSharedVirtualDevicePublicationProof? {
-    guard shared() else { return nil }
-    return GpuSharedVirtualDevicePublicationProof(
-      consumer: publication.consumer, pageBase: publication.pageBase,
-      permission: publication.permission)
-  }
-
   func testNonwaitingServiceBuildsTheExactDirectedRequestAndAcceptsWriteEvidence() {
     let host = SharedHost(bindings: 4)
     let process: UInt64 = 9
@@ -95,7 +84,7 @@ final class SharedVirtualFaultServiceTests: XCTestCase {
       machine.serviceSharedVirtualDevicePage(
         domain: host.domain.pointee, objectProcess: process,
         address: sharedBase + 8192, access: [.read, .write],
-        kind: .pageRequestInterface, publishDevice: publish,
+        kind: .pageRequestInterface,
         fileReadAhead: FileReadAheadContext(qos: .userInitiated, reservePages: 2)))
     XCTAssertEqual(recorder.requests.count, 1)
     XCTAssertEqual(recorder.requests[0].device, sharedGroup)
@@ -122,7 +111,7 @@ final class SharedVirtualFaultServiceTests: XCTestCase {
       machine.serviceSharedVirtualDevicePageWaitingForMemory(
         domain: host.domain.pointee, objectProcess: process,
         address: sharedBase, access: [.read, .execute],
-        kind: .addressTranslationServices, publishDevice: publish))
+        kind: .addressTranslationServices))
     XCTAssertEqual(recorder.waitingRequests.count, 1)
     XCTAssertEqual(recorder.waitingRequests[0].kind, .addressTranslationServices)
 
@@ -130,12 +119,12 @@ final class SharedVirtualFaultServiceTests: XCTestCase {
     XCTAssertFalse(
       machine.serviceSharedVirtualDevicePageWaitingForMemory(
         domain: host.domain.pointee, objectProcess: process,
-        address: sharedBase, access: [.execute], publishDevice: publish))
+        address: sharedBase, access: [.execute]))
     recorder.refuse = true
     XCTAssertFalse(
       machine.serviceSharedVirtualDevicePageWaitingForMemory(
         domain: host.domain.pointee, objectProcess: process,
-        address: sharedBase, access: [.read], publishDevice: publish))
+        address: sharedBase, access: [.read]))
   }
 
   func testPressureMalformedIdentityAndForeignProcessNeverReachTheMemoryOwner() {
@@ -150,18 +139,18 @@ final class SharedVirtualFaultServiceTests: XCTestCase {
     XCTAssertFalse(
       machine.serviceSharedVirtualDevicePage(
         domain: host.domain.pointee, objectProcess: process,
-        address: sharedBase, access: [.read], publishDevice: publish))
+        address: sharedBase, access: [.read]))
     XCTAssertEqual(recorder.requests.count, 1)
     recorder.waitForMemory = false
 
     XCTAssertFalse(
       machine.serviceSharedVirtualDevicePage(
         domain: host.domain.pointee, objectProcess: process,
-        address: sharedBase, access: [.write, .execute], publishDevice: publish))
+        address: sharedBase, access: [.write, .execute]))
     XCTAssertFalse(
       machine.serviceSharedVirtualDevicePage(
         domain: host.domain.pointee, objectProcess: process + 1,
-        address: sharedBase, access: [.read], publishDevice: publish))
+        address: sharedBase, access: [.read]))
     XCTAssertEqual(recorder.requests.count, 1)
   }
 }

@@ -132,11 +132,22 @@ public func pathIsWritable(prefix: String, path: String) -> Bool {
   prefix.isEmpty || path == prefix || path.hasPrefix("\(prefix)/")
 }
 
-/// `in_shared_domain`: a workspace lives in the shared domain when its
-/// folder sits in the domain's folder under CloudStorage, not directly in
-/// CloudStorage as the old one-domain-per-workspace layout had it.
+/// `in_shared_domain`: a workspace lives in the shared domain when macOS
+/// put its visible folder in the domain's folder under CloudStorage, not
+/// directly in CloudStorage as the old one-domain-per-workspace layout had
+/// it. A plain folder or FSKit workspace that merely sits inside another
+/// cloud provider's folder is not Cairn's retired File Provider projection:
+/// the record must also be the non-full folder projection with a separate
+/// backing shadow.
 public func inSharedDomain(_ state: WorkspaceState) -> Bool {
-  guard !state.full, state.requestedRoot != nil else { return false }
+  // Plain folders keep their files at `root`, and FSKit volumes are the
+  // replacement projection; neither is part of the retired provider merely
+  // because the user put one inside another provider's CloudStorage folder.
+  // The shared File Provider domain is the case with a separate backing
+  // shadow (`files`) whose visible root macOS replaced.
+  guard !state.full, state.projection == .folder, state.requestedRoot != nil,
+    state.files != nil
+  else { return false }
   return URL(fileURLWithPath: state.root, isDirectory: true)
     .deletingLastPathComponent()
     .deletingLastPathComponent()

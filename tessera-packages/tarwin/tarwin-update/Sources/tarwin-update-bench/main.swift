@@ -445,19 +445,20 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// Banked exception, auxiliary/deferred fault, trap-vector and
-// interrupt-enable neutrality is a fixed twenty-control-word sample across
+// Banked exception, auxiliary/deferred fault, trap-vector, trap-frame and
+// interrupt-enable neutrality is a fixed twenty-four-control-word sample across
 // the three reference ISAs: aarch64's four live and four dormant exception-
 // evidence words, four live/dormant auxiliary fault-status words, one
 // physical deferred-error syndrome word and its live and dormant vector
 // bases, x64's IDTR base and limit, and rv64's trap vector,
-// supervisor scratch and supervisor interrupt-enable file. The predicates
+// supervisor scratch, three live trap-frame words, live countdown cursor and
+// supervisor interrupt-enable file. The predicates
 // run in the same failure-edge class because a sample is useful only before
 // the entered kernel installs its own trap composition.
 for samples in [1_024, 16_384] {
   measure(
     "trampoline trap-control residue, \(samples) samples",
-    units: samples * 20, unit: "control word"
+    units: samples * 24, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -470,7 +471,10 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(vbarEL2: 0, vbarEL12: 0),
         SoftRebootTrampolineEntryControl.x64InterruptVectorNeutral(idtBase: 0, idtLimit: 0),
         SoftRebootTrampolineEntryControl.rv64TrapControlNeutral(stvec: 0, sie: 0),
-        SoftRebootTrampolineEntryControl.rv64SupervisorScratchNeutral(sscratch: 0)
+        SoftRebootTrampolineEntryControl.rv64SupervisorScratchNeutral(sscratch: 0),
+        SoftRebootTrampolineEntryControl.rv64SupervisorTrapFrameNeutral(
+          sepc: 0, scause: 0, stval: 0),
+        SoftRebootTrampolineEntryControl.rv64SupervisorTimerNeutral(stimecmp: UInt64.max)
       {
         total &+= 1
       }
@@ -565,23 +569,31 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// rv64 hypervisor-entry neutrality is likewise a fixed twenty-register
-// sample: hstatus plus hgatp and the eight machine control registers, beside
-// the ten-word dormant virtual-supervisor reset image the entered kernel can
-// observe before installing its hypervisor composition.
+// rv64 hypervisor-entry neutrality is likewise a fixed twenty-nine-register
+// sample: hstatus plus hgatp and the eight machine control registers, the
+// live hypervisor scratch word, two virtual-interrupt-enable evidence words,
+// three AIA injection-control/priority words,
+// two live hypervisor trap-evidence words and the eleven-word dormant virtual-supervisor reset
+// image the entered kernel can observe before installing its hypervisor
+// composition.
 for samples in [1_024, 16_384] {
   measure(
     "rv64 trampoline hypervisor residue, \(samples) samples",
-    units: samples * 20, unit: "control word"
+    units: samples * 29, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.rv64HypervisorControlNeutral(
         hstatus: 2 << 32, hgatp: 0, hedeleg: 0, hideleg: 0, hvip: 0, hie: 0,
         hcounteren: 0, henvcfg: 0, hgeie: 0, htimedelta: 0),
+        SoftRebootTrampolineEntryControl.rv64HypervisorScratchNeutral(hscratch: 0),
+        SoftRebootTrampolineEntryControl.rv64VirtualInterruptEnableNeutral(hvien: 0, fixedOnes: 0),
+        SoftRebootTrampolineEntryControl.rv64HypervisorTrapEvidenceNeutral(htval: 0, htinst: 0),
+        SoftRebootTrampolineEntryControl.rv64VirtualInterruptControlNeutral(
+          hvictl: 0, hviprio1: 0, hviprio2: 0),
         SoftRebootTrampolineEntryControl.rv64GuestSystemStateNeutral(
           vsstatus: 2 << 32, vsie: 0, vstvec: 0, vsscratch: 0, vsepc: 0,
-          vscause: 0, vstval: 0, vsip: 0, vsatp: 0, vstimecmp: 0)
+          vscause: 0, vstval: 0, vsip: 0, vsatp: 0, vstimecmp: 0, vsiselect: 0)
       {
         total &+= 1
       }
@@ -618,12 +630,12 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "rv64 trampoline interrupt-file residue, \(samples) samples",
-    units: samples * 4, unit: "control word"
+    units: samples * 5, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.rv64InterruptFileNeutral(
-        delivery: 0, threshold: 1, pendingOr: 0, enableOr: 0)
+        delivery: 0, threshold: 1, pendingOr: 0, enableOr: 0, selector: 0)
       {
         total &+= 1
       }
@@ -720,18 +732,19 @@ for samples in [1_024, 16_384] {
 // matrix lane reductions and four hypervisor
 // translation/trap controls, five active PMU control words, one activity-monitor
 // user-access word and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
-// one x64 page-fault linear-address evidence word, exact x64 user/supervisor
+// one x64 page-fault linear-address evidence word, one x64 task-priority
+// interrupt-acceptance control word, exact x64 user/supervisor
 // XSAVE component control, x64 vector-lane,
 // user-key, AMX tile, APX extended-integer, user-wait/monitor, ENQCMD-identity and MPX supervisor-bounds residue, dormant x64 supervisor-key policy, one rv64
 // supervisor counter-enable word, rv64's eager FS/VS boot fields, rv64's
-// ten-word dormant virtual-supervisor reset image and rv64's seven-word
+// eleven-word dormant virtual-supervisor reset image and rv64's seven-word
 // scalar floating-point/vector lane image. The batch sizes show
 // the proof cost stays proportional to entries
 // validated, never to machine counter count.
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 137, unit: "control word"
+    units: samples * 139, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -786,6 +799,7 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(xfd: 0),
         SoftRebootTrampolineEntryControl.x64ExtendedStateFaultEvidenceNeutral(xfdError: 0),
         SoftRebootTrampolineEntryControl.x64PageFaultAddressNeutral(cr2: 0),
+        SoftRebootTrampolineEntryControl.x64TaskPriorityControlNeutral(cr8: 0),
         SoftRebootTrampolineEntryControl.x64VectorStateNeutral(
           x87Control: 0x37f, x87Status: 0, x87Tag: 0xffff, mxcsr: 0x1f80,
           x87ExceptionOr: 0, x87DataOr: 0, xmmOr: 0, ymmOr: 0, zmmOr: 0, opmaskOr: 0),
@@ -836,7 +850,7 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: 0, sstatus: 0x6600),
         SoftRebootTrampolineEntryControl.rv64GuestSystemStateNeutral(
           vsstatus: 2 << 32, vsie: 0, vstvec: 0, vsscratch: 0, vsepc: 0,
-          vscause: 0, vstval: 0, vsip: 0, vsatp: 0, vstimecmp: 0),
+          vscause: 0, vstval: 0, vsip: 0, vsatp: 0, vstimecmp: 0, vsiselect: 0),
         SoftRebootTrampolineEntryControl.rv64FloatingPointVectorStateNeutral(
           floatingPointOr: 0, fcsr: 0, vectorOr: 0, vectorType: 0,
           vectorLength: 0, vectorStart: 0, vectorCSR: 0)

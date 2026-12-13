@@ -1222,6 +1222,21 @@ private final class SerialTreeWorkExecutor: @unchecked Sendable {
   func run(_ url: URL, operation: @escaping @Sendable (URL) -> UInt64) async -> UInt64 {
     await run { operation(url) }
   }
+
+  /// A throwing piece of tree work, still off the daemon actor: migration
+  /// can walk a large backing tree and must not turn that scan into a
+  /// control-plane outage.
+  func runThrowing<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+      queue.async {
+        do {
+          continuation.resume(returning: try operation())
+        } catch {
+          continuation.resume(throwing: error)
+        }
+      }
+    }
+  }
 }
 
 /// The daemon: keeps every workspace mounted and answers the `cairn`
@@ -1275,6 +1290,10 @@ public actor Daemon {
   private let workspaceUpkeep: @Sendable (Workspace) async -> String?
   /// Set by `stop`: the daemon finishes what runs and takes nothing new.
   private var stopping = false
+  /// Migration failures already logged for each retired-provider workspace,
+  /// so one unresolved filename collision cannot turn the retry loop into
+  /// the same log spam the domain cleanup backoff exists to stop.
+  private var fileProviderMigrationFailureLogs: [String: Int] = [:]
   /// Set by the control loop: when the last request arrived (epoch seconds).
   private var lastRequestAt = Control.nowSecs()
   /// Removes the app's File Provider domains. They are the machine's, not
@@ -1420,7 +1439,7 @@ public actor Daemon {
     // off the actor only when it was possible, and use the post-migration
     // registry for both the pending paths and the reconnect pass.
     let restoredStates: [WorkspaceState]
-    if states.contains(where: { $0.root.contains("/Library/CloudStorage/") }) {
+    if states.contains(where: { isRetiredFileProviderWorkspace($0) }) {
       restoredStates = await Self.treeWorkExecutor.run { self.store.loadWorkspaces() }
     } else {
       restoredStates = states
@@ -1445,13 +1464,18 @@ public actor Daemon {
   /// of moving it out. Any other daemon (a second home, a test, a fresh
   /// build run beside the installed one) leaves them alone: removing them
   /// from there pulled the domain out from under the home still using it.
-  func leaveFileProvider() async {
+  ///
+  /// One pass answers true while provider work remains, so the maintenance
+  /// loop retries it without a daemon restart.
+  @discardableResult
+  package func leaveFileProvider() async -> Bool {
     let states = await Self.treeWorkExecutor.run { self.store.loadWorkspaces() }
-    await leaveFileProvider(states)
+    return await leaveFileProvider(states)
   }
 
-  func leaveFileProvider(_ states: [WorkspaceState]) async {
-    let inProvider = states.filter { $0.root.contains("/Library/CloudStorage/") }
+  @discardableResult
+  package func leaveFileProvider(_ states: [WorkspaceState]) async -> Bool {
+    let inProvider = states.filter { isRetiredFileProviderWorkspace($0) }
     let backoffURL = store.home.appendingPathComponent("file-provider-cleanup.kten")
     // A recorded cleanup failure is retried even once every workspace has
     // been moved out: the migration is exactly what makes the domains
@@ -1461,31 +1485,69 @@ public actor Daemon {
     // the machine-wide cleanup it started.
     guard !inProvider.isEmpty
       || FileManager.default.fileExists(atPath: backoffURL.path(percentEncoded: false))
-    else { return }
-    #if canImport(FileProvider)
-      for var state in inProvider {
-        let from = state.root
-        let root = migrationRoot(for: state)
-        do {
-          try releaseBacking(root: root, files: state.filesURL)
-          state.root = root.path(percentEncoded: false)
-          state.requestedRoot = nil
-          state.files = nil
-          try store.saveWorkspace(state)
-          FileHandle.standardError.write(Data(
-            "cairnd: moved \(state.id) out of File Provider; it is at \(root.path(percentEncoded: false))\n".utf8))
-        } catch {
+    else { return false }
+    var migrationFailed = false
+    for var state in inProvider {
+      let from = state.root
+      let root = migrationRoot(for: state)
+      do {
+        let files = state.filesURL
+        try await Self.treeWorkExecutor.runThrowing {
+          try releaseBacking(root: root, files: files)
+        }
+        state.root = root.path(percentEncoded: false)
+        state.requestedRoot = nil
+        state.files = nil
+        try store.saveWorkspace(state)
+        fileProviderMigrationFailureLogs.removeValue(forKey: state.id)
+        FileHandle.standardError.write(Data(
+          "cairnd: moved \(state.id) out of File Provider; it is at \(root.path(percentEncoded: false))\n".utf8))
+      } catch {
+        migrationFailed = true
+        let failures = (fileProviderMigrationFailureLogs[state.id] ?? 0) + 1
+        fileProviderMigrationFailureLogs[state.id] = failures
+        if failures <= 2 || failures % 20 == 0 {
           FileHandle.standardError.write(Data(
             "cairnd: could not move \(from) out of File Provider: \(error)\n".utf8))
         }
       }
-    #endif
-      do {
-        try await removeFileProviderDomains(store)
-      } catch {
-        FileHandle.standardError.write(Data(
-          "cairnd: could not remove Cairn File Provider domains: \(error)\n".utf8))
-      }
+    }
+    // The domains are the projection those workspaces are still using. A
+    // migration that cannot complete (most importantly a filename collision
+    // it correctly refuses to overwrite) must leave them registered: removing
+    // them anyway would make the workspace disappear while its only safe copy
+    // is still in the backing shadow. The maintenance loop retries after the
+    // collision is resolved.
+    guard !migrationFailed else { return true }
+    do {
+      try await removeFileProviderDomains(store)
+    } catch {
+      FileHandle.standardError.write(Data(
+        "cairnd: could not remove Cairn File Provider domains: \(error)\n".utf8))
+      return true
+    }
+    // A cleanup skipped for its recorded backoff still has work to finish;
+    // the projection removes that record only after the domains are gone.
+    return FileManager.default.fileExists(atPath: backoffURL.path(percentEncoded: false))
+  }
+
+  /// Whether this record is one the retired provider made. macOS replaced
+  /// its root with the domain's CloudStorage folder, kept the requested
+  /// folder in `requestedRoot`. File Provider was the projection with a
+  /// separate backing shadow, and the two root spellings differ because
+  /// macOS — not the user's own mount request — chose the visible one.
+  /// Those facts together matter: iCloud Drive and every other cloud
+  /// provider share `Library/CloudStorage`, so a plain workspace a user put
+  /// in one must never be "migrated" out of it, and an FSKit volume there
+  /// is already the replacement rather than the retired projection. This is
+  /// deliberately broader than
+  /// `inSharedDomain`: migration also owes the legacy one-domain-per-
+  /// workspace layout, whose root sat directly below CloudStorage.
+  private func isRetiredFileProviderWorkspace(_ state: WorkspaceState) -> Bool {
+    guard let requestedRoot = state.requestedRoot else { return false }
+    return state.projection == .folder && !state.full && state.files != nil
+      && Control.norm(requestedRoot) != Control.norm(state.root)
+      && state.root.contains("/Library/CloudStorage/")
   }
 
   /// The real folder a File Provider workspace's files move to: the
@@ -1855,6 +1917,17 @@ public actor Daemon {
   /// Brings one workspace up: a `Workspace` plus, unless it is a `--dangerous-full-download`
   /// plain folder, the platform projection that shows it.
   private func connect(_ state: WorkspaceState) async throws -> Workspace {
+    // A workspace still inside the retired provider is not a plain backing
+    // workspace yet: its visible tree belongs to the provider domain and its
+    // backing shadow is the migration's input. Connecting it as a plain one
+    // would let the daemon write the shadow underneath that projection and,
+    // worse, leave a live object pointing at both after a deferred migration
+    // moves the shadow away. Migration reconnects it once its record names
+    // the real folder.
+    guard !isRetiredFileProviderWorkspace(state) else {
+      throw ClientError(
+        "\(state.root) is still waiting for its File Provider data to move out")
+    }
     if let existing = live.first(where: { $0.workspaceId == state.id }) {
       return existing
     }
@@ -2182,10 +2255,29 @@ public actor Daemon {
         }
         throw error
       }
+      let wasRetiredFileProvider = isRetiredFileProviderWorkspace(state)
+      fileProviderMigrationFailureLogs.removeValue(forKey: state.id)
       forgetMissingWorkspace(state)
       pendingRoots.remove(Control.norm(state.root))
       if let requestedRoot = state.requestedRoot {
         pendingRoots.remove(Control.norm(requestedRoot))
+      }
+      // Unmounting a workspace whose migration was still pending is that
+      // migration: its backing has just been released to the requested
+      // folder. When it was the last one, the machine-wide domains have no
+      // remaining user and the startup migration loop must not be their only
+      // chance to go. Cleanup failure is deliberately not an unmount
+      // failure — the workspace data is already safe — but the projection's
+      // backoff record keeps the retry alive.
+      if wasRetiredFileProvider,
+        !store.loadWorkspaces().contains(where: { isRetiredFileProviderWorkspace($0) })
+      {
+        do {
+          try await removeFileProviderDomains(store)
+        } catch {
+          FileHandle.standardError.write(Data(
+            "cairnd: could not remove Cairn File Provider domains: \(error)\n".utf8))
+        }
       }
       return .object(["root": .string(state.root), "repo": .string(state.repo)])
     }
@@ -2743,6 +2835,7 @@ public actor Daemon {
     keepCredentialsCurrent()
     trimCacheRegularly()
     keepFileSystemsMounted()
+    keepFileProviderMigrationMoving()
     // Rust blocks in `incoming_requests` and spawns a thread per request.
     // The blocking `accept` must run on a real thread, not merely a detached
     // task: on Linux a blocking task can occupy the cooperative executor that
@@ -2990,6 +3083,38 @@ public actor Daemon {
         }
       }
     #endif
+  }
+
+  /// Retries File Provider migration and domain cleanup while either has
+  /// work left. Restore does the first pass; if a collision is fixed hours
+  /// later, or the provider service recovers after its recorded backoff, the
+  /// daemon finishes the migration it already started rather than waiting for
+  /// a restart. The loop ends once no workspace and no cleanup record mention
+  /// the provider — no recurring scan of machine state after the migration is
+  /// over.
+  private func keepFileProviderMigrationMoving() {
+    let retryDelay = Duration.seconds(300)
+    Task.detached { [self] in
+      while true {
+        do {
+          try await Task.sleep(for: .seconds(5))
+        } catch {
+          return
+        }
+        if await self.stopping {
+          return
+        }
+        if await !self.restoring {
+          let remaining = await self.leaveFileProvider()
+          guard remaining else { return }
+          do {
+            try await Task.sleep(for: retryDelay)
+          } catch {
+            return
+          }
+        }
+      }
+    }
   }
 
   #if os(macOS)

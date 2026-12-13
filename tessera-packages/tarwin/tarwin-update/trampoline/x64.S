@@ -35,7 +35,8 @@
  * vendor-exact
  * compatibility-entry/SYSENTER and segment-base control, AMD SVM host-state
  * ownership, RFLAGS interrupt/direction/I/O-privilege/nested-task/
- * alignment-check control and the descriptor tables belong to the
+ * alignment-check control, task-priority interrupt acceptance and the
+ * descriptor tables belong to the
  * old kernel and are turned off. Architectural
  * performance-monitor counting, sticky overflow state, dormant PEBS/IBS
  * statistical-profiling composition and Hardware Feedback Interface table
@@ -2067,6 +2068,20 @@ tarwin_soft_reboot_install:
  * Arithmetic flags become zero in the image but remain outside the ownership
  * proof because they are transient results rather than machine control.
  *
+ * CR8 is the second half of the processor's interrupt-acceptance control:
+ * where RFLAGS.IF is the mask, the task-priority register decides which
+ * interrupt priorities can deliver at all once that mask opens.  It is a
+ * control register of long mode, not memory-mapped local-APIC device state
+ * of the step-3 quiesce, so the exact boot boundary applies to it here: the
+ * architectural reset value zero passes every priority, and any nonzero
+ * inherited priority would keep suppressing deliveries inside the entered
+ * kernel's own interrupt composition.  The write belongs with the RFLAGS
+ * image before the LASS clear: nothing after it can re-arm the register
+ * because no interrupt handler, user execution or old-kernel code runs
+ * there, and the copied page itself is exactly occupied, so this word is
+ * helper-owned.  The zeroing XOR rewrites only the transient arithmetic
+ * flags, never the persistent control bits the image just established.
+ *
  * With interrupts already masked at their controllers, every other processor
  * held and user execution stopped, clearing LASS here exposes no low-half
  * access to user code: the next control-register write is followed only by
@@ -2083,6 +2098,13 @@ tarwin_soft_reboot_x64_enter:
     cli
     lea tarwin_soft_reboot_x64_flags(%rip), %rsp
     popfq                           /* exactly the architectural control-neutral image */
+    /* CR8 is the interrupt-priority acceptance mask, control state of the
+     * same processor boundary as the RFLAGS image above.  Long mode makes
+     * the register architectural; zero is the reset state that passes every
+     * priority, inert here because IF is clear and the copied page installs
+     * the null interrupt table before any event could deliver. */
+    xor %eax, %eax
+    mov %rax, %cr8
     mov %cr4, %rax
     btr $27, %rax
     mov %rax, %cr4

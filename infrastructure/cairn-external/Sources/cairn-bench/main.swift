@@ -456,6 +456,22 @@ private struct RestoreBenchPlatform: WorkspacePlatform {
   }
 }
 
+/// A File Provider migration running beside control-plane pings. The count
+/// and longest ping are the benchmark's evidence: a migration that holds the
+/// daemon actor through a large tree walk answers no ping until it is over.
+private actor ProviderMigrationBenchProgress {
+  private(set) var finished = false
+  private(set) var longestPingNanoseconds: UInt64 = 0
+
+  func finish() {
+    finished = true
+  }
+
+  func recordPing(nanoseconds: UInt64) {
+    longestPingNanoseconds = max(longestPingNanoseconds, nanoseconds)
+  }
+}
+
 /// One upkeep check held open until the benchmark has measured whether the
 /// other workspaces still finish behind it.
 private actor UpkeepBenchGate {
@@ -607,6 +623,8 @@ func usage() -> Never {
                           resolving to one stable reconnect each
     daemon-upkeep         --workspaces upkeep checks with the first held open;
                           elapsed until every other workspace finishes
+    provider-migration    --files backing files moving out of File Provider;
+                          `changes` is how many control pings answered meanwhile
     credential-maintenance  --files daemon maintenance checks against an unchanged,
                           unexpired credential (one config stat each, no request)
     credential-refresh-backoff  --files fresh-client maintenance checks after a
@@ -1532,6 +1550,81 @@ do {
         return finished
       }
       await gate.release()
+    }
+  }
+
+  if options.cases.contains("provider-migration") {
+    guard options.files >= 1_000 else {
+      throw ClientError("provider-migration needs --files of at least 1000")
+    }
+    // A retiring provider can have a build-tree-sized backing shadow. Moving
+    // it is necessarily filesystem work proportional to that shadow, but it
+    // is not control-plane work: `ping` must keep answering throughout the
+    // move. If the walk runs on the daemon actor, the loop below cannot
+    // record even one ping before migration finishes.
+    for repeatIndex in 0..<options.repeats {
+      let migrationHome = options.root.appendingPathComponent(
+        "provider-migration-home-\(repeatIndex)", isDirectory: true)
+      let migrationFiles = options.root.appendingPathComponent(
+        "provider-migration-backing-\(repeatIndex).files", isDirectory: true)
+      let requested = options.root.appendingPathComponent(
+        "provider-migration-restored-\(repeatIndex)", isDirectory: true)
+      let visible = options.root.appendingPathComponent(
+        "provider-migration-cloud-\(repeatIndex)/Library/CloudStorage/Cairn/ws", isDirectory: true)
+      _ = try await writeTree(
+        root: migrationFiles, files: options.files, fileBytes: options.fileBytes)
+      let store = LocalStore(home: migrationHome)
+      var state = WorkspaceState(
+        id: "provider-migration-\(repeatIndex)", repo: "bench",
+        root: visible.path(percentEncoded: false), base: 1, populated: [""])
+      state.requestedRoot = requested.path(percentEncoded: false)
+      state.files = migrationFiles.path(percentEncoded: false)
+      try store.saveWorkspace(state)
+      let daemon = Daemon(
+        store: store, api: BenchApi(items: []),
+        removeFileProviderDomains: { _ in },
+        removeTreeOperation: { _ in 0 }, treeBytesOperation: { _ in 0 },
+        platform: BackingPlatform(store: store),
+        reconnectDelaySeconds: { _ in 0.01 })
+      let progress = ProviderMigrationBenchProgress()
+      let migration = Task {
+        let remaining = await daemon.leaveFileProvider()
+        await progress.finish()
+        return remaining
+      }
+      let answeredPings = try await measure(
+        label: options.label, caseName: "provider-migration", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { pings in pings }
+      ) {
+        var pings = 0
+        while await !progress.finished {
+          let started = ContinuousClock.now
+          _ = try await daemon.handle("ping", .object([:]))
+          let elapsed = started.duration(to: ContinuousClock.now)
+          let nanoseconds = UInt64(elapsed.components.seconds) * 1_000_000_000
+            + UInt64(elapsed.components.attoseconds / 1_000_000_000)
+          await progress.recordPing(nanoseconds: nanoseconds)
+          pings += 1
+        }
+        return pings
+      }
+      let remaining = await migration.value
+      let migrated = store.loadWorkspace(id: state.id)
+      guard !remaining, migrated?.root == requested.path(percentEncoded: false),
+        migrated?.files == nil,
+        FileManager.default.fileExists(
+          atPath: requested.appendingPathComponent(repositoryPath(for: 0)).path(percentEncoded: false))
+      else {
+        throw ClientError("the provider migration benchmark left migration work behind")
+      }
+      if answeredPings == 0 {
+        throw ClientError("the daemon answered no control ping during provider migration")
+      }
+      let longestPing = await progress.longestPingNanoseconds
+      print(
+        "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"provider-migration-ping\",\"files\":\(options.files),\"repeat\":\(repeatIndex),\"answeredPings\":\(answeredPings),\"longestPingNanoseconds\":\(longestPing)}"
+      )
     }
   }
 

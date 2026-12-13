@@ -875,10 +875,14 @@ frame that misses its deadline or loses its protected path before
 publication never enters the device, so scanout ownership ends at that
 failure; explicit frame failure, uncertain submission failure, epoch loss
 or transport loss instead holds the reference until positive retirement
-drain evidence. The composition is a noncopyable fixed-state wrapper:
+drain evidence. If the exact scanout-to-compositor handoff fails, a later
+positive compositor release still consumes the retained scanout reference;
+it is the same allocation reference and the release proves sampling has
+ended. The composition is a noncopyable fixed-state wrapper:
 memory ownership cannot be duplicated, and a generation that stops
-resolving exactly closes the lane to new memory-backed presentation rather
-than dropping or double-consuming a reference. Object-backed timeline wait
+resolving exactly closes the lane to new presentation rather than
+dropping or double-consuming a reference, while service and exact
+retirement remain available to reduce exposure. Object-backed timeline wait
 and signal operations keep the underlying queue's exact pin lifetime: a pin
 begins only when the operation is admitted and ends once when the operation
 passes or queue loss drops it.

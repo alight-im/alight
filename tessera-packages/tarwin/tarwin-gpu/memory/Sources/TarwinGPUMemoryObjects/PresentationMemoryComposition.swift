@@ -37,7 +37,8 @@ public enum GpuKMetalPresentationMemoryPresent: Equatable {
 public enum GpuKMetalPresentationMemoryTransition: Equatable {
   /// No memory ownership transition was due.
   case none
-  /// Scanout ownership ended because the frame never reached the device or
+  /// Scanout ownership ended because the frame never reached the device,
+  /// because a positive compositor release followed a failed handoff, or
   /// because positive teardown drain evidence was consumed.
   case scanoutEnded
   /// GPU completion atomically transferred scanout ownership to the
@@ -96,7 +97,10 @@ public enum GpuKMetalPresentationMemoryRetirement: Equatable {
 ///
 /// GPU completion atomically transfers scanout ownership to compositor
 /// ownership through the accountant's generation-changing use transfer.
-/// Compositor release is the only ordinary end of that ownership. Deadline
+/// Compositor release is the only ordinary end of that ownership. If the
+/// atomic handoff itself fails validation, the scanout reference remains
+/// owned; a later positive compositor release still consumes that same
+/// allocation reference rather than leaking it until reset. Deadline
 /// and protection failure before publication end scanout ownership at once
 /// because the device never saw the frame. Explicit failure or transport
 /// loss does not drop ownership early: `retire` consumes it only with the
@@ -114,8 +118,8 @@ public struct GpuKMetalPresentationMemoryQueue<
   private var scanoutLease: GpuKMetalScanoutLease?
   private var compositorLease: GpuKMetalCompositorLease?
   /// True after exact memory ownership validation failed. The lane preserves
-  /// its tickets as corruption evidence and admits no further memory-backed
-  /// presentation; service and retirement remain available so the owner can
+  /// its tickets as corruption evidence and admits no further presentation;
+  /// service and retirement remain available so the owner can
   /// reduce device exposure.
   public private(set) var memoryLeaseInvalid = false
 
@@ -322,9 +326,20 @@ public struct GpuKMetalPresentationMemoryQueue<
       guard frameMatchesMemory(completed) else { return invalidateMemoryLease() }
       return transferScanoutMemory(accountant: &accountant)
     case .released(let released):
-      guard compositorLease != nil else { return scanoutLease == nil ? .none : invalidateMemoryLease() }
+      // A positive compositor release proves that the completed frame is no
+      // longer sampled. Normally that consumes compositor ownership. When an
+      // exact atomic handoff failed at GPU completion, scanout ownership was
+      // deliberately retained instead; it is the same allocation reference
+      // and the positive release is exact enough to consume it rather than
+      // leak memory until reset.
+      if compositorLease != nil {
+        guard scanoutLease == nil else { return invalidateMemoryLease() }
+        guard frameMatchesMemory(released) else { return invalidateMemoryLease() }
+        return releaseCompositorMemory(accountant: &accountant)
+      }
+      guard scanoutLease != nil else { return .none }
       guard frameMatchesMemory(released) else { return invalidateMemoryLease() }
-      return releaseCompositorMemory(accountant: &accountant)
+      return endScanoutMemory(accountant: &accountant)
     case .failed(let failed):
       if scanoutLease != nil || compositorLease != nil,
         !frameMatchesMemory(failed)
@@ -443,7 +458,6 @@ public struct GpuKMetalPresentationMemoryQueue<
     accountant: inout KMetalMemoryAccountant,
     drained: () -> Bool
   ) -> GpuKMetalPresentationMemoryRetirement {
-    guard !memoryLeaseInvalid else { return .memoryLeaseInvalid }
     guard queue.isLost else { return .refused }
     guard memoryLeaseResolves(accountant: accountant) else {
       memoryLeaseInvalid = true

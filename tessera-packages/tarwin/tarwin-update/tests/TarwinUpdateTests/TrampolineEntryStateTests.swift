@@ -1892,6 +1892,18 @@ import Testing
         cr2: 0xffff_ffff_ffff_ffff))
   }
 
+  /// x64 CR8 is exact: zero passes every interrupt priority as at reset,
+  /// and any surviving priority or reserved bit is interrupt-acceptance
+  /// control of the old machine.
+  @Test func x64TaskPriorityControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64TaskPriorityControlNeutral(cr8: 0))
+    #expect(!SoftRebootTrampolineEntryControl.x64TaskPriorityControlNeutral(cr8: 1))
+    #expect(!SoftRebootTrampolineEntryControl.x64TaskPriorityControlNeutral(cr8: 15))
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64TaskPriorityControlNeutral(
+        cr8: 0xffff_ffff_ffff_ffff))
+  }
+
   /// The x64 TSC-deadline timer is exact: zero is the disarmed state and any
   /// surviving deadline is countdown execution control of the old kernel.
   @Test func x64TscDeadlineNeutralStateIsExact() {
@@ -2081,6 +2093,40 @@ import Testing
     #expect(exact)
   }
 
+  /// rv64 live trap-frame evidence is exact: the interrupted instruction,
+  /// its cause and its trap-specific evidence all belong to a trap of the
+  /// machine being replaced until a new trap publishes them, so even one
+  /// surviving bit fails boot-equivalent entry.
+  @Test func rv64SupervisorTrapFrameNeutralStateIsExact() {
+    func neutral(sepc: UInt64 = 0, scause: UInt64 = 0, stval: UInt64 = 0) -> Bool {
+      SoftRebootTrampolineEntryControl.rv64SupervisorTrapFrameNeutral(
+        sepc: sepc, scause: scause, stval: stval)
+    }
+    var exact = neutral()
+    exact = exact && !neutral(sepc: 4)
+    exact = exact && !neutral(sepc: 0xffff_ffff_ffff_fffc)
+    exact = exact && !neutral(scause: 9)
+    exact = exact && !neutral(scause: (1 << 63) | 9)
+    exact = exact && !neutral(stval: 1)
+    exact = exact && !neutral(stval: 0x5a5a_5a5a)
+    #expect(exact)
+  }
+
+  /// rv64 supervisor countdown ownership has fail-closed polarity: zero is
+  /// an already reached compare rather than neutral state, while only the
+  /// maximum unsigned cursor is disarmed. One missing bit is a deadline
+  /// choice that can become live before the replacement publishes its own.
+  @Test func rv64SupervisorTimerNeutralStateIsExact() {
+    var exact = SoftRebootTrampolineEntryControl.rv64SupervisorTimerNeutral(
+      stimecmp: UInt64.max)
+    exact = exact && !SoftRebootTrampolineEntryControl.rv64SupervisorTimerNeutral(stimecmp: 0)
+    exact = exact && !SoftRebootTrampolineEntryControl.rv64SupervisorTimerNeutral(stimecmp: 1)
+    exact = exact && !SoftRebootTrampolineEntryControl.rv64SupervisorTimerNeutral(stimecmp: 0x1000)
+    exact = exact && !SoftRebootTrampolineEntryControl.rv64SupervisorTimerNeutral(
+      stimecmp: UInt64.max - 1)
+    #expect(exact)
+  }
+
   /// rv64 supervisor counter access is exact: zero is fail closed and every
   /// surviving bit is user-visible counter policy of the replaced kernel.
   @Test func rv64CounterAccessNeutralStateIsExact() {
@@ -2171,6 +2217,75 @@ import Testing
     #expect(exact)
   }
 
+  /// Live hypervisor scratch ownership is exact independently of trap
+  /// control: a residue is memory ownership of the replaced hypervisor, not
+  /// initial state of a kernel that has installed no hypervisor trap
+  /// composition.
+  @Test func rv64HypervisorScratchNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.rv64HypervisorScratchNeutral(hscratch: 0))
+    #expect(!SoftRebootTrampolineEntryControl.rv64HypervisorScratchNeutral(hscratch: 1))
+    #expect(!SoftRebootTrampolineEntryControl.rv64HypervisorScratchNeutral(hscratch: 0x1000))
+    #expect(!SoftRebootTrampolineEntryControl.rv64HypervisorScratchNeutral(hscratch: UInt64.max))
+  }
+
+  /// AIA virtual interrupt enables are exact only after fixed-one hardware
+  /// policy is separated from writable residue: matching zero or fixed-one
+  /// masks are neutral, while any writable bit present only in the entered
+  /// sample is replaced-hypervisor ownership.
+  @Test func rv64VirtualInterruptEnableNeutralStateIsExact() {
+    func neutral(hvien: UInt64, fixedOnes: UInt64) -> Bool {
+      SoftRebootTrampolineEntryControl.rv64VirtualInterruptEnableNeutral(
+        hvien: hvien, fixedOnes: fixedOnes)
+    }
+    var exact = neutral(hvien: 0, fixedOnes: 0)
+    exact = exact && neutral(hvien: 1 << 13, fixedOnes: 1 << 13)
+    exact = exact && neutral(
+      hvien: (1 << 13) | (1 << 63), fixedOnes: (1 << 13) | (1 << 63))
+    exact = exact && !neutral(hvien: 1 << 13, fixedOnes: 0)
+    exact = exact && !neutral(hvien: (1 << 13) | (1 << 16), fixedOnes: 1 << 13)
+    exact = exact && !neutral(hvien: 0, fixedOnes: 1 << 13)
+    exact = exact && !neutral(hvien: UInt64.max, fixedOnes: 0)
+    #expect(exact)
+  }
+
+  /// AIA virtual interrupt control and priority policy are exact: one
+  /// surviving injection-control or priority bit is dormant policy of the
+  /// replaced hypervisor, while zero is representable even where a priority
+  /// byte is read-only zero.
+  @Test func rv64VirtualInterruptControlNeutralStateIsExact() {
+    func neutral(hvictl: UInt64 = 0, hviprio1: UInt64 = 0, hviprio2: UInt64 = 0) -> Bool {
+      SoftRebootTrampolineEntryControl.rv64VirtualInterruptControlNeutral(
+        hvictl: hvictl, hviprio1: hviprio1, hviprio2: hviprio2)
+    }
+    var exact = neutral()
+    exact = exact && !neutral(hvictl: 1 << 30)
+    exact = exact && !neutral(hvictl: 1)
+    exact = exact && !neutral(hvictl: 0x4010_0301)
+    exact = exact && !neutral(hviprio1: 1)
+    exact = exact && !neutral(hviprio1: 0x0101_0101_0101_0101)
+    exact = exact && !neutral(hviprio2: 1 << 56)
+    exact = exact && !neutral(hviprio2: UInt64.max)
+    #expect(exact)
+  }
+
+  /// Live hypervisor trap-specific evidence is exact independently of the
+  /// control file: a surviving address/access word or instruction word is
+  /// attribution evidence of the machine being replaced, never initial state
+  /// of a kernel that has not yet trapped.
+  @Test func rv64HypervisorTrapEvidenceNeutralStateIsExact() {
+    func neutral(htval: UInt64 = 0, htinst: UInt64 = 0) -> Bool {
+      SoftRebootTrampolineEntryControl.rv64HypervisorTrapEvidenceNeutral(
+        htval: htval, htinst: htinst)
+    }
+    var exact = neutral()
+    exact = exact && !neutral(htval: 1)
+    exact = exact && !neutral(htval: 0x1000)
+    exact = exact && !neutral(htinst: 1)
+    exact = exact && !neutral(htinst: 0x0000_0013)
+    exact = exact && !neutral(htval: UInt64.max, htinst: UInt64.max)
+    #expect(exact)
+  }
+
   /// The dormant virtual-supervisor bank is exact reset state rather than
   /// zeroed noise: vsstatus must retain the mandatory 64-bit UXL baseline,
   /// while every trap, interrupt, translation, scratch and timer word is zero.
@@ -2180,12 +2295,12 @@ import Testing
       vsstatus: UInt64 = 2 << 32, vsie: UInt64 = 0, vstvec: UInt64 = 0,
       vsscratch: UInt64 = 0, vsepc: UInt64 = 0, vscause: UInt64 = 0,
       vstval: UInt64 = 0, vsip: UInt64 = 0, vsatp: UInt64 = 0,
-      vstimecmp: UInt64 = 0
+      vstimecmp: UInt64 = 0, vsiselect: UInt64 = 0
     ) -> Bool {
       SoftRebootTrampolineEntryControl.rv64GuestSystemStateNeutral(
         vsstatus: vsstatus, vsie: vsie, vstvec: vstvec, vsscratch: vsscratch,
         vsepc: vsepc, vscause: vscause, vstval: vstval, vsip: vsip,
-        vsatp: vsatp, vstimecmp: vstimecmp)
+        vsatp: vsatp, vstimecmp: vstimecmp, vsiselect: vsiselect)
     }
     var exact = neutral()
     exact = exact && !neutral(vsstatus: 0)
@@ -2201,6 +2316,8 @@ import Testing
     exact = exact && !neutral(vsatp: 1)
     exact = exact && !neutral(vsatp: UInt64(8) << 60)
     exact = exact && !neutral(vstimecmp: 1)
+    exact = exact && !neutral(vsiselect: 1)
+    exact = exact && !neutral(vsiselect: 0x80)
     #expect(exact)
   }
 
@@ -2236,10 +2353,11 @@ import Testing
   @Test func rv64InterruptFileNeutralStateIsExact() {
     func neutral(
       delivery: UInt64 = 0, threshold: UInt64 = 1,
-      pending: UInt64 = 0, enable: UInt64 = 0
+      pending: UInt64 = 0, enable: UInt64 = 0, selector: UInt64 = 0
     ) -> Bool {
       SoftRebootTrampolineEntryControl.rv64InterruptFileNeutral(
-        delivery: delivery, threshold: threshold, pendingOr: pending, enableOr: enable)
+        delivery: delivery, threshold: threshold, pendingOr: pending, enableOr: enable,
+        selector: selector)
     }
     var exact = neutral()
     exact = exact && !neutral(delivery: 1)
@@ -2251,6 +2369,8 @@ import Testing
     exact = exact && !neutral(pending: UInt64(1) << 63)
     exact = exact && !neutral(enable: 1)
     exact = exact && !neutral(enable: UInt64.max)
+    exact = exact && !neutral(selector: 1)
+    exact = exact && !neutral(selector: 0x72)
     #expect(exact)
   }
 

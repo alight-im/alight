@@ -593,6 +593,13 @@ func busyWait(nanoseconds wait: UInt64) {
       // jump; zero at entry proves that memory-naming residue did not cross.
       && SoftRebootTrampolineEntryControl.x64PageFaultAddressNeutral(
         cr2: probe_evidence(156))
+      // CR8 is the processor's interrupt-priority acceptance mask, a control
+      // register rather than local-APIC device state. The probe arms the
+      // maximum priority immediately before jumping; zero at entry proves
+      // the replaced kernel's priority filtering did not cross into the
+      // entered kernel's interrupt composition.
+      && SoftRebootTrampolineEntryControl.x64TaskPriorityControlNeutral(
+        cr8: probe_evidence(157))
       // The TSC-deadline word is the replaced kernel's countdown execution
       // control; a machine without the mode contributes zero padding.
       && SoftRebootTrampolineEntryControl.x64TscDeadlineNeutral(deadline: probe_evidence(43))
@@ -968,6 +975,20 @@ func busyWait(nanoseconds wait: UInt64) {
       // inherit before publishing any trap or per-CPU composition.
       && SoftRebootTrampolineEntryControl.rv64SupervisorScratchNeutral(
         sscratch: probe_evidence(46))
+      // sepc, scause and stval are live trap-frame attribution evidence of
+      // the machine being replaced. The old kernel writes positive aligned
+      // instruction, interrupt/cause and memory values immediately before
+      // jumping; zero at entry proves the copied trampoline erased that
+      // attribution before any entered-kernel diagnostic can inherit it.
+      && SoftRebootTrampolineEntryControl.rv64SupervisorTrapFrameNeutral(
+        sepc: probe_evidence(78), scause: probe_evidence(79), stval: probe_evidence(80))
+      // stimecmp is live countdown ownership independent of the interrupt
+      // mask. The old kernel arms an in-past compare before jumping; the
+      // maximum unsigned word at entry proves the copied trampoline erased
+      // that deadline into the architecture's fail-closed cursor rather than
+      // merely preventing its immediate delivery.
+      && SoftRebootTrampolineEntryControl.rv64SupervisorTimerNeutral(
+        stimecmp: probe_evidence(83))
       // The mandatory H extension has no VMXON-like global enable. The exact
       // baseline is therefore VSXL=2 alone in hstatus, with no guest
       // second-stage translation or inherited delegation, interrupt pending/enable,
@@ -977,17 +998,48 @@ func busyWait(nanoseconds wait: UInt64) {
         hideleg: probe_evidence(36), hvip: probe_evidence(37), hie: probe_evidence(38),
         hcounteren: probe_evidence(39), henvcfg: probe_evidence(40), hgeie: probe_evidence(41),
         htimedelta: probe_evidence(42))
+      // hscratch is live context-exchange memory ownership, not trap
+      // control. The old kernel poisons it with an aligned nonzero word
+      // before jumping; zero here proves no replaced-hypervisor context
+      // becomes live with the first hypervisor trap after entry.
+      && SoftRebootTrampolineEntryControl.rv64HypervisorScratchNeutral(
+        hscratch: probe_evidence(87))
+      // htval and htinst are the live hypervisor extension's additional
+      // trap-attribution evidence, not virtual-supervisor bank state. The old
+      // kernel arms a nonzero aligned address-shaped word and an instruction
+      // bit pattern before jumping where the WARL registers retain them;
+      // exact zero here proves that replaced-machine attribution cannot be
+      // inherited before the first entered-kernel hypervisor trap.
+      && SoftRebootTrampolineEntryControl.rv64HypervisorTrapEvidenceNeutral(
+        htval: probe_evidence(81), htinst: probe_evidence(82))
+      // hvien's first sample is compared with the entered probe's
+      // write-ones/write-zero rediscovery. The old kernel arms all-ones
+      // writable-enable residue before jumping. Equality proves every
+      // writable enable was clear at entry and every surviving one is fixed
+      // hardware policy; the probe restores vsie after the architectural
+      // unspecified-bit edge before trusting the dormant bank.
+      && SoftRebootTrampolineEntryControl.rv64VirtualInterruptEnableNeutral(
+        hvien: probe_evidence(88), fixedOnes: probe_evidence(89))
+      // hvictl and hviprio1/2 are AIA injection-control and priority policy
+      // independent of hvip/hie. The old kernel arms a nonzero virtual-trap
+      // control word and all-ones WARL priority residue before jumping; zero
+      // here proves neither policy survives for a later virtual machine.
+      && SoftRebootTrampolineEntryControl.rv64VirtualInterruptControlNeutral(
+        hvictl: probe_evidence(84), hviprio1: probe_evidence(85),
+        hviprio2: probe_evidence(86))
       // The physical virtual-supervisor register bank survives hypervisor
       // quiesce. The old kernel arms a valid nonzero dormant guest image,
-      // including an in-past timer compare; only exact reset composition —
-      // UXL=2 alone in vsstatus and zero in the other nine words — proves
-      // that no replaced-kernel guest state becomes live with a later VM.
+      // including an in-past timer compare and an indirect pending-bank
+      // cursor; only exact reset composition — UXL=2 alone in vsstatus and
+      // zero in the other ten words — proves that no replaced-kernel guest
+      // state becomes live with a later VM.
       && SoftRebootTrampolineEntryControl.rv64GuestSystemStateNeutral(
         vsstatus: probe_evidence(68), vsie: probe_evidence(69),
         vstvec: probe_evidence(70), vsscratch: probe_evidence(71),
         vsepc: probe_evidence(72), vscause: probe_evidence(73),
         vstval: probe_evidence(74), vsip: probe_evidence(75),
-        vsatp: probe_evidence(76), vstimecmp: probe_evidence(77))
+        vsatp: probe_evidence(76), vstimecmp: probe_evidence(77),
+        vsiselect: probe_evidence(90))
       // scounteren is the supervisor half of the same counter grant and is
       // independent of hcounteren's hypervisor half above.
       && SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: probe_evidence(45))
@@ -1005,7 +1057,8 @@ func busyWait(nanoseconds wait: UInt64) {
       // banks, so one surviving pending or enable bit anywhere is exact residue.
       && SoftRebootTrampolineEntryControl.rv64InterruptFileNeutral(
         delivery: probe_evidence(57), threshold: probe_evidence(58),
-        pendingOr: probe_evidence(59), enableOr: probe_evidence(60))
+        pendingOr: probe_evidence(59), enableOr: probe_evidence(60),
+        selector: probe_evidence(91))
       // Predictor state itself is architecturally unreadable. Under icount
       // the exact retired-instruction count of the copied trampoline is
       // execution evidence: even one missing overwrite iteration retires

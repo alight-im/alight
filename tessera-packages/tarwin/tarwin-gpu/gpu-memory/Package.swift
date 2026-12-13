@@ -12,11 +12,16 @@ import PackageDescription
 // Tarwin section 8.1 rule 1: compiled with strict memory safety.
 let package = Package(
   name: "TarwinGPUMemory", platforms: [.macOS(.v26)],
-  products: [.library(name: "TarwinGPUMemory", targets: ["TarwinGPUMemory"])],
+  products: [
+    .library(name: "TarwinGPUMemory", targets: ["TarwinGPUMemory"]),
+    .library(name: "TarwinGPUMemoryKernel", targets: ["TarwinGPUMemoryKernel"]),
+  ],
   dependencies: [
     .package(name: "TarwinGPUDonation", path: "../gpu-donation"),
     .package(name: "TarwinGPUKernel", path: "../gpu-kernel"),
     .package(name: "TarwinMM", path: "../../tarwin-mm"),
+    .package(name: "TarwinMemoryKernel", path: "../../tarwin-mm/memory-kernel"),
+    .package(name: "TarwinMMVirt", path: "../../tarwin-mm/virt"),
     .package(name: "TarwinRandom", path: "../../tarwin-security/random"),
     .package(name: "TarwinWaitDonation", path: "../../tarwin-syscall/wait-donation"),
     .package(name: "TarwinProviders", path: "../../tarwin-syscall/providers"),
@@ -44,6 +49,23 @@ let package = Package(
         .product(name: "TarwinDeviceKernel", package: "kernel"),
         .product(name: "TarwinObject", package: "tarwin-object"),
       ], swiftSettings: [.strictMemorySafety()]),
+    .target(
+      name: "TarwinGPUMemoryKernel",
+      dependencies: [
+        "TarwinGPUMemory",
+        .product(name: "TarwinMemoryKernel", package: "TarwinMemoryKernel"),
+        .product(name: "TarwinMM", package: "TarwinMM"),
+        .product(name: "TarwinMMVirt", package: "TarwinMMVirt"),
+      ], swiftSettings: [.strictMemorySafety()]),
+    .testTarget(
+      name: "TarwinGPUMemoryKernelTests",
+      dependencies: [
+        "TarwinGPUMemoryKernel",
+        "TarwinGPUMemory",
+        .product(name: "TarwinMemoryKernel", package: "TarwinMemoryKernel"),
+        .product(name: "TarwinMM", package: "TarwinMM"),
+        .product(name: "TarwinMMVirt", package: "TarwinMMVirt"),
+      ]),
     .testTarget(
       name: "TarwinGPUMemoryTests",
       dependencies: [
