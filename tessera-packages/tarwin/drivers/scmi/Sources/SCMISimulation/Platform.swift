@@ -177,6 +177,34 @@ public struct SimulatedSCMIPerformanceLevel: Equatable, Sendable {
   }
 }
 
+/// One quality-of-service control behind a simulated performance domain.
+/// `type` and `subtype` are semantic platform-service values; the model
+/// itself performs their exact bitmap encoding on the wire. `value` is the
+/// configuration in force and `defaultValue` what every reset restores.
+public struct SimulatedSCMIPerformanceQoS: Equatable, Sendable {
+  public var type: PerformanceQoSType
+  public var subtype: PerformanceQoSSubtype = .none
+  public var attribute: UInt32 = 0
+  public var name: String = ""
+  public var value: UInt32 = 0
+  public var defaultValue: UInt32 = 0
+  public init(
+    type: PerformanceQoSType, subtype: PerformanceQoSSubtype = .none, attribute: UInt32 = 0,
+    name: String = "", value: UInt32 = 0, defaultValue: UInt32 = 0
+  ) {
+    self.type = type
+    self.subtype = subtype
+    self.attribute = attribute
+    self.name = name
+    self.value = value
+    self.defaultValue = defaultValue
+  }
+
+  public var capability: PerformanceQoSCapability? {
+    PerformanceQoSCapability(type: type, subtype: subtype)
+  }
+}
+
 public struct SimulatedSCMIPerformanceDomain: Equatable, Sendable {
   public var name: String
   public var levels: [SimulatedSCMIPerformanceLevel]
@@ -191,15 +219,27 @@ public struct SimulatedSCMIPerformanceDomain: Equatable, Sendable {
   public var indexing = false
   /// Whether the domain advertises performance fastchannels. The message
   /// set is per-domain evidence used by both message attributes and
-  /// DESCRIBE_FASTCHANNEL; the default is all four operational messages.
+  /// DESCRIBE_FASTCHANNEL; the default is the level and limits messages
+  /// plus version 4.1's sustained-reduction and QoS configuration messages.
   public var fastchannels = false
-  public var fastchannelMessages: Set<UInt8> = [0x5, 0x6, 0x7, 0x8]
+  public var fastchannelMessages: Set<UInt8> = [0x5, 0x6, 0x7, 0x8, 0xf, 0x20, 0x21]
   /// Whether the fastchannel descriptions carry a 32-bit doorbell. Without
   /// one the model acts as a polling platform when simulated time advances.
   public var fastchannelDoorbell = true
   public var rateLimitMicroseconds: UInt32 = 0
   public var sustainedFrequencyKilohertz: UInt32 = 0
   public var sustainedPerformanceLevel: UInt32 = 0
+  /// The voluntarily reduced sustained level currently in force. Zero is
+  /// no reduction; the attributes' platform-specified level never changes.
+  public var reducedSustainedPerformanceLevel: UInt32 = 0
+  public var guaranteedPerformanceLevel: UInt32 = 0
+  /// The version-4.1 QoS feature evidence and control inventory.
+  public var asynchronousQoS = false
+  public var qosOnly = false
+  public var canReduceSustainedLevel = false
+  public var autonomousPerformance = false
+  public var qosParentID: UInt32 = 0xffff_ffff
+  public var qosCapabilities: [SimulatedSCMIPerformanceQoS] = []
   /// The pace the domain runs at, as the platform knows it: the level
   /// itself, never the wire position.
   public var currentLevel: UInt32
@@ -532,6 +572,10 @@ public enum SimulatedSCMIFault: Equatable, Sendable {
   case delayedShort
   /// Publishes the next delayed response with this length.
   case delayedLength(UInt32)
+  /// Publishes exactly this payload as the next delayed response. The
+  /// operation's resource effect remains the accepted one; only completion
+  /// evidence is corrupted.
+  case delayedPayload([UInt32])
 }
 
 public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
@@ -552,6 +596,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     case clockRate(clock: Int, hertz: UInt64)
     case regulatorLevel(regulator: Int, microvolts: Int64)
     case resetPulse(reset: Int, state: UInt32)
+    case performanceQoS(domain: Int, descriptor: UInt32, flags: UInt32, value: UInt32)
   }
 
   struct EventCommand: Sendable {
@@ -583,8 +628,14 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     var doorbellAddress: UInt64?
     var doorbellValue: UInt64 = 0
     var dirty = false
+    /// Most operational payloads are words. Version 4.1's 8-bit EDP QoS
+    /// fastchannel is exactly one byte, so these describe the payload's
+    /// width and precise byte length without weakening the word model of
+    /// every other channel.
+    var accessWidth: MmioAccessWidth = .u32
+    var explicitByteCount: Int?
 
-    var channelBytes: UInt64 { UInt64(words.count * 4) }
+    var channelBytes: UInt64 { UInt64(explicitByteCount ?? words.count * 4) }
   }
 
   private static func fastChannelAddress(
@@ -602,13 +653,17 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     _ configuration: SimulatedSCMIConfiguration
   ) -> [FastChannelKey: FastChannelRegion] {
     var regions: [FastChannelKey: FastChannelRegion] = [:]
+    let performanceMajor = configuration.performanceVersion >> 16
+    let performanceMinor = configuration.performanceVersion & 0xffff
+    let performanceQoSWire =
+      performanceMajor > 4 || performanceMajor == 4 && performanceMinor >= 1
     for (domainIndex, domain) in configuration.performanceDomains.enumerated()
     where domain.fastchannels {
       for message in domain.fastchannelMessages {
         let bytes: Int
         switch message {
         case 0x5, 0x6: bytes = 8
-        case 0x7, 0x8: bytes = 4
+        case 0x7, 0x8, 0xf: bytes = 4
         default: continue
         }
         let key = FastChannelKey(
@@ -618,12 +673,40 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           channelAddress: fastChannelAddress(
             protocolID: SCMIProtocolID.performance, domain: domainIndex, limit: 0, message: message,
             doorbell: false),
-          doorbellAddress: (domain.fastchannelDoorbell && (message == 0x5 || message == 0x7))
+          doorbellAddress: (domain.fastchannelDoorbell
+            && (message == 0x5 || message == 0x7 || message == 0xf))
             || (configuration.malformedFastchannelGetDoorbells && (message == 0x6 || message == 0x8))
             ? fastChannelAddress(
               protocolID: SCMIProtocolID.performance, domain: domainIndex, limit: 0, message: message,
               doorbell: true) : nil,
           doorbellValue: configuration.fastchannelDoorbellInitialValue)
+      }
+      if performanceQoSWire {
+        for capabilityIndex in domain.qosCapabilities.indices {
+          let capability = domain.qosCapabilities[capabilityIndex]
+          // The key's limit field is the one-based capability position:
+          // zero remains the operational level/limits channels while the
+          // descriptor itself never needs to fit the model's sparse
+          // address arithmetic.
+          let limit = capabilityIndex + 1
+          for message: UInt8 in [0x20, 0x21] where domain.fastchannelMessages.contains(message) {
+            let byte = capability.subtype == .efficiencyDefinedPerformance8Bit
+            let key = FastChannelKey(
+              protocolID: SCMIProtocolID.performance, domain: domainIndex, limit: limit,
+              message: message)
+            regions[key] = FastChannelRegion(
+              words: [0],
+              channelAddress: fastChannelAddress(
+                protocolID: SCMIProtocolID.performance, domain: domainIndex, limit: limit,
+                message: message, doorbell: false),
+              doorbellAddress: domain.fastchannelDoorbell
+                ? fastChannelAddress(
+                  protocolID: SCMIProtocolID.performance, domain: domainIndex, limit: limit,
+                  message: message, doorbell: true) : nil,
+              doorbellValue: configuration.fastchannelDoorbellInitialValue,
+              accessWidth: byte ? .u8 : .u32, explicitByteCount: byte ? 1 : 4)
+          }
+        }
       }
     }
     let powercapVersion3 = configuration.powercapVersion >> 16 >= 3
@@ -1040,6 +1123,14 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         guard region.words.count == 1 else { continue }
         region.words[0] = performanceWireLevel(
           domain, level: domain.currentLevel, indexed: indexed, zeroIsSentinel: false)
+      case 0x21:
+        let controlIndex = key.limit - 1
+        guard key.limit > 0, domain.qosCapabilities.indices.contains(controlIndex),
+          region.words.count == 1
+        else { continue }
+        let value = domain.qosCapabilities[controlIndex].value
+        region.words[0] =
+          region.accessWidth == .u8 ? (region.words[0] & 0xffff_ff00) | (value & 0xff) : value
       default:
         continue
       }
@@ -1092,10 +1183,201 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     return domain.levels.contains { $0.level == wire } ? wire : nil
   }
 
-  private static func performanceLimit(
-    fromWire wire: UInt32, domain: SimulatedSCMIPerformanceDomain, indexed: Bool
+  /// Applies one pair of limit selectors. Zero is the protocol's
+  /// partial-update sentinel on either side, never a level or table index;
+  /// it is illegal on both sides at once. Internally zero remains the
+  /// platform's initial no-limit state, while a nonzero written value is an
+  /// exact level.
+  private static func setPerformanceLimitsWire(
+    _ configuration: inout SimulatedSCMIConfiguration, domain index: Int,
+    upperWire: UInt32, lowerWire: UInt32
+  ) -> Bool {
+    guard upperWire != 0 || lowerWire != 0 else { return false }
+    let domain = configuration.performanceDomains[index]
+    let indexed = domain.indexing && configuration.performanceVersion >> 16 >= 4
+    var upper = domain.upperLimit
+    var lower = domain.lowerLimit
+    if upperWire != 0 {
+      guard let level = performanceLevel(fromWire: upperWire, domain: domain, indexed: indexed)
+      else { return false }
+      upper = level
+    }
+    if lowerWire != 0 {
+      guard let level = performanceLevel(fromWire: lowerWire, domain: domain, indexed: indexed)
+      else { return false }
+      lower = level
+    }
+    guard upper == 0 || lower == 0 || upper >= lower else { return false }
+    configuration.performanceDomains[index].upperLimit = upper
+    configuration.performanceDomains[index].lowerLimit = lower
+    configuration.performanceDomains[index].history.append("limits \(lower)...\(upper)")
+    return true
+  }
+
+  /// Applies one performance-level selector exactly as the command and its
+  /// fastchannel both define it. On the non-indexed version-4.1 wire zero
+  /// is control evidence rather than a table lookup: autonomous policy or
+  /// an accepted no-change request. On the indexed wire it is an ordinary
+  /// table position. False is the protocol's out-of-range input.
+  private static func setPerformanceLevelWire(
+    _ configuration: inout SimulatedSCMIConfiguration, domain index: Int, wire: UInt32
+  ) -> Bool {
+    let domain = configuration.performanceDomains[index]
+    let major = configuration.performanceVersion >> 16
+    let minor = configuration.performanceVersion & 0xffff
+    let indexing = domain.indexing && major >= 4
+    let qosWire = major > 4 || major == 4 && minor >= 1
+    if wire == 0, !indexing, qosWire {
+      guard domain.autonomousPerformance else {
+        configuration.performanceDomains[index].history.append("level zero ignored")
+        return true
+      }
+      // Autonomous policy is implementation-defined. The model's exact
+      // oracle policy is the sustained level when the table carries it,
+      // otherwise the domain's highest described level.
+      let sustained = domain.sustainedPerformanceLevel
+      let chosen =
+        sustained != 0 && domain.levels.contains(where: { $0.level == sustained })
+        ? sustained : domain.levels.map(\.level).max() ?? 0
+      configuration.performanceDomains[index].currentLevel = chosen
+      configuration.performanceDomains[index].history.append("autonomous level \(chosen)")
+      return true
+    }
+    let level = indexing ? domain.levels.first { $0.index == wire }?.level : wire
+    guard let chosen = level, domain.levels.contains(where: { $0.level == chosen })
+    else { return false }
+    configuration.performanceDomains[index].currentLevel = chosen
+    configuration.performanceDomains[index].history.append("level \(chosen)")
+    return true
+  }
+
+  /// Applies one sustained-performance reduction selector. Unlike level
+  /// set, zero has no autonomous or ignored-control meaning here; it is a
+  /// level or table position exactly as indexing defines. The immutable
+  /// platform-specified sustained level remains the ceiling so a later
+  /// request can revert upward to it.
+  private static func reduceSustainedLevelWire(
+    _ configuration: inout SimulatedSCMIConfiguration, domain index: Int, wire: UInt32
+  ) -> Bool {
+    let domain = configuration.performanceDomains[index]
+    let major = configuration.performanceVersion >> 16
+    let indexing = domain.indexing && major >= 4
+    let level = indexing ? domain.levels.first { $0.index == wire }?.level : wire
+    guard let chosen = level, domain.levels.contains(where: { $0.level == chosen }),
+      domain.sustainedPerformanceLevel == 0 || chosen <= domain.sustainedPerformanceLevel
+    else { return false }
+    configuration.performanceDomains[index].reducedSustainedPerformanceLevel = chosen
+    configuration.performanceDomains[index].history.append("sustained \(chosen)")
+    return true
+  }
+
+  private static func qosTypeBit(_ type: PerformanceQoSType) -> (bit: Int, oem: Bool)? {
+    switch type {
+    case .relativePriority: return (0, false)
+    case .proportionalPriority: return (1, false)
+    case .efficiencyDefinedPerformance: return (2, false)
+    case .operationalMode: return (3, false)
+    case .oem(let bit): return bit < 8 ? (Int(bit), true) : nil
+    }
+  }
+
+  private static func qosSubtypeBit(_ subtype: PerformanceQoSSubtype) -> (bit: Int, oem: Bool)? {
+    switch subtype {
+    case .boost, .efficiencyDefinedPerformance8Bit: return (0, false)
+    case .throttle: return (1, false)
+    case .boostAndThrottle: return (2, false)
+    case .oem(let bit): return bit < 8 ? (Int(bit), true) : nil
+    case .none: return nil
+    }
+  }
+
+  private static func qosTypeMap(_ capabilities: [SimulatedSCMIPerformanceQoS]) -> UInt32 {
+    var map: UInt32 = 0
+    for capability in capabilities {
+      guard let type = qosTypeBit(capability.type) else { continue }
+      map |= UInt32(1) << UInt32(type.oem ? 16 + type.bit : type.bit)
+    }
+    return map
+  }
+
+  private static func qosSubtypeMap(
+    _ capabilities: [SimulatedSCMIPerformanceQoS], type: PerformanceQoSType
+  ) -> UInt32 {
+    var map: UInt32 = 0
+    for capability in capabilities where capability.type == type {
+      guard let subtype = qosSubtypeBit(capability.subtype) else { continue }
+      map |= UInt32(1) << UInt32(subtype.oem ? 16 + subtype.bit : subtype.bit)
+    }
+    return map
+  }
+
+  /// Whether a QoS descriptor is malformed on the wire rather than merely
+  /// naming no valid control. The protocol separates these: reserved bits,
+  /// zero or multiple type bits and multiple subtype bits are invalid
+  /// parameters, while a well-formed single-bit tuple that is not an
+  /// implemented or architected association is not found.
+  private static func malformedQoSDescriptor(_ descriptor: UInt32) -> Bool {
+    guard descriptor & 0x7f00_7f00 == 0 else { return true }
+    let typeBitmap = UInt8(truncatingIfNeeded: descriptor >> 16)
+    let subtypeBitmap = UInt8(truncatingIfNeeded: descriptor)
+    return typeBitmap == 0 || typeBitmap & (typeBitmap &- 1) != 0
+      || subtypeBitmap & (subtypeBitmap &- 1) != 0
+  }
+
+  /// The QoS value the platform puts in force, or nil for one the exact
+  /// architected type rules reject. Priority values above a finite maximum
+  /// are reduced rather than rejected, as the protocol requires.
+  private static func appliedQoSValue(
+    _ control: SimulatedSCMIPerformanceQoS, value: UInt32
   ) -> UInt32? {
-    wire == 0 ? 0 : performanceLevel(fromWire: wire, domain: domain, indexed: indexed)
+    switch control.type {
+    case .relativePriority:
+      guard value != UInt32.max else { return nil }
+      return control.attribute == 0 ? value : min(value, control.attribute)
+    case .proportionalPriority:
+      guard value != 0, value != UInt32.max else { return nil }
+      return control.attribute == 0 ? value : min(value, control.attribute)
+    case .efficiencyDefinedPerformance:
+      return value <= control.attribute ? value : nil
+    case .operationalMode:
+      return value <= control.attribute ? value : nil
+    case .oem(_):
+      return value
+    }
+  }
+
+  /// Applies one accepted QoS configuration or reset to its exact scope.
+  /// The descriptor is part of the immutable control identity, so a reset
+  /// of one type never touches another control with the same numeric value.
+  private static func applyQoSChange(
+    _ configuration: inout SimulatedSCMIConfiguration, domain: Int, descriptor: UInt32,
+    flags: UInt32, value: UInt32
+  ) {
+    guard configuration.performanceDomains.indices.contains(domain) else { return }
+    let resetDomain = flags & (1 << 2) != 0
+    let resetSiblings = flags & (1 << 3) != 0
+    let resetPlatform = flags & (1 << 4) != 0
+    let sourceParent = configuration.performanceDomains[domain].qosParentID
+    for index in configuration.performanceDomains.indices {
+      guard resetPlatform || resetDomain && index == domain
+        || resetSiblings
+          && (index == domain
+            || (sourceParent != 0xffff_ffff
+              && configuration.performanceDomains[index].qosParentID == sourceParent))
+        || (flags & 0x1c) == 0 && index == domain
+      else { continue }
+      guard let controlIndex = configuration.performanceDomains[index].qosCapabilities.firstIndex(
+        where: { $0.capability?.descriptor == descriptor })
+      else { continue }
+      let reset = (flags & 0x1c) != 0
+      let applied =
+        reset
+        ? configuration.performanceDomains[index].qosCapabilities[controlIndex].defaultValue
+        : value
+      configuration.performanceDomains[index].qosCapabilities[controlIndex].value = applied
+      configuration.performanceDomains[index].history.append(
+        (reset ? "qos reset " : "qos ") + "\(applied)")
+    }
   }
 
   /// Applies one version-2 powercap set fastchannel. The transport has no
@@ -1171,29 +1453,51 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       state.configuration.performanceDomains.indices.contains(key.domain)
     else { return }
     let domain = state.configuration.performanceDomains[key.domain]
-    let indexed = domain.indexing && state.configuration.performanceVersion >> 16 >= 4
     switch key.message {
     case 0x5:
       guard region.words.count == 2,
-        let upper = performanceLimit(fromWire: region.words[0], domain: domain, indexed: indexed),
-        let lower = performanceLimit(fromWire: region.words[1], domain: domain, indexed: indexed),
-        upper == 0 || lower == 0 || upper >= lower
+        setPerformanceLimitsWire(
+          &state.configuration, domain: key.domain,
+          upperWire: region.words[0], lowerWire: region.words[1])
       else {
         state.findings.append("performance limits fastchannel input the domain cannot represent")
         return
       }
-      state.configuration.performanceDomains[key.domain].upperLimit = upper
-      state.configuration.performanceDomains[key.domain].lowerLimit = lower
-      state.configuration.performanceDomains[key.domain].history.append("limits \(lower)...\(upper)")
     case 0x7:
       guard region.words.count == 1,
-        let level = performanceLevel(fromWire: region.words[0], domain: domain, indexed: indexed)
+        setPerformanceLevelWire(
+          &state.configuration, domain: key.domain, wire: region.words[0])
       else {
         state.findings.append("performance level fastchannel input the domain cannot represent")
         return
       }
-      state.configuration.performanceDomains[key.domain].currentLevel = level
-      state.configuration.performanceDomains[key.domain].history.append("level \(level)")
+    case 0xf:
+      guard !domain.qosOnly, domain.canReduceSustainedLevel, region.words.count == 1,
+        reduceSustainedLevelWire(
+          &state.configuration, domain: key.domain, wire: region.words[0])
+      else {
+        state.findings.append(
+          "performance sustained-reduction fastchannel input the domain cannot represent")
+        return
+      }
+    case 0x20:
+      let controlIndex = key.limit - 1
+      guard key.limit > 0, domain.qosCapabilities.indices.contains(controlIndex),
+        region.words.count == 1
+      else { return }
+      let control = domain.qosCapabilities[controlIndex]
+      let input = region.accessWidth == .u8 ? region.words[0] & 0xff : region.words[0]
+      guard let applied = appliedQoSValue(control, value: input) else {
+        state.findings.append("performance QoS fastchannel input the control cannot represent")
+        return
+      }
+      state.configuration.performanceDomains[key.domain].qosCapabilities[controlIndex].value =
+        applied
+      state.configuration.performanceDomains[key.domain].history.append("qos \(applied)")
+    case 0x21:
+      // A QoS get fastchannel may have a doorbell. Ringing it is a refresh
+      // request; the synchronization below publishes the current value.
+      break
     default:
       state.findings.append("doorbell for a read-only performance fastchannel")
       return
@@ -1323,9 +1627,14 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         }
         return .success(region.doorbellValue)
       }
-      guard width == .u32, offset % 4 == 0, offset / 4 < UInt64(region.words.count) else {
+      guard width == region.accessWidth, offset % width.rawValue == 0,
+        offset + width.rawValue <= region.channelBytes
+      else {
         state.findings.append("fastchannel load of \(width) at \(offset)")
         return .failure(.invalidRequest("not in the fastchannel"))
+      }
+      if width == .u8 {
+        return .success(UInt64(region.words[0] & 0xff))
       }
       return .success(UInt64(region.words[Int(offset / 4)]))
     }
@@ -1352,21 +1661,28 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         }
         return .success(())
       }
-      guard width == .u32, offset % 4 == 0, offset / 4 < UInt64(region.words.count) else {
+      guard width == region.accessWidth, offset % width.rawValue == 0,
+        offset + width.rawValue <= region.channelBytes
+      else {
         state.findings.append("fastchannel store of \(width) at \(offset)")
         return .failure(.invalidRequest("not in the fastchannel"))
       }
       let readOnly =
         key.protocolID == SCMIProtocolID.performance
-        ? key.message == 0x6 || key.message == 0x8
+        ? key.message == 0x6 || key.message == 0x8 || key.message == 0x21
         : key.protocolID == SCMIProtocolID.powercap
           && (key.message == 0x4 || key.message == 0x6 || key.message == 0x9 || key.message == 0xe)
       if readOnly {
         state.findings.append("store into a read-only fastchannel")
       }
-      region.words[Int(offset / 4)] = UInt32(truncatingIfNeeded: value)
+      if width == .u8 {
+        region.words[0] =
+          (region.words[0] & 0xffff_ff00) | UInt32(truncatingIfNeeded: value)
+      } else {
+        region.words[Int(offset / 4)] = UInt32(truncatingIfNeeded: value)
+      }
       if region.doorbellAddress == nil,
-        key.message == 0x5 || key.message == 0x7 || key.message == 0xf
+        key.message == 0x5 || key.message == 0x7 || key.message == 0xf || key.message == 0x20
       {
         region.dirty = true
       }
@@ -1495,10 +1811,14 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
             && (parameters?.count ?? 0) > 1 && (parameters?[1] ?? 0) & 1 != 0)
           || (id == SCMIProtocolID.reset && message == 0x4
             && (parameters?.count ?? 0) > 1 && ((parameters?[1] ?? 0) & 5) == 5)
+          || (id == SCMIProtocolID.performance && message == 0x20
+            && (parameters?.count ?? 0) == 4 && (parameters?[2] ?? 0) & 2 != 0
+            && (parameters?[2] ?? 0) & 1 == 0)
         let first = state.faults[0]
         let delayedFault: Bool
         switch first {
-        case .delayedLate, .delayedOtherToken, .delayedStatus, .delayedShort, .delayedLength:
+        case .delayedLate, .delayedOtherToken, .delayedStatus, .delayedShort, .delayedLength,
+          .delayedPayload:
           delayedFault = true
         default: delayedFault = false
         }
@@ -1544,7 +1864,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   private static func applyDelayedEffect(
     _ state: inout State, _ effect: DelayedEffect, payload: [UInt32]
   ) {
-    guard payload[0] == 0 else { return }
+    guard !payload.isEmpty, payload[0] == 0 else { return }
     switch effect {
     case .powerDomainTransition(let domain, let domainState):
       state.configuration.domains[domain].state = domainState
@@ -1568,8 +1888,11 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           &state, protocolID: SCMIProtocolID.reset, message: 0,
           payload: [0, UInt32(reset), resetState], at: state.nanoseconds)
       }
+    case .performanceQoS(let domain, let descriptor, let flags, let value):
+      applyQoSChange(
+        &state.configuration, domain: domain, descriptor: descriptor, flags: flags, value: value)
     }
-    synchronizePowercapFastChannels(&state)
+    synchronizeFastChannels(&state)
   }
 
   /// Completes silent asynchronous operations waiting behind lane traffic.
@@ -1586,6 +1909,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       state.silentEvents.remove(at: index)
       var payload = event.payload
       if case .delayedStatus(let code)? = event.fault { payload[0] = status(code) }
+      if case .delayedPayload(let replacement)? = event.fault { payload = replacement }
       if let effect = event.effect { applyDelayedEffect(&state, effect, payload: payload) }
       state.delayedResponseInFlight = false
     }
@@ -1608,6 +1932,9 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     case .delayedStatus(let code)?: payload[0] = status(code)
     case .delayedShort?: length = 8
     case .delayedLength(let other)?: length = other
+    case .delayedPayload(let replacement)?:
+      payload = replacement
+      length = UInt32(4 + 4 * replacement.count)
     default: break
     }
     guard state.eventArea.count > 7, state.eventArea[1] & 1 != 0 else {
@@ -1680,6 +2007,8 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           && parameters[1] & 1 != 0)
         || (id == SCMIProtocolID.reset && message == 0x4 && parameters.count == 3
           && (parameters[1] & 5) == 5)
+        || (id == SCMIProtocolID.performance && message == 0x20 && parameters.count == 4
+          && (parameters[2] & 2) != 0)
       switch command.fault {
       case .busy?: answer = [status(-6)]
       case .status(let code)?: answer = [status(code)]
@@ -3128,10 +3457,35 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     case (SCMIProtocolID.performance, 0x2):
       guard expects(1) else { return [status(-10)] }
       switch parameters[0] {
-      case 0x5, 0x6, 0x7, 0x8:
+      case 0x5, 0x6, 0x7, 0x8, 0xf, 0x20, 0x21:
         let message = UInt8(truncatingIfNeeded: parameters[0])
+        let major = configuration.performanceVersion >> 16
+        let minor = configuration.performanceVersion & 0xffff
+        let qosWire = major > 4 || major == 4 && minor >= 1
+        guard message == 0x5 || message == 0x6 || message == 0x7 || message == 0x8 || qosWire
+        else { return [status(-4)] }
+        // Message implementation is protocol-wide evidence, while the
+        // attribute bit is only whether that implemented message has a
+        // fastchannel. Commands whose domain feature is absent everywhere
+        // are omitted rather than success-without-fastchannel evidence.
+        let implemented = configuration.performanceDomains.contains {
+          switch message {
+          case 0x5: return !$0.qosOnly && $0.canSetLimits
+          case 0x6: return !$0.qosOnly
+          case 0x7: return !$0.qosOnly && $0.canSetLevel
+          case 0x8: return !$0.qosOnly
+          case 0xf: return !$0.qosOnly && $0.canReduceSustainedLevel
+          default: return !$0.qosCapabilities.isEmpty
+          }
+        }
+        guard implemented else { return [status(-4)] }
         let fast = configuration.performanceDomains.contains {
           $0.fastchannels && $0.fastchannelMessages.contains(message)
+            && (message != 0xf || !$0.qosOnly && $0.canReduceSustainedLevel)
+            && (message != 0x20 && message != 0x21 || !$0.qosCapabilities.isEmpty)
+            && (message != 0x5 || !$0.qosOnly && $0.canSetLimits)
+            && (message != 0x7 || !$0.qosOnly && $0.canSetLevel)
+            && (message != 0x6 && message != 0x8 || !$0.qosOnly)
         }
         return [0, fast ? 1 : 0]
       case 0x9:
@@ -3153,17 +3507,34 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       let performanceCapabilitySelector =
         performanceMajor > 4 || performanceMajor == 4 && performanceMinor >= 1
       guard expects(performanceCapabilitySelector ? 3 : 2) else { return [status(-10)] }
-      if performanceCapabilitySelector {
-        guard parameters[2] == 0 else { return [status(-2)] }
-      }
       guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
       let index = Int(parameters[0])
       let domain = configuration.performanceDomains[index]
       let messageID = UInt8(truncatingIfNeeded: parameters[1])
+      var limit = 0
+      if performanceCapabilitySelector {
+        let capabilitySelector = parameters[2]
+        if messageID == 0x20 || messageID == 0x21 {
+          guard !malformedQoSDescriptor(capabilitySelector) else { return [status(-2)] }
+          guard let capability = PerformanceQoSCapability(descriptor: capabilitySelector),
+            let capabilityIndex = domain.qosCapabilities.firstIndex(where: {
+              $0.capability == capability
+            })
+          else { return [status(-4)] }
+          limit = capabilityIndex + 1
+        } else {
+          guard capabilitySelector == 0 else { return [status(-2)] }
+        }
+      }
+      if messageID == 0xf {
+        guard performanceCapabilitySelector, domain.canReduceSustainedLevel, !domain.qosOnly
+        else { return [status(-1)] }
+      }
       guard domain.fastchannels, domain.fastchannelMessages.contains(messageID),
         let region = fastChannels[
           FastChannelKey(
-            protocolID: SCMIProtocolID.performance, domain: index, limit: 0, message: messageID)]
+            protocolID: SCMIProtocolID.performance, domain: index, limit: limit,
+            message: messageID)]
       else { return [status(-1)] }
       let hasDoorbell = region.doorbellAddress != nil
       // A 32-bit doorbell is width exponent two in bits 2...1. The model's
@@ -3193,21 +3564,75 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         return [0, 0] + words(domain.name, count: 16)
       }
       var flags: UInt32 = 0
-      if domain.canSetLimits { flags |= 1 << 31 }
-      if domain.canSetLevel { flags |= 1 << 30 }
-      if domain.limitsChangeNotifications { flags |= 1 << 29 }
-      if domain.levelChangeNotifications { flags |= 1 << 28 }
+      if domain.canSetLimits, !domain.qosOnly { flags |= 1 << 31 }
+      if domain.canSetLevel, !domain.qosOnly { flags |= 1 << 30 }
+      if domain.limitsChangeNotifications, !domain.qosOnly { flags |= 1 << 29 }
+      if domain.levelChangeNotifications, !domain.qosOnly { flags |= 1 << 28 }
       if domain.fastchannels { flags |= 1 << 27 }
       if domain.name.utf8.count > 15, major >= 3 { flags |= 1 << 26 }
       let indexing = domain.indexing && major >= 4
       if indexing { flags |= 1 << 25 }
-      return [0, flags, domain.rateLimitMicroseconds & 0x000f_ffff,
-        domain.sustainedFrequencyKilohertz, domain.sustainedPerformanceLevel]
-        + shortName(domain.name)
+      let minor = configuration.performanceVersion & 0xffff
+      let qosWire = major > 4 || major == 4 && minor >= 1
+      if qosWire {
+        if domain.asynchronousQoS { flags |= 1 << 24 }
+        if domain.qosOnly { flags |= 1 << 23 }
+        if domain.canReduceSustainedLevel, !domain.qosOnly { flags |= 1 << 22 }
+        if domain.autonomousPerformance { flags |= 1 << 21 }
+      }
+      var answer: [UInt32] = [
+        0, flags, domain.rateLimitMicroseconds & 0x000f_ffff,
+        domain.sustainedFrequencyKilohertz, domain.sustainedPerformanceLevel,
+      ] + shortName(domain.name)
+      if qosWire {
+        answer += [
+          domain.guaranteedPerformanceLevel, qosTypeMap(domain.qosCapabilities), domain.qosParentID,
+        ]
+      }
+      return answer
+    case (SCMIProtocolID.performance, 0xd):
+      let major = configuration.performanceVersion >> 16
+      let minor = configuration.performanceVersion & 0xffff
+      guard major > 4 || major == 4 && minor >= 1 else { return [status(-1)] }
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      let requestedType = parameters[1]
+      guard requestedType & ~UInt32(0x80ff) == 0 else { return [status(-2)] }
+      let typeBitmap = UInt8(truncatingIfNeeded: requestedType)
+      guard typeBitmap != 0, typeBitmap & (typeBitmap &- 1) == 0 else { return [status(-2)] }
+      let typeBit = Int(typeBitmap.trailingZeroBitCount)
+      let type: PerformanceQoSType
+      if requestedType & (1 << 15) != 0 {
+        type = .oem(UInt8(typeBit))
+      } else {
+        switch typeBit {
+        case 0: type = .relativePriority
+        case 1: type = .proportionalPriority
+        case 2: type = .efficiencyDefinedPerformance
+        case 3: type = .operationalMode
+        default: return [status(-2)]
+        }
+      }
+      let domain = configuration.performanceDomains[Int(parameters[0])]
+      guard domain.qosCapabilities.contains(where: { $0.type == type }) else { return [status(-4)] }
+      return [0, qosSubtypeMap(domain.qosCapabilities, type: type)]
+    case (SCMIProtocolID.performance, 0xe):
+      let major = configuration.performanceVersion >> 16
+      let minor = configuration.performanceVersion & 0xffff
+      guard major > 4 || major == 4 && minor >= 1 else { return [status(-1)] }
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      guard !malformedQoSDescriptor(parameters[1]) else { return [status(-2)] }
+      guard let capability = PerformanceQoSCapability(descriptor: parameters[1]),
+        let control = configuration.performanceDomains[Int(parameters[0])].qosCapabilities
+          .first(where: { $0.capability == capability })
+      else { return [status(-4)] }
+      return [0, control.attribute] + shortName(control.name)
     case (SCMIProtocolID.performance, 0x4):
       guard expects(2) else { return [status(-10)] }
       guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
       let domain = configuration.performanceDomains[Int(parameters[0])]
+      guard !domain.qosOnly else { return [status(-1)] }
       let major = configuration.performanceVersion >> 16
       let entries: [[UInt32]] = domain.levels.map { level in
         var entry: [UInt32] = [
@@ -3227,27 +3652,16 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
       let index = Int(parameters[0])
       let domain = configuration.performanceDomains[index]
-      guard domain.canSetLimits else { return [status(-1)] }
-      let major = configuration.performanceVersion >> 16
-      let indexing = domain.indexing && major >= 4
-      func wireToLevel(_ wire: UInt32) -> UInt32? {
-        if wire == 0 { return 0 }
-        if indexing {
-          return domain.levels.first { $0.index == wire }?.level
-        }
-        return domain.levels.contains { $0.level == wire } ? wire : nil
-      }
-      guard let upper = wireToLevel(parameters[1]), let lower = wireToLevel(parameters[2])
-      else { return [status(-2)] }
-      guard upper == 0 || lower == 0 || upper >= lower else { return [status(-2)] }
-      configuration.performanceDomains[index].upperLimit = upper
-      configuration.performanceDomains[index].lowerLimit = lower
-      configuration.performanceDomains[index].history.append("limits \(lower)...\(upper)")
+      guard !domain.qosOnly, domain.canSetLimits else { return [status(-1)] }
+      guard setPerformanceLimitsWire(
+        &configuration, domain: index, upperWire: parameters[1], lowerWire: parameters[2])
+      else { return [status(-5)] }
       return [0]
     case (SCMIProtocolID.performance, 0x6):
       guard expects(1) else { return [status(-10)] }
       guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
       let domain = configuration.performanceDomains[Int(parameters[0])]
+      guard !domain.qosOnly else { return [status(-1)] }
       let major = configuration.performanceVersion >> 16
       let indexing = domain.indexing && major >= 4
       func levelToWire(_ level: UInt32) -> UInt32 {
@@ -3260,22 +3674,15 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
       let index = Int(parameters[0])
       let domain = configuration.performanceDomains[index]
-      guard domain.canSetLevel else { return [status(-1)] }
-      let major = configuration.performanceVersion >> 16
-      let indexing = domain.indexing && major >= 4
-      let wire = parameters[1]
-      let level =
-        indexing ? domain.levels.first { $0.index == wire }?.level : wire
-      guard let chosen = level, domain.levels.contains(where: { $0.level == chosen }) else {
-        return [status(-2)]
-      }
-      configuration.performanceDomains[index].currentLevel = chosen
-      configuration.performanceDomains[index].history.append("level \(chosen)")
+      guard !domain.qosOnly, domain.canSetLevel else { return [status(-1)] }
+      guard setPerformanceLevelWire(&configuration, domain: index, wire: parameters[1])
+      else { return [status(-5)] }
       return [0]
     case (SCMIProtocolID.performance, 0x8):
       guard expects(1) else { return [status(-10)] }
       guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
       let domain = configuration.performanceDomains[Int(parameters[0])]
+      guard !domain.qosOnly else { return [status(-1)] }
       let major = configuration.performanceVersion >> 16
       let indexing = domain.indexing && major >= 4
       var wire = domain.currentLevel
@@ -3283,6 +3690,70 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         wire = domain.levels.first { $0.level == domain.currentLevel }?.index ?? wire
       }
       return [0, wire]
+    case (SCMIProtocolID.performance, 0xf):
+      let major = configuration.performanceVersion >> 16
+      let minor = configuration.performanceVersion & 0xffff
+      guard major > 4 || major == 4 && minor >= 1 else { return [status(-1)] }
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let domain = configuration.performanceDomains[index]
+      guard !domain.qosOnly, domain.canReduceSustainedLevel else { return [status(-1)] }
+      guard reduceSustainedLevelWire(&configuration, domain: index, wire: parameters[1])
+      else { return [status(-5)] }
+      return [0]
+    case (SCMIProtocolID.performance, 0x21):
+      let major = configuration.performanceVersion >> 16
+      let minor = configuration.performanceVersion & 0xffff
+      guard major > 4 || major == 4 && minor >= 1 else { return [status(-1)] }
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      guard !malformedQoSDescriptor(parameters[1]) else { return [status(-2)] }
+      guard let capability = PerformanceQoSCapability(descriptor: parameters[1]),
+        let control = configuration.performanceDomains[Int(parameters[0])].qosCapabilities
+          .first(where: { $0.capability == capability })
+      else { return [status(-4)] }
+      return [0, control.value]
+    case (SCMIProtocolID.performance, 0x20):
+      let major = configuration.performanceVersion >> 16
+      let minor = configuration.performanceVersion & 0xffff
+      guard major > 4 || major == 4 && minor >= 1 else { return [status(-1)] }
+      guard expects(4) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let domain = configuration.performanceDomains[index]
+      let descriptor = parameters[1]
+      guard !malformedQoSDescriptor(descriptor) else { return [status(-2)] }
+      guard let capability = PerformanceQoSCapability(descriptor: descriptor),
+        let control = domain.qosCapabilities.first(where: { $0.capability == capability })
+      else { return [status(-4)] }
+      let flags = parameters[2]
+      guard flags & ~UInt32(0x1f) == 0 else { return [status(-2)] }
+      let resetScopes = [flags & 4 != 0, flags & 8 != 0, flags & 0x10 != 0].filter { $0 }.count
+      guard resetScopes <= 1 else { return [status(-2)] }
+      let reset = (flags & 0x1c) != 0
+      var applied: UInt32 = 0
+      if !reset {
+        guard let reduced = appliedQoSValue(control, value: parameters[3]) else {
+          return [status(-2)]
+        }
+        applied = reduced
+      }
+      let asynchronous = (flags & 2) != 0
+      guard !asynchronous || domain.asynchronousQoS && configuration.hasEventChannel else {
+        return [status(-1)]
+      }
+      if asynchronous {
+        let completedDomain = (flags & 0x10) != 0 ? UInt32(0xffff_ffff) : parameters[0]
+        delayed = [0, completedDomain, descriptor, flags & 0x1c, reset ? 0 : applied]
+        delayedEffect = .performanceQoS(
+          domain: index, descriptor: descriptor, flags: flags, value: applied)
+        delayedPublishes = (flags & 1) == 0
+      } else {
+        applyQoSChange(
+          &configuration, domain: index, descriptor: descriptor, flags: flags, value: applied)
+      }
+      return [0]
     case (SCMIProtocolID.performance, 0x9), (SCMIProtocolID.performance, 0xa):
       guard expects(2) else { return [status(-10)] }
       guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }

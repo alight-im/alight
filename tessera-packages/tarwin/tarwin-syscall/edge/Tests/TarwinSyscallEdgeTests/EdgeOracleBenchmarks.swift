@@ -987,3 +987,40 @@ extension EdgeOracleBenchmarks {
     XCTAssertEqual(accepted, iterations * 5)
   }
 }
+
+extension EdgeOracleBenchmarks {
+  func testWorkIntervalMutableEdgeBenchmark() {
+    let iterations = 200_000
+    var accepted = 0
+    reportOracleBest("workIntervalMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 4 {
+        case 0:
+          let plan = assessWorkIntervalCreateEdge(
+            creation: .objectCreated, installation: .installed(name: 44))
+          if plan.outcome == .created(name: 44) { accepted += 1 }
+        case 1:
+          let plan = assessWorkIntervalJoinEdge(
+            intervalPreflight: .present, thread: .present(koid: 77),
+            intervalAdmission: .present, spaceObject: .owned,
+            schedulerThread: .available, groupCapacity: .available)
+          if plan.outcome == .joined(thread: 77) { accepted += 1 }
+        case 2:
+          let plan = assessWorkIntervalBeginEdge(
+            start: 0, deadline: 250,
+            resolution: .present, spaceObject: .owned,
+            alreadyActive: false, schedulerNow: 100, completionFloor: 200,
+            issuance: .issued(epoch: 9))
+          if plan.outcome == .begun(epoch: 9, effectiveStart: 200) { accepted += 1 }
+        default:
+          let plan = assessWorkIntervalCompleteEdge(
+            epoch: 9,
+            resolution: .present, spaceObject: .owned,
+            activeEpoch: 9, effectiveStart: 30, schedulerNow: 20, completionFloor: 40)
+          if plan.outcome == .completed(at: 40) { accepted += 1 }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}

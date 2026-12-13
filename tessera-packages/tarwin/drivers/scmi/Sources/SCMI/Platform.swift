@@ -135,6 +135,11 @@ struct SCMIPlatform: Sendable {
     static let levelNotify: UInt8 = 0xa
     static let describeFastChannel: UInt8 = 0xb
     static let nameGet: UInt8 = 0xc
+    static let qosCapabilitySubtypes: UInt8 = 0xd
+    static let qosCapabilityAttributes: UInt8 = 0xe
+    static let reduceSustainedLevel: UInt8 = 0xf
+    static let qosConfigSet: UInt8 = 0x20
+    static let qosConfigGet: UInt8 = 0x21
     static let setLimits: UInt32 = 1 << 31
     static let setLevel: UInt32 = 1 << 30
     static let limitsChangeNotifications: UInt32 = 1 << 29
@@ -142,6 +147,15 @@ struct SCMIPlatform: Sendable {
     static let fastchannels: UInt32 = 1 << 27
     static let extendedName: UInt32 = 1 << 26
     static let levelIndexing: UInt32 = 1 << 25
+    static let asynchronousQoS: UInt32 = 1 << 24
+    static let qosOnly: UInt32 = 1 << 23
+    static let canReduceSustainedLevel: UInt32 = 1 << 22
+    static let autonomousPerformance: UInt32 = 1 << 21
+    static let noParent: UInt32 = 0xffff_ffff
+    static let qosAsynchronous: UInt32 = 1 << 1
+    static let qosResetDomain: UInt32 = 1 << 2
+    static let qosResetSiblings: UInt32 = 1 << 3
+    static let qosResetPlatform: UInt32 = 1 << 4
   }
   enum PinWire {
     static let attributes: UInt8 = 0x3
@@ -265,6 +279,14 @@ struct SCMIPlatform: Sendable {
     var name: String?
   }
 
+  /// One sibling group's immutable priority-range evidence. The descriptor
+  /// is part of the key because boost, throttle and their combined control
+  /// are distinct capabilities even when they share a type.
+  struct PerformanceQoSMaximumKey: Hashable, Sendable {
+    var parent: Int
+    var descriptor: UInt32
+  }
+
   struct PerformanceDomainWireDescription: Equatable, Sendable {
     var indexing: Bool
     var canSetLevel: Bool
@@ -272,9 +294,20 @@ struct SCMIPlatform: Sendable {
     var levelChangeNotifications: Bool
     var limitsChangeNotifications: Bool
     var fastchannels: Bool
+    var asynchronousQoS: Bool
+    var qosOnly: Bool
+    var canReduceSustainedLevel: Bool
+    var autonomousPerformance: Bool
+    /// Version 4.1's non-indexed zero command when autonomous control is
+    /// absent: acceptance that leaves the level unchanged. On the indexed
+    /// wire zero is instead an ordinary table-position selector.
+    var zeroLevelIsIgnored: Bool
+    var qosParent: Int?
+    var qosCapabilities: [PerformanceQoSCapabilityDescription]
     var name: String
     var sustainedLevel: UInt32?
     var sustainedFrequencyKilohertz: UInt32?
+    var guaranteedLevel: UInt32?
     var levels: [PerformanceLevel]
     /// The indexed wire's translation in both directions: the table
     /// position a level crosses the channel as, and the level a position
@@ -336,12 +369,22 @@ struct SCMIPlatform: Sendable {
   /// internal rather than private because notification validation is split
   /// into the resource-notification source file.
   var performanceDescriptions: [Int: PerformanceDomainWireDescription] = [:]
+  /// Sibling priority maxima already observed, indexed rather than scanned
+  /// so validating one domain never costs the platform's domain count.
+  private var performanceQoSPriorityMaximums: [PerformanceQoSMaximumKey: UInt32] = [:]
   /// Fastchannels are immutable transport evidence for the same epoch.
   /// `performanceFastChannelsComplete` distinguishes a domain already found
   /// to have no usable channels from one never described, while keeping the
   /// ordinary command form available in either case.
   private var performanceFastChannelCache: [Int: SCMIPerformanceFastChannels] = [:]
   private var performanceFastChannelsComplete: Set<Int> = []
+  /// Lazily discovered per-capability QoS channels. Completion is separate
+  /// from the channel because absence is immutable evidence too: an
+  /// operation whose key is complete but has no channel keeps its command
+  /// form without asking the platform again.
+  private var performanceQoSFastChannelCache:
+    [SCMIPerformanceQoSFastChannelKey: SCMIFastChannel] = [:]
+  private var performanceQoSFastChannelsComplete: Set<SCMIPerformanceQoSFastChannelKey> = []
   /// Powercap fastchannels are the same immutable transport evidence.
   /// Version 2 is per-domain; version 3 additionally keys cap and CAI
   /// discovery by concurrent power limit while MAI and measurements use
@@ -437,12 +480,13 @@ struct SCMIPlatform: Sendable {
   /// newest version implemented here; without that successful negotiation
   /// its possibly incompatible wire is not used.
   private static func negotiatedVersion(
-    _ channel: inout SCMIChannel, _ id: UInt8, reported: UInt32, newestMajor: UInt16
+    _ channel: inout SCMIChannel, _ id: UInt8, reported: UInt32, newestMajor: UInt16,
+    newestMinor: UInt16 = 0
   ) throws(DriverError) -> UInt32 {
     let major = UInt16(reported >> 16)
     guard major != 0 else { throw .hardware(reported, "the platform's protocol version is zero") }
     guard major > newestMajor else { return reported }
-    let version = UInt32(newestMajor) << 16
+    let version = UInt32(newestMajor) << 16 | UInt32(newestMinor)
     _ = try channel.call(id, Common.negotiate, [version], "negotiating a protocol's version")
     return version
   }
@@ -563,7 +607,7 @@ struct SCMIPlatform: Sendable {
         let reported = try channel.call(
           SCMIProtocolID.performance, Common.version, atLeast: 1, "a protocol's version")[0]
         let version = try SCMIPlatform.negotiatedVersion(
-          &channel, SCMIProtocolID.performance, reported: reported, newestMajor: 4)
+          &channel, SCMIProtocolID.performance, reported: reported, newestMajor: 4, newestMinor: 1)
         let major = UInt16(version >> 16)
         let attributes = try channel.call(
           SCMIProtocolID.performance, Common.attributes, atLeast: 1,
@@ -1261,18 +1305,58 @@ struct SCMIPlatform: Sendable {
     let id = try performanceResource(domain)
     let protocolID = SCMIProtocolID.performance
     guard let performance else { throw .unsupported("the platform has no performance domains") }
+    let qosWire =
+      performance.major > 4 || performance.major == 4 && performance.minor >= 1
+    let attributeWords = qosWire ? 11 : 8
     let answer = try channel.call(
-      protocolID, Performance.domainAttributes, [id], atLeast: 8, "a performance domain")
-    let indexing =
-      answer[0] & Performance.levelIndexing != 0 && performance.major >= 4
+      protocolID, Performance.domainAttributes, [id], atLeast: attributeWords,
+      "a performance domain")
+    guard answer.count == attributeWords else {
+      throw .hardware(UInt32(answer.count), "the platform's performance attributes are not exact")
+    }
+    let attributes = answer[0]
+    // Through version 4.1 bits 31 through 21 are the domain's feature
+    // evidence; the remainder is reserved. Version 4.0 stops at indexing.
+    let featureMask: UInt32 = qosWire ? 0xffe0_0000 : 0xfe00_0000
+    guard attributes & ~featureMask == 0 else {
+      throw .hardware(attributes, "the platform's performance attributes use reserved bits")
+    }
+    let indexing = attributes & Performance.levelIndexing != 0 && performance.major >= 4
+    let qosOnly = attributes & Performance.qosOnly != 0 && qosWire
+    if qosOnly {
+      guard attributes & (Performance.setLimits | Performance.setLevel
+        | Performance.limitsChangeNotifications | Performance.levelChangeNotifications
+        | Performance.canReduceSustainedLevel) == 0
+      else {
+        throw .hardware(attributes, "a QoS-only performance domain claims pace operations")
+      }
+    }
+    guard answer[1] & 0xfff0_0000 == 0 else {
+      throw .hardware(answer[1], "the platform's performance rate limit uses reserved bits")
+    }
+    let parentWord = qosWire ? answer[10] : Performance.noParent
+    // The topology word is valid only for QoS capabilities; when the type
+    // bitmap is empty the specification explicitly lets the agent ignore it.
+    guard !qosWire || answer[9] == 0 || parentWord == Performance.noParent
+      || parentWord < UInt32(performance.count)
+    else {
+      throw .hardware(parentWord, "the platform's QoS parent is not a performance domain")
+    }
+
     // From version 4 the levels' answer carries two more words an entry:
     // the pace's indicative frequency and the table position the indexed
-    // wire knows it by.
+    // wire knows it by. A QoS-only domain has no level table to ask for.
     let width = performance.major >= 4 ? 5 : 3
-    let (entries, isRange) = try pieces(
-      protocolID, Performance.describeLevels, id, width: width, "a performance domain's levels")
-    guard !isRange, !entries.isEmpty else {
-      throw .hardware(UInt32(entries.count), "the platform's performance levels are not a table")
+    var entries: [ArraySlice<UInt32>] = []
+    if !qosOnly {
+      let described = try pieces(
+        protocolID, Performance.describeLevels, id, width: width,
+        "a performance domain's levels")
+      guard !described.isRange, !described.entries.isEmpty else {
+        throw .hardware(
+          UInt32(described.entries.count), "the platform's performance levels are not a table")
+      }
+      entries = described.entries
     }
     var levels: [PerformanceLevel] = []
     var indicesByLevel: [UInt32: UInt32] = [:]
@@ -1304,20 +1388,169 @@ struct SCMIPlatform: Sendable {
       }
     }
     levels.sort { $0.level < $1.level }
+    // A published guaranteed pace is bounded by the domain's own table
+    // and sustained ceiling. Zero is the specification's absence value,
+    // not evidence of a zero-performance guarantee.
+    if qosWire, answer[8] != 0, let lowest = levels.first?.level {
+      guard answer[8] >= lowest else {
+        throw .hardware(answer[8], "the platform's guaranteed performance is below every level")
+      }
+      if answer[3] != 0 {
+        guard answer[8] <= answer[3] else {
+          throw .hardware(
+            answer[8], "the platform's guaranteed performance exceeds its sustained pace")
+        }
+      }
+    }
     let name = try name(
       protocolID, id, short: answer[4..<8],
-      extended: answer[0] & Performance.extendedName != 0 && performance.major >= 3,
+      extended: attributes & Performance.extendedName != 0 && performance.major >= 3,
       command: Performance.nameGet)
+
+    // Version 4.1's QoS inventory is immutable evidence: each advertised
+    // type is asked for its subtypes once, each advertised subtype for its
+    // attribute and name once, and the exact tuples are then kept with the
+    // domain. Bits four through seven of the architected type range and
+    // three through seven of its subtype range are reserved, while every
+    // OEM-range bit is a platform-defined identity.
+    var qosCapabilities: [PerformanceQoSCapabilityDescription] = []
+    if qosWire {
+      let typeMap = answer[9]
+      guard typeMap & ~UInt32(0x00ff_000f) == 0 else {
+        throw .hardware(typeMap, "the platform's QoS type bitmap uses reserved bits")
+      }
+
+      func architectedSubtype(
+        _ type: PerformanceQoSType, _ bit: UInt8
+      ) -> PerformanceQoSSubtype? {
+        switch type {
+        case .relativePriority, .proportionalPriority:
+          switch bit {
+          case 0: return .boost
+          case 1: return .throttle
+          case 2: return .boostAndThrottle
+          default: return nil
+          }
+        case .efficiencyDefinedPerformance:
+          return bit == 0 ? .efficiencyDefinedPerformance8Bit : nil
+        case .operationalMode, .oem(_):
+          return nil
+        }
+      }
+
+      for typeBit in 0..<8 {
+        for oemType in [false, true] {
+          guard typeMap & UInt32(1) << UInt32(oemType ? 16 + typeBit : typeBit) != 0 else {
+            continue
+          }
+          let type: PerformanceQoSType
+          if oemType {
+            type = .oem(UInt8(typeBit))
+          } else {
+            switch typeBit {
+            case 0: type = .relativePriority
+            case 1: type = .proportionalPriority
+            case 2: type = .efficiencyDefinedPerformance
+            default: type = .operationalMode
+            }
+          }
+          let typeRequest = UInt32(oemType ? 1 << 15 : 0) | UInt32(1) << UInt32(typeBit)
+          let subtypeAnswer = try channel.call(
+            protocolID, Performance.qosCapabilitySubtypes, [id, typeRequest], atLeast: 1,
+            "a QoS capability's subtypes")
+          guard subtypeAnswer.count == 1 else {
+            throw .hardware(
+              UInt32(subtypeAnswer.count), "the platform's QoS subtype answer is not exact")
+          }
+          let subtypeMap = subtypeAnswer[0]
+          guard subtypeMap & ~UInt32(0x00ff_0007) == 0 else {
+            throw .hardware(subtypeMap, "the platform's QoS subtype bitmap uses reserved bits")
+          }
+          var subtypes: [PerformanceQoSSubtype] = []
+          for subtypeBit in 0..<8 {
+            if subtypeMap & UInt32(1) << UInt32(subtypeBit) != 0 {
+              guard let subtype = architectedSubtype(type, UInt8(subtypeBit)) else {
+                throw .hardware(subtypeMap, "the platform's QoS subtype does not fit its type")
+              }
+              subtypes.append(subtype)
+            }
+            if subtypeMap & UInt32(1) << UInt32(16 + subtypeBit) != 0 {
+              subtypes.append(.oem(UInt8(subtypeBit)))
+            }
+          }
+          if subtypes.isEmpty { subtypes.append(.none) }
+          for subtype in subtypes {
+            guard let capability = PerformanceQoSCapability(type: type, subtype: subtype) else {
+              throw .hardware(subtypeMap, "the platform's QoS capability is malformed")
+            }
+            let capabilityAnswer = try channel.call(
+              protocolID, Performance.qosCapabilityAttributes, [id, capability.descriptor],
+              atLeast: 5, "a QoS capability's attributes")
+            guard capabilityAnswer.count == 5 else {
+              throw .hardware(
+                UInt32(capabilityAnswer.count), "the platform's QoS attribute answer is not exact")
+            }
+            let attribute = capabilityAnswer[0]
+            if capability.subtype == .efficiencyDefinedPerformance8Bit, attribute != 255 {
+              throw .hardware(
+                attribute, "an 8-bit efficiency-defined-performance ceiling is not 255")
+            }
+            qosCapabilities.append(
+              PerformanceQoSCapabilityDescription(
+                capability: capability, attribute: attribute,
+                name: scmiName(capabilityAnswer[1..<5])))
+          }
+        }
+      }
+    }
+
+    // Priority ranges are topology evidence too: the specification requires
+    // one maximum across sibling domains. The first observed sibling seeds
+    // the indexed evidence and every later one is held to it, so validation
+    // is proportional to this domain's own control inventory rather than to
+    // the number of domains already discovered.
+    if qosWire, answer[9] != 0, parentWord != Performance.noParent {
+      let parent = Int(parentWord)
+      for control in qosCapabilities {
+        switch control.capability.type {
+        case .relativePriority, .proportionalPriority:
+          let key = PerformanceQoSMaximumKey(
+            parent: parent, descriptor: control.capability.descriptor)
+          if let siblingMaximum = performanceQoSPriorityMaximums[key] {
+            guard siblingMaximum == control.attribute else {
+              throw .hardware(
+                control.attribute,
+                "sibling performance domains disagree about a QoS priority maximum")
+            }
+          } else {
+            performanceQoSPriorityMaximums[key] = control.attribute
+          }
+        case .efficiencyDefinedPerformance, .operationalMode, .oem(_):
+          continue
+        }
+      }
+    }
+
     // The sustained pace is evidence only when both of its halves are:
     // the frequency of level zero is nothing, as is a level without one.
     let description = PerformanceDomainWireDescription(
-      indexing: indexing, canSetLevel: answer[0] & Performance.setLevel != 0,
-      canSetLimits: answer[0] & Performance.setLimits != 0,
-      levelChangeNotifications: answer[0] & Performance.levelChangeNotifications != 0,
-      limitsChangeNotifications: answer[0] & Performance.limitsChangeNotifications != 0,
-      fastchannels: answer[0] & Performance.fastchannels != 0, name: name,
+      indexing: indexing, canSetLevel: attributes & Performance.setLevel != 0,
+      canSetLimits: attributes & Performance.setLimits != 0,
+      levelChangeNotifications: attributes & Performance.levelChangeNotifications != 0,
+      limitsChangeNotifications: attributes & Performance.limitsChangeNotifications != 0,
+      fastchannels: attributes & Performance.fastchannels != 0,
+      asynchronousQoS: attributes & Performance.asynchronousQoS != 0 && qosWire,
+      qosOnly: qosOnly,
+      canReduceSustainedLevel: attributes & Performance.canReduceSustainedLevel != 0 && qosWire,
+      autonomousPerformance: attributes & Performance.autonomousPerformance != 0 && qosWire,
+      zeroLevelIsIgnored:
+        qosWire && !indexing && attributes & Performance.autonomousPerformance == 0,
+      qosParent:
+        qosWire && answer[9] != 0 && parentWord != Performance.noParent ? Int(parentWord) : nil,
+      qosCapabilities: qosCapabilities, name: name,
       sustainedLevel: answer[3] == 0 ? nil : answer[3],
-      sustainedFrequencyKilohertz: answer[2] == 0 ? nil : answer[2], levels: levels,
+      sustainedFrequencyKilohertz: answer[2] == 0 ? nil : answer[2],
+      guaranteedLevel: qosWire && answer[8] != 0 ? answer[8] : nil, levels: levels,
       indicesByLevel: indicesByLevel, levelsByIndex: levelsByIndex)
     performanceDescriptions[domain] = description
     return description
@@ -1330,16 +1563,23 @@ struct SCMIPlatform: Sendable {
     let wire = try performanceWireDescription(domain)
     return PerformanceDomainDescription(
       name: wire.name, levels: wire.levels, sustainedPerformanceLevel: wire.sustainedLevel,
-      sustainedFrequencyKilohertz: wire.sustainedFrequencyKilohertz)
+      sustainedFrequencyKilohertz: wire.sustainedFrequencyKilohertz,
+      guaranteedPerformanceLevel: wire.guaranteedLevel, qosCapabilities: wire.qosCapabilities,
+      qosParent: wire.qosParent, qosOnly: wire.qosOnly,
+      autonomousPerformance: wire.autonomousPerformance,
+      canReduceSustainedPerformance: wire.canReduceSustainedLevel)
   }
 
   /// The wire selector of a level the domain's table holds: the level
   /// itself, or its table position on the indexed wire. Anything else is
   /// refused before the platform is asked.
   private mutating func performanceWireSelector(
-    _ domain: Int, level: UInt32
+    _ domain: Int, level: UInt32, levelSet: Bool = false
   ) throws(DriverError) -> UInt32 {
     let description = try performanceWireDescription(domain)
+    if levelSet, level == 0, !description.indexing,
+      description.autonomousPerformance || description.zeroLevelIsIgnored
+    { return 0 }
     guard description.levels.contains(where: { $0.level == level }) else {
       throw .invalidRequest("the performance domain has no such level")
     }
@@ -1403,9 +1643,50 @@ struct SCMIPlatform: Sendable {
         message: Performance.limitsSet, selector: capability, expectedBytes: 8, mapping: mapping,
         allowsDoorbell: true, what: "a performance limits-set fastchannel")
     }
+    if try performanceWireDescription(domain).canReduceSustainedLevel {
+      channels.sustainedLevelReduce = try describeFastChannel(
+        protocolID: SCMIProtocolID.performance,
+        describeMessage: Performance.describeFastChannel, domain: id,
+        message: Performance.reduceSustainedLevel, selector: capability, expectedBytes: 4,
+        mapping: mapping, allowsDoorbell: true,
+        what: "a performance sustained-reduction fastchannel")
+    }
     performanceFastChannelCache[domain] = channels
     performanceFastChannelsComplete.insert(domain)
     return channels
+  }
+
+  /// The immutable fastchannel for one exact QoS capability and operation,
+  /// or nil when the platform keeps that operation in command form.
+  /// Version 4.1 makes the capability descriptor part of discovery: two
+  /// controls of one domain and message do not share a channel. EDP8 is
+  /// the protocol's one byte-wide payload; every other QoS value is one
+  /// thirty-two-bit word.
+  private mutating func performanceQoSFastChannel(
+    domain: Int, capability: PerformanceQoSCapability, message: UInt8, oneByte: Bool,
+    what: String
+  ) throws(DriverError) -> SCMIFastChannel? {
+    let key = SCMIPerformanceQoSFastChannelKey(
+      domain: domain, descriptor: capability.descriptor, message: message)
+    if performanceQoSFastChannelsComplete.contains(key) {
+      return performanceQoSFastChannelCache[key]
+    }
+    guard let performance, let mapping = fastChannelMapping,
+      performance.major > 4 || performance.major == 4 && performance.minor >= 1,
+      try performanceWireDescription(domain).fastchannels
+    else {
+      performanceQoSFastChannelsComplete.insert(key)
+      return nil
+    }
+    let channel = try describeFastChannel(
+      protocolID: SCMIProtocolID.performance,
+      describeMessage: Performance.describeFastChannel,
+      domain: try performanceResource(domain), message: message,
+      selector: capability.descriptor, expectedBytes: oneByte ? 1 : 4, mapping: mapping,
+      allowsDoorbell: true, alignment: oneByte ? 1 : 4, what: what)
+    if let channel { performanceQoSFastChannelCache[key] = channel }
+    performanceQoSFastChannelsComplete.insert(key)
+    return channel
   }
 
   func performanceLevel(wire selector: UInt32, in description: PerformanceDomainWireDescription)
@@ -1421,6 +1702,7 @@ struct SCMIPlatform: Sendable {
   mutating func performanceLevel(domain: Int) throws(DriverError) -> UInt32 {
     let id = try performanceResource(domain)
     let wire = try performanceWireDescription(domain)
+    guard !wire.qosOnly else { throw .unsupported("a QoS-only performance domain has no level") }
     let selector: UInt32
     if let fastchannel = try performanceFastChannels(domain: domain).levelGet {
       selector = try fastchannel.loadWord(0)
@@ -1428,6 +1710,10 @@ struct SCMIPlatform: Sendable {
       let answer = try channel.call(
         SCMIProtocolID.performance, Performance.levelGet, [id], atLeast: 1,
         "a performance domain's level")
+      guard answer.count == 1 else {
+        throw .hardware(
+          UInt32(answer.count), "the platform's performance level answer is not exact")
+      }
       selector = answer[0]
     }
     return try performanceLevel(wire: selector, in: wire)
@@ -1435,26 +1721,33 @@ struct SCMIPlatform: Sendable {
 
   mutating func setPerformanceLevel(domain: Int, level: UInt32) throws(DriverError) {
     let id = try performanceResource(domain)
-    guard try performanceWireDescription(domain).canSetLevel else {
+    let wire = try performanceWireDescription(domain)
+    guard !wire.qosOnly, wire.canSetLevel else {
       throw .unsupported("the performance domain's level cannot be set")
     }
-    let selector = try performanceWireSelector(domain, level: level)
+    let selector = try performanceWireSelector(domain, level: level, levelSet: true)
     if let fastchannel = try performanceFastChannels(domain: domain).levelSet {
       try fastchannel.storeWord(0, selector)
       try fastchannel.ringDoorbell()
     } else {
-      _ = try channel.call(
+      let answer = try channel.call(
         SCMIProtocolID.performance, Performance.levelSet, [id, selector],
         "setting a performance domain's level")
+      guard answer.isEmpty else {
+        throw .hardware(
+          UInt32(answer.count), "the platform's performance level-set answer has unexpected values")
+      }
     }
   }
 
-  /// Zero on the wire is no limit on that side, never a level or an index:
-  /// it passes through untranslated in both directions whatever the wire
-  /// carries for the levels themselves.
+  /// Reads the effective limits. Platforms can publish zero as their
+  /// initial no-limit evidence, while the family's nil means the same
+  /// effective range as the table's own ends: a boundary value is
+  /// canonically no limit because it excludes nothing.
   mutating func performanceLimits(domain: Int) throws(DriverError) -> PerformanceLimits {
     let id = try performanceResource(domain)
     let wire = try performanceWireDescription(domain)
+    guard !wire.qosOnly else { throw .unsupported("a QoS-only performance domain has no limits") }
     let upperSelector: UInt32
     let lowerSelector: UInt32
     if let fastchannel = try performanceFastChannels(domain: domain).limitsGet {
@@ -1464,23 +1757,35 @@ struct SCMIPlatform: Sendable {
       let answer = try channel.call(
         SCMIProtocolID.performance, Performance.limitsGet, [id], atLeast: 2,
         "a performance domain's limits")
+      guard answer.count == 2 else {
+        throw .hardware(
+          UInt32(answer.count), "the platform's performance limits answer is not exact")
+      }
       upperSelector = answer[0]
       lowerSelector = answer[1]
     }
-    let upper = upperSelector == 0 ? nil : try performanceLevel(wire: upperSelector, in: wire)
-    let lower = lowerSelector == 0 ? nil : try performanceLevel(wire: lowerSelector, in: wire)
+    var upper = upperSelector == 0 ? nil : try performanceLevel(wire: upperSelector, in: wire)
+    var lower = lowerSelector == 0 ? nil : try performanceLevel(wire: lowerSelector, in: wire)
+    if upper == wire.levels.last?.level { upper = nil }
+    if lower == wire.levels.first?.level { lower = nil }
     return PerformanceLimits(lower: lower, upper: upper)
   }
 
   mutating func setPerformanceLimits(domain: Int, limits: PerformanceLimits) throws(DriverError) {
     let id = try performanceResource(domain)
-    guard try performanceWireDescription(domain).canSetLimits else {
+    let wire = try performanceWireDescription(domain)
+    guard !wire.qosOnly, wire.canSetLimits else {
       throw .unsupported("the performance domain's limits cannot be set")
     }
-    var upper: UInt32 = 0
-    if let ceiling = limits.upper { upper = try performanceWireSelector(domain, level: ceiling) }
-    var lower: UInt32 = 0
-    if let floor = limits.lower { lower = try performanceWireSelector(domain, level: floor) }
+    // Wire zero means leave that side unchanged, not clear it. The family
+    // operation has no partial-update meaning: nil removes the limit, which
+    // is exactly the table's own boundary. Sending the boundary also keeps
+    // the wire's both-zero refusal unreachable.
+    guard let lowest = wire.levels.first?.level, let highest = wire.levels.last?.level else {
+      throw .hardware(0, "a performance domain with limits has no level table")
+    }
+    let upper = try performanceWireSelector(domain, level: limits.upper ?? highest)
+    let lower = try performanceWireSelector(domain, level: limits.lower ?? lowest)
     if let fastchannel = try performanceFastChannels(domain: domain).limitsSet {
       // The fastchannel's memory shape is maximum first, minimum second,
       // matching the command payload after its domain word.
@@ -1488,9 +1793,221 @@ struct SCMIPlatform: Sendable {
       try fastchannel.storeWord(4, lower)
       try fastchannel.ringDoorbell()
     } else {
-      _ = try channel.call(
+      let answer = try channel.call(
         SCMIProtocolID.performance, Performance.limitsSet, [id, upper, lower],
         "setting a performance domain's limits")
+      guard answer.isEmpty else {
+        throw .hardware(
+          UInt32(answer.count),
+          "the platform's performance limits-set answer has unexpected values")
+      }
+    }
+  }
+
+  /// The immutable description of one QoS control the caller names. An
+  /// identity the platform never advertised is refused here rather than
+  /// becoming a platform command: discovery already enumerated every type
+  /// and subtype the domain implements.
+  private mutating func performanceQoSControl(
+    domain: Int, capability: PerformanceQoSCapability
+  ) throws(DriverError) -> (
+    id: UInt32, wire: PerformanceDomainWireDescription,
+    control: PerformanceQoSCapabilityDescription
+  ) {
+    let id = try performanceResource(domain)
+    let wire = try performanceWireDescription(domain)
+    guard let control = wire.qosCapabilities.first(where: { $0.capability == capability }) else {
+      throw .invalidRequest("the performance domain has no such QoS capability")
+    }
+    return (id, wire, control)
+  }
+
+  /// Whether a value is inside the architected control's representable
+  /// range. Priority values above a finite advertised maximum still count:
+  /// the protocol says the platform reduces them rather than rejecting
+  /// them. OEM meanings are opaque to this family.
+  private func performanceQoSValueIsValid(
+    _ control: PerformanceQoSCapabilityDescription, value: UInt32
+  ) -> Bool {
+    switch control.capability.type {
+    case .relativePriority:
+      return value != UInt32.max
+    case .proportionalPriority:
+      return value != 0 && value != UInt32.max
+    case .efficiencyDefinedPerformance, .operationalMode:
+      return value <= control.attribute
+    case .oem(_):
+      return true
+    }
+  }
+
+  /// Refuses a reserved or out-of-range architected value before the
+  /// platform is asked.
+  private func validatePerformanceQoSValue(
+    _ control: PerformanceQoSCapabilityDescription, value: UInt32
+  ) throws(DriverError) {
+    guard performanceQoSValueIsValid(control, value: value) else {
+      throw .invalidRequest("the QoS value is reserved or outside its control's range")
+    }
+  }
+
+  /// Validates a value the platform reports in force, whether through a
+  /// read or an asynchronous completion. Unlike the requested value, an
+  /// in-force priority cannot exceed the control's finite maximum because
+  /// reduction is part of the operation.
+  private func validatePerformanceQoSInForceValue(
+    _ control: PerformanceQoSCapabilityDescription, value: UInt32
+  ) throws(DriverError) {
+    guard performanceQoSValueIsValid(control, value: value) else {
+      throw .hardware(value, "the platform's in-force QoS value is reserved or outside its range")
+    }
+    switch control.capability.type {
+    case .relativePriority, .proportionalPriority:
+      guard control.attribute == 0 || value <= control.attribute else {
+        throw .hardware(value, "the platform's in-force QoS value exceeds the control's maximum")
+      }
+    case .efficiencyDefinedPerformance, .operationalMode, .oem(_):
+      break
+    }
+  }
+
+  mutating func performanceQoSConfiguration(
+    domain: Int, capability: PerformanceQoSCapability
+  ) throws(DriverError) -> UInt32 {
+    let (id, _, control) = try performanceQoSControl(domain: domain, capability: capability)
+    let oneByte = control.capability.subtype == .efficiencyDefinedPerformance8Bit
+    if let fastchannel = try performanceQoSFastChannel(
+      domain: domain, capability: capability, message: Performance.qosConfigGet,
+      oneByte: oneByte, what: "a performance QoS-get fastchannel")
+    {
+      // Unlike level and limits, QoS discovery permits a doorbell on the
+      // get channel. Ringing it is the platform's refresh trigger when one
+      // exists; without one the memory is simply the current value.
+      try fastchannel.ringDoorbell()
+      let value = oneByte ? UInt32(try fastchannel.loadByte(0)) : try fastchannel.loadWord(0)
+      try validatePerformanceQoSInForceValue(control, value: value)
+      return value
+    }
+    let answer = try channel.call(
+      SCMIProtocolID.performance, Performance.qosConfigGet, [id, capability.descriptor],
+      atLeast: 1, "a QoS configuration")
+    guard answer.count == 1 else {
+      throw .hardware(UInt32(answer.count), "the platform's QoS configuration answer is not exact")
+    }
+    try validatePerformanceQoSInForceValue(control, value: answer[0])
+    return answer[0]
+  }
+
+  /// Sends one QoS configuration. The synchronous command is the operation's
+  /// ordinary completion; when the domain advertises the asynchronous form
+  /// and this composition has the agent-directed lane, completion instead is
+  /// the delayed response whose domain, descriptor, flags and value exactly
+  /// repeat the accepted operation. The response is the only completion
+  /// evidence either way: no follow-up read can prove the same write.
+  mutating func setPerformanceQoSConfiguration(
+    domain: Int, capability: PerformanceQoSCapability, value: UInt32
+  ) throws(DriverError) {
+    let (id, wire, control) = try performanceQoSControl(domain: domain, capability: capability)
+    try validatePerformanceQoSValue(control, value: value)
+    let oneByte = control.capability.subtype == .efficiencyDefinedPerformance8Bit
+    if let fastchannel = try performanceQoSFastChannel(
+      domain: domain, capability: capability, message: Performance.qosConfigSet,
+      oneByte: oneByte, what: "a performance QoS-set fastchannel")
+    {
+      if oneByte {
+        try fastchannel.storeByte(0, UInt8(truncatingIfNeeded: value))
+      } else {
+        try fastchannel.storeWord(0, value)
+      }
+      try fastchannel.ringDoorbell()
+      return
+    }
+    let asynchronous = wire.asynchronousQoS && (events?.capacity ?? 0) >= 5
+    let flags = asynchronous ? Performance.qosAsynchronous : 0
+    let parameters = [id, capability.descriptor, flags, value]
+    if asynchronous {
+      let completion = try callWithDelayedResponse(
+        SCMIProtocolID.performance, Performance.qosConfigSet, parameters, atLeast: 4,
+        "setting a QoS configuration")
+      guard completion.count == 4, completion[0] == id, completion[1] == capability.descriptor,
+        completion[2] == 0
+      else {
+        throw .hardware(
+          completion.first ?? UInt32(completion.count),
+          "the platform's QoS completion names another configuration")
+      }
+      try validatePerformanceQoSInForceValue(control, value: completion[3])
+    } else {
+      let answer = try channel.call(
+        SCMIProtocolID.performance, Performance.qosConfigSet, parameters,
+        "setting a QoS configuration")
+      guard answer.isEmpty else {
+        throw .hardware(
+          UInt32(answer.count), "the platform's QoS set answer has unexpected values")
+      }
+    }
+  }
+
+  mutating func resetPerformanceQoSConfiguration(
+    domain: Int, capability: PerformanceQoSCapability, scope: PerformanceQoSResetScope
+  ) throws(DriverError) {
+    let (id, wire, _) = try performanceQoSControl(domain: domain, capability: capability)
+    let scopeFlag: UInt32
+    switch scope {
+    case .domain: scopeFlag = Performance.qosResetDomain
+    case .siblings: scopeFlag = Performance.qosResetSiblings
+    case .platform: scopeFlag = Performance.qosResetPlatform
+    }
+    let asynchronous = wire.asynchronousQoS && (events?.capacity ?? 0) >= 5
+    let flags = scopeFlag | (asynchronous ? Performance.qosAsynchronous : 0)
+    let parameters = [id, capability.descriptor, flags, 0]
+    if asynchronous {
+      let completion = try callWithDelayedResponse(
+        SCMIProtocolID.performance, Performance.qosConfigSet, parameters, atLeast: 4,
+        "resetting a QoS configuration")
+      let completedDomain = scope == .platform ? Performance.noParent : id
+      guard completion.count == 4, completion[0] == completedDomain,
+        completion[1] == capability.descriptor, completion[2] == scopeFlag
+      else {
+        throw .hardware(
+          completion.first ?? UInt32(completion.count),
+          "the platform's QoS reset completion names another configuration")
+      }
+    } else {
+      let answer = try channel.call(
+        SCMIProtocolID.performance, Performance.qosConfigSet, parameters,
+        "resetting a QoS configuration")
+      guard answer.isEmpty else {
+        throw .hardware(
+          UInt32(answer.count), "the platform's QoS reset answer has unexpected values")
+      }
+    }
+  }
+
+  mutating func reducePerformanceSustainedLevel(domain: Int, level: UInt32) throws(DriverError) {
+    let id = try performanceResource(domain)
+    let wire = try performanceWireDescription(domain)
+    guard !wire.qosOnly, wire.canReduceSustainedLevel else {
+      throw .unsupported("the performance domain's sustained level cannot be reduced")
+    }
+    guard wire.levels.contains(where: { $0.level == level }) else {
+      throw .invalidRequest("the performance domain has no such level")
+    }
+    if let sustained = wire.sustainedLevel, level > sustained {
+      throw .invalidRequest("a sustained performance level cannot be reduced upward")
+    }
+    let selector = try performanceWireSelector(domain, level: level)
+    if let fastchannel = try performanceFastChannels(domain: domain).sustainedLevelReduce {
+      try fastchannel.storeWord(0, selector)
+      try fastchannel.ringDoorbell()
+    } else {
+      let answer = try channel.call(
+        SCMIProtocolID.performance, Performance.reduceSustainedLevel, [id, selector],
+        "reducing a sustained performance level")
+      guard answer.isEmpty else {
+        throw .hardware(
+          UInt32(answer.count), "the platform's sustained-reduction answer has unexpected values")
+      }
     }
   }
 

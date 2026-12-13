@@ -753,6 +753,36 @@ func testCancelledScanBudgetWaiterNeverOccupiesAWorker() async throws {
   #expect(try await budget.withBlockingPermit { "second" } == "second")
 }
 
+/// Cancelling the asynchronous scan task reaches the synchronous filesystem
+/// body on its worker lane. `Task.isCancelled` alone does not cross that
+/// dispatch boundary.
+@Test
+func testCancelledRunningScanStopsItsWorkerBody() async throws {
+  let budget = WorkspaceScanBudget(workers: 1)
+  let probe = ScanBudgetProbe()
+  let running = Task { @Sendable in
+    try await budget.withBlockingPermit {
+      probe.enter()
+      defer { probe.leave() }
+      for _ in 0..<2_000 {
+        try checkWorkspaceCancellation()
+        Thread.sleep(forTimeInterval: 0.001)
+      }
+      return "finished"
+    }
+  }
+  while probe.maximum == 0 {
+    try await Task.sleep(nanoseconds: 1_000_000)
+  }
+  running.cancel()
+
+  do {
+    _ = try await running.value
+    Issue.record("a cancelled scan worker ran its whole filesystem body")
+  } catch is CancellationError {}
+  #expect(try await budget.withBlockingPermit { "after" } == "after")
+}
+
 /// Restore the access and modification times after a rewrite. `ctime` still
 /// changes — that is exactly what the metadata cache must notice.
 private func restoreTimes(of url: URL, to meta: FileStat) throws {

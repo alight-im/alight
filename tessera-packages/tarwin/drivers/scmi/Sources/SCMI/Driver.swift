@@ -340,6 +340,34 @@ public struct SCMIPerformance: PerformanceController {
       try platform.setPerformanceLimits(domain: domain, limits: limits)
     }
   }
+  public func qosConfiguration(
+    domain: Int, capability: PerformanceQoSCapability
+  ) -> Result<UInt32, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.performanceQoSConfiguration(domain: domain, capability: capability)
+    }
+  }
+  public func setQoSConfiguration(
+    domain: Int, capability: PerformanceQoSCapability, value: UInt32
+  ) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPerformanceQoSConfiguration(
+        domain: domain, capability: capability, value: value)
+    }
+  }
+  public func resetQoSConfiguration(
+    domain: Int, capability: PerformanceQoSCapability, scope: PerformanceQoSResetScope
+  ) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.resetPerformanceQoSConfiguration(
+        domain: domain, capability: capability, scope: scope)
+    }
+  }
+  public func reduceSustainedLevel(domain: Int, level: UInt32) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.reducePerformanceSustainedLevel(domain: domain, level: level)
+    }
+  }
   /// Subscribes or unsubscribes this agent to changes in the domain's
   /// allowed lower and upper levels.
   public func setLimitsNotifications(domain: Int, enabled: Bool) -> Result<Void, DriverError> {

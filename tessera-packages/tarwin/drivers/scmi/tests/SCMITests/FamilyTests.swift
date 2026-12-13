@@ -710,10 +710,12 @@ final class FamilyTests: XCTestCase {
       try performance.limits(domain: 0).get(), PerformanceLimits(lower: 100, upper: 200))
     XCTAssertEqual(bench.model.performanceDomains[0].lowerLimit, 100)
     XCTAssertEqual(bench.model.performanceDomains[0].upperLimit, 200)
-    // Taking a side away is zero on the wire, never a level.
-    try performance.setLimits(domain: 0, PerformanceLimits(lower: nil, upper: 400)).get()
+    // Taking a side away writes that side's table boundary: wire zero is
+    // the protocol's partial-update sentinel, not a clear request.
+    try performance.setLimits(domain: 0, PerformanceLimits(lower: nil, upper: 200)).get()
+    XCTAssertEqual(bench.model.commandParameters().last, [0, 200, 100])
     XCTAssertEqual(
-      try performance.limits(domain: 0).get(), PerformanceLimits(lower: nil, upper: 400))
+      try performance.limits(domain: 0).get(), PerformanceLimits(lower: nil, upper: 200))
     // A level the domain does not have is refused before the platform is
     // asked; a ceiling below the floor is the platform's refusal.
     let (_, cost) = try bench.commands {
@@ -722,7 +724,7 @@ final class FamilyTests: XCTestCase {
     XCTAssertEqual(cost, 0)
     XCTAssertTrue(
       isInvalid(performance.setLimits(domain: 0, PerformanceLimits(lower: 400, upper: 100))))
-    XCTAssertEqual(bench.model.performanceDomains[0].upperLimit, 400)
+    XCTAssertEqual(bench.model.performanceDomains[0].upperLimit, 200)
     XCTAssertEqual(bench.model.findings, [])
   }
 
@@ -752,6 +754,10 @@ final class FamilyTests: XCTestCase {
     XCTAssertEqual(bench.model.performanceDomains[0].upperLimit, 200)
     XCTAssertEqual(
       try performance.limits(domain: 0).get(), PerformanceLimits(lower: 100, upper: 200))
+    try performance.setLimits(domain: 0, PerformanceLimits(lower: nil, upper: 200)).get()
+    XCTAssertEqual(bench.model.performanceDomains[0].lowerLimit, 100)
+    XCTAssertEqual(
+      try performance.limits(domain: 0).get(), PerformanceLimits(lower: nil, upper: 200))
     XCTAssertEqual(bench.model.findings, [])
   }
 

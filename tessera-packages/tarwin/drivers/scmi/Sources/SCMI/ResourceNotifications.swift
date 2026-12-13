@@ -235,9 +235,9 @@ extension SCMIPlatform {
   }
 
   /// Validates and queues one performance notification. On the indexed
-  /// version-4 wire the level words are table positions; zero in a limits
-  /// notification remains the protocol's no-limit sentinel and is never
-  /// translated as a table position.
+  /// version-4 wire the level words are table positions. Limits use the
+  /// same effective-range canon as the read operation: zero or the table's
+  /// own boundary is no effective limit on that side.
   mutating func acceptPerformanceNotification(_ event: SCMIEventMessage) throws(DriverError) -> Bool {
     guard event.type == SCMIEventMessage.notification,
       event.protocolID == SCMIProtocolID.performance
@@ -269,8 +269,10 @@ extension SCMIPlatform {
         }
         return level
       }
-      let upper = try limit(event.values[2])
-      let lower = try limit(event.values[3])
+      var upper = try limit(event.values[2])
+      var lower = try limit(event.values[3])
+      if upper == wire.levels.last?.level { upper = nil }
+      if lower == wire.levels.first?.level { lower = nil }
       if let upper, let lower, upper < lower {
         throw .hardware(event.values[2], "the platform's performance limits are inverted")
       }

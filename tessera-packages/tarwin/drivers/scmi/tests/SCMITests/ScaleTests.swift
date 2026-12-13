@@ -32,14 +32,27 @@ final class ScaleTests: XCTestCase {
     }
     configuration.resets = (0..<count).map { SimulatedSCMIReset(name: "reset\($0)") }
     configuration.domains = (0..<count).map { SimulatedSCMIPowerDomain(name: "domain\($0)") }
+    configuration.performanceVersion = 0x4_0001
     configuration.performanceDomains = (0..<count).map {
-      SimulatedSCMIPerformanceDomain(
+      var domain = SimulatedSCMIPerformanceDomain(
         name: "pace\($0)",
         levels: [
           SimulatedSCMIPerformanceLevel(level: 100, powerCost: 10, transitionLatencyMicroseconds: 5),
           SimulatedSCMIPerformanceLevel(level: 200, powerCost: 20, transitionLatencyMicroseconds: 5),
           SimulatedSCMIPerformanceLevel(level: 400, powerCost: 50, transitionLatencyMicroseconds: 5),
         ], currentLevel: 100)
+      domain.sustainedPerformanceLevel = 400
+      domain.canReduceSustainedLevel = true
+      // The operation benchmark uses the last resource; only it needs the
+      // fastchannel regions, so 60,000-resource scale evidence does not
+      // spend its memory modeling unused transport for every other domain.
+      domain.fastchannels = $0 == count - 1
+      domain.qosCapabilities = [
+        SimulatedSCMIPerformanceQoS(
+          type: .relativePriority, subtype: .boost, attribute: 8, name: "boost",
+          value: 1, defaultValue: 1)
+      ]
+      return domain
     }
     return configuration
   }
@@ -143,6 +156,13 @@ final class ScaleTests: XCTestCase {
       let domains = try bench.domains
       let performance = try bench.performance
       let last = count - 1
+      let qosCapability = try performance.describe(domain: last).get().qosCapabilities[0].capability
+      // QoS fastchannels are discovered lazily by exact capability and
+      // message. Warm that immutable discovery before measuring steady
+      // operations, as the other families' descriptions already are.
+      try performance.setQoSConfiguration(domain: last, capability: qosCapability, value: 1).get()
+      _ = try performance.qosConfiguration(domain: last, capability: qosCapability).get()
+      try performance.reduceSustainedLevel(domain: last, level: 100).get()
       let rounds = 2000
       var cost: [Int] = []
       func run(_ name: String, _ body: (Int) throws -> Void) throws {
@@ -175,6 +195,20 @@ final class ScaleTests: XCTestCase {
         try performance.setLimits(domain: last, PerformanceLimits(lower: 100, upper: 400)).get()
       }
       try run("performance limits") { _ in _ = try performance.limits(domain: last).get() }
+      try run("performance QoS set") { round in
+        try performance.setQoSConfiguration(
+          domain: last, capability: qosCapability, value: round % 2 == 0 ? 1 : 2).get()
+      }
+      try run("performance QoS") { _ in
+        _ = try performance.qosConfiguration(domain: last, capability: qosCapability).get()
+      }
+      try run("performance QoS reset") { _ in
+        try performance.resetQoSConfiguration(
+          domain: last, capability: qosCapability, scope: .domain).get()
+      }
+      try run("performance sustained reduction") { _ in
+        try performance.reduceSustainedLevel(domain: last, level: 100).get()
+      }
       // What a resource is, is asked once.
       try run("clock description") { _ in _ = try clocks.describe(clock: last).get() }
       try run("regulator description") { _ in

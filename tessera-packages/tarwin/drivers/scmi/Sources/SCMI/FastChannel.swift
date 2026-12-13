@@ -55,12 +55,20 @@ struct SCMIFastChannel: Sendable {
     try memory.store(offset: offset, width: .u32, value: UInt64(value), ordering: .ordered).get()
   }
 
+  func loadByte(_ offset: UInt64) throws(DriverError) -> UInt8 {
+    UInt8(truncatingIfNeeded: try memory.load(offset: offset, width: .u8, ordering: .ordered).get())
+  }
+
+  func storeByte(_ offset: UInt64, _ value: UInt8) throws(DriverError) {
+    try memory.store(offset: offset, width: .u8, value: UInt64(value), ordering: .ordered).get()
+  }
+
   func ringDoorbell() throws(DriverError) {
     try doorbell?.ring()
   }
 }
 
-/// The four performance operational fastchannels of one domain. Each is
+/// The performance operational fastchannels of one domain. Each is
 /// independently optional because message attributes are per-message
 /// evidence even when the domain advertises fastchannels generally.
 struct SCMIPerformanceFastChannels: Sendable {
@@ -68,6 +76,16 @@ struct SCMIPerformanceFastChannels: Sendable {
   var levelSet: SCMIFastChannel?
   var limitsGet: SCMIFastChannel?
   var limitsSet: SCMIFastChannel?
+  var sustainedLevelReduce: SCMIFastChannel?
+}
+
+/// One lazily discovered QoS fastchannel. Unlike the level and limits
+/// operations, the channel is unique not only by domain and message but by
+/// the exact capability descriptor whose value its memory carries.
+struct SCMIPerformanceQoSFastChannelKey: Hashable, Sendable {
+  var domain: Int
+  var descriptor: UInt32
+  var message: UInt8
 }
 
 /// The powercap operational fastchannels of one domain and concurrent
@@ -107,7 +125,7 @@ extension SCMIPlatform {
   mutating func describeFastChannel(
     protocolID: UInt8, describeMessage: UInt8, domain: UInt32, message: UInt8,
     selector: UInt32? = nil, expectedBytes: UInt64, mapping: SCMIFastChannelMemoryMapping,
-    allowsDoorbell: Bool = true, what: String
+    allowsDoorbell: Bool = true, alignment: UInt64 = 4, what: String
   ) throws(DriverError) -> SCMIFastChannel? {
     guard let messageAttributes = try channel.messageAttributes(
       protocolID, message, "the message attributes of " + what), messageAttributes & 1 != 0
@@ -149,7 +167,7 @@ extension SCMIPlatform {
     }
     let channelAddress = UInt64(answer[2]) | UInt64(answer[3]) << 32
     let channelBytes = UInt64(answer[4])
-    guard channelBytes == expectedBytes, channelAddress % 4 == 0 else {
+    guard channelBytes == expectedBytes, channelAddress % alignment == 0 else {
       throw .hardware(
         UInt32(truncatingIfNeeded: channelBytes),
         "the platform's fastchannel memory is not the operation's exact shape")

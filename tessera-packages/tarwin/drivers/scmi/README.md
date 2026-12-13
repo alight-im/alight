@@ -47,7 +47,7 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   agent.
 - `SCMIPlatform` is the protocols: base (what the platform is and which
   protocols it has), clock, voltage domain, reset domain, power domain,
-  pin control, performance and sensors, in the versions of SCMI 1.0 to 4.0.
+  pin control, performance and sensors, in the versions of SCMI 1.0 to 4.1.
   A protocol whose major version is newer than the specification version
   implemented here is first asked to negotiate down to the implemented
   major; without that successful negotiation it is left out rather than
@@ -69,15 +69,19 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   Performance levels cross the channel as the level itself, or (from
   protocol version 4, on a domain the platform marks) as the level's
   position in its own table; the family never sees the positions, both
-  directions of translation are indexed when the table is read, and zero
-  on the limits wire is no limit on that side, never a level. Limit and
+  directions of translation are indexed when the table is read. A zero
+  limit selector is the wire's partial-update sentinel on a set, never a
+  level or a clear request; the family's nil limit is written as the table
+  boundary it is equivalent to, while initial zero or boundary evidence is
+  read back as no effective limit. Limit and
   level notifications use the same translation, so the family never sees
   an indexed wire position. A domain whose attributes advertise
-  fastchannels has the four operational messages described independently:
+  fastchannels has the level, limits and version-4.1 sustained-reduction
+  messages it supports described independently:
   `PROTOCOL_MESSAGE_ATTRIBUTES` is checked first, protocol version 4.0's
   two-word describe request is distinguished from 4.1's added zero
-  capability selector, the exact channel size is four bytes for a level
-  and eight for limits, the limits memory is
+  capability selector, the exact channel size is four bytes for a level or
+  sustained reduction and eight for limits, the limits memory is
   maximum then minimum, and indexed levels use the same translation as
   command payloads. A set writes its whole payload before the described
   exact-width masked doorbell write; a description without a doorbell is
@@ -89,7 +93,49 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   cannot carry — are malformed firmware evidence. A level
   the domain's table does not hold is refused before the platform is
   asked; a repeated table entry is a benign firmware quirk only while
-  both copies agree.
+  both copies agree. Performance protocol 4.1's domain evidence is part
+  of the same immutable description: the guaranteed pace, QoS parent
+  topology, whether level zero selects autonomous platform control on the
+  non-indexed wire (and is an accepted no-change request there without
+  autonomous control), whether the sustained level may be reduced, and
+  whether the domain is QoS-only. A nonzero guaranteed pace below the
+  domain's lowest level or above its sustained ceiling is malformed
+  firmware evidence. Sibling domains that disagree about the same priority
+  control's advertised maximum are topology evidence of the same malformed
+  kind when the second sibling is discovered. A QoS-only domain has no
+  level table and level or limits
+  operations are unsupported before a command is invented for it. The
+  QoS inventory is the exact type-and-subtype descriptor space: architected
+  priority, efficiency-defined-performance and operational-mode
+  associations are validated, OEM type and subtype identities remain
+  opaque, each control's attribute and short name are asked once, and
+  malformed reserved bitmap or efficiency-attribute evidence is hardware
+  evidence. Setting a control preserves the protocol's value semantics:
+  reserved priority values and values outside an operational-mode or
+  efficiency-defined-performance control's advertised range are refused
+  locally, while a priority above its finite maximum is sent for the
+  platform to reduce. A value the platform reports in force outside those
+  same bounds is malformed firmware evidence whether it arrives through
+  the command or fastchannel form. Fixed-size QoS discovery, read,
+  set, reset and sustained-reduction answers are exact; extra wire
+  values are malformed evidence rather than ignored padding. Operational
+  level and limits answers are held to the same exactness.
+  A synchronous set is complete when its command answers. When the domain
+  and composition can complete the asynchronous form, the delayed response
+  is accepted only with the same token, domain or platform-reset sentinel,
+  descriptor and reset flags, and its value is validated as the value now
+  in force; reset values are ignored exactly as the wire defines. Domain,
+  sibling and platform reset scopes keep their distinct bits and topology
+  reach. Version 4.1 QoS fastchannels are keyed by the exact capability
+  descriptor as well as domain and message: a get rings its optional
+  doorbell before reading the current value, a set carries only the value,
+  8-bit efficiency-defined-performance memory is exactly one byte, other
+  controls use one word, and reset scopes remain command operations
+  because their flags have no fastchannel representation. Sustained-level
+  reduction uses the indexed level translation and
+  its own fastchannel when described. It never rewrites the immutable
+  platform-specified sustained level, so a later reduction may revert
+  upward as far as that ceiling but never beyond it.
   A clock whose attributes carry the version-3 parent-topology bit has its
   possible-parent list read once with the rates, however many answers the
   list takes. A parent outside the platform's clocks, a current parent the
@@ -273,8 +319,11 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   per-axis reading shape. Asynchronous power-domain transitions and
   powercap cap changes complete the same way: the resource itself changes
   when the delayed response is published, and one the platform reports as
-  failed never happens. A powercap command that suppresses its delayed
-  response completes silently after the same modeled delay.
+  failed never happens. A powercap or performance QoS command that
+  suppresses its delayed response completes silently after the same
+  modeled delay; QoS completion effects apply the exact domain, sibling
+  or platform reset scope and reduce priority values as the protocol
+  defines.
   Sensor trip-point, continuous-update, powercap change, system-power
   transition, power-domain state/request, performance limit/level and
   clock rate/request notifications share the same lane in FIFO order,
@@ -284,15 +333,17 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   thresholds, and emits version-dependent cap/CPL and measurement/MAI
   payload shapes exactly. Performance and powercap fastchannels are
   separate modeled address regions, with version-3 powercap cap/CAI
-  regions per CPL and MAI/measurement regions at CPL zero: get channels
-  mirror platform state, set channels apply valid input through their
-  exact doorbell write (with performance level indexing preserved), a
-  doorbell-less model applies input as a polling platform when time
-  advances, and access shape or read-only-channel misuse is oracle
-  evidence rather than a protocol command.
-  Its delayed-response faults cover late, foreign-token, error-status and
-  truncated completions; the model answers a further asynchronous command
-  busy while its one outstanding asynchronous command is occupied.
+  regions per CPL, MAI/measurement regions at CPL zero and version-4.1
+  performance QoS regions per capability descriptor: get channels mirror
+  platform state, set channels apply valid input through their exact
+  doorbell write (with performance level indexing and the byte-wide EDP8
+  payload preserved), a doorbell-less model applies input as a polling
+  platform when time advances, and access shape or read-only-channel
+  misuse is oracle evidence rather than a protocol command.
+  Its delayed-response faults cover late, foreign-token, error-status,
+  truncated and exactly replaced payloads; the model answers a further
+  asynchronous command busy while its one outstanding asynchronous command
+  is occupied.
 
 ## Evidence
 
@@ -314,9 +365,11 @@ area cannot carry the form, malformed and late delayed completions,
 configuration, trip points, notification subscriptions and dispatch,
 interleaving with delayed reads, bounded queue overflow, suspended-event
 ordering, version 2 behavior and malformed inventory evidence;
-`FastChannelTests` performance level and limits through shared memory
-without further commands, exact indexed translation across both transport
-forms, independent command fallback for one operation, doorbell-less
+`FastChannelTests` performance level, limits, sustained reduction and
+QoS configuration through shared memory without further commands,
+capability-keyed and byte-wide QoS channels, reset-scope command
+preservation, exact indexed translation across both transport forms,
+independent command fallback for one operation, doorbell-less
 polling application, malformed channel-size evidence, version-2 powercap
 cap/PAI fastchannels, version-3 CPL-addressed powercap fastchannels,
 measured-power mirroring, doorbell-less powercap polling and per-message
@@ -341,7 +394,12 @@ discovery, exact completion payloads and fallback, failed or malformed
 completions, silent ignored completions and notification interleaving;
 `RegulatorAsyncTests` asynchronous voltage capability evidence, exact
 signed completion payloads, version/lane/capability fallback, malformed
-completions and immutable-attribute caching;
+completions and immutable-attribute caching; `PerformanceQoSTests`
+protocol 4.1 capability discovery, exact type/subtype identities, sibling
+priority-range topology, QoS-only domains, exact fixed-size answers, value
+clamping and refusal boundaries, synchronous and asynchronous configuration
+completion, reset scopes, fastchannel publication of asynchronous reset
+results, autonomous level zero, sustained reduction and version-4.0 absence;
 `ResetAsyncNotificationTests` asynchronous reset completion and fallback,
 automatic reset-issued events for pulses and explicit assertion,
 implementation-defined state decoding, exact subscriptions and malformed
@@ -364,7 +422,7 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 ## Not here
 
 - Other transports (virtio, OP-TEE, ACPI PCC) and per-protocol channels.
-- The performance protocol's statistics region and QoS controls.
+- The performance protocol's statistics region.
 - A conformer of `SCMIEnvironment`, and the manager code that maps a
   device's `clocks`, `resets`, `power-domains`, `pinctrl-N` and supply
   properties onto these families: the driver runtime does not exist yet.

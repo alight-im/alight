@@ -675,6 +675,54 @@ private final class ScanPermitRelease: @unchecked Sendable {
   }
 }
 
+/// Cancellation crossing into a scan lane. `Task.isCancelled` is meaningful
+/// on the asynchronous caller, not on the dispatch thread running its
+/// synchronous filesystem body, so the worker carries this explicit token.
+private final class ScanCancellationToken: @unchecked Sendable {
+  private let lock = NSLock()
+  private var cancelled = false
+
+  var isCancelled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return cancelled
+  }
+
+  func cancel() {
+    lock.lock()
+    cancelled = true
+    lock.unlock()
+  }
+}
+
+/// The token installed on the scan-lane thread currently running a body.
+private enum ScanCancellationContext {
+  private static let key = "im.alight.cairn.scan-cancellation" as NSString
+
+  static func install(_ token: ScanCancellationToken) {
+    Thread.current.threadDictionary.setObject(token, forKey: key)
+  }
+
+  static func clear() {
+    Thread.current.threadDictionary.removeObject(forKey: key)
+  }
+
+  static func check() throws {
+    guard let token = Thread.current.threadDictionary.object(forKey: key) as? ScanCancellationToken,
+      token.isCancelled
+    else { return }
+    throw CancellationError()
+  }
+}
+
+/// Cancellation both inside a Swift task and on a scan lane running that
+/// task's blocking filesystem body. Outside a scan lane the thread-local half
+/// is simply absent, so this remains exactly `Task.checkCancellation` there.
+func checkWorkspaceCancellation() throws {
+  try ScanCancellationContext.check()
+  try Task.checkCancellation()
+}
+
 /// The dedicated lanes blocking filesystem scans run on. Swift's cooperative
 /// executor is exactly the wrong place for `lstat`, `readdir` or a file read:
 /// a wedged network or kernel filesystem does not answer cancellation, and
@@ -770,6 +818,7 @@ private final class WorkspaceScanExecutor: @unchecked Sendable {
 
   func run<T: Sendable>(
     lane: Int, slowAfterNanoseconds: UInt64, slow: @escaping @Sendable () -> Void,
+    cancellation: ScanCancellationToken,
     _ body: @escaping @Sendable () throws -> T
   ) async throws -> T {
     let probe = SlowProbe()
@@ -789,7 +838,12 @@ private final class WorkspaceScanExecutor: @unchecked Sendable {
     }
     return try await withCheckedThrowingContinuation { continuation in
       queue(for: lane).async {
-        let result = Result { try body() }
+        ScanCancellationContext.install(cancellation)
+        let result = Result {
+          defer { ScanCancellationContext.clear() }
+          try checkWorkspaceCancellation()
+          return try body()
+        }
         probe.finish()
         canceler.cancel()
         continuation.resume(with: result)
@@ -879,15 +933,21 @@ actor WorkspaceScanBudget {
       throw CancellationError()
     }
     let permit = ScanPermitRelease()
+    let cancellation = ScanCancellationToken()
     do {
-      let value = try await executor.run(
-        lane: lane, slowAfterNanoseconds: slowLaneAfterNanoseconds,
-        slow: {
-          Task.detached(priority: .utility) {
-            await self.replaceSlowLane(lane, permit: permit)
-          }
-        },
-        body)
+      let value = try await withTaskCancellationHandler {
+        try await executor.run(
+          lane: lane, slowAfterNanoseconds: slowLaneAfterNanoseconds,
+          slow: {
+            Task.detached(priority: .utility) {
+              await self.replaceSlowLane(lane, permit: permit)
+            }
+          },
+          cancellation: cancellation,
+          body)
+      } onCancel: {
+        cancellation.cancel()
+      }
       if permit.claim() { release(lane) }
       return value
     } catch {
@@ -2230,7 +2290,13 @@ public actor Workspace {
     }
     guard let names = listDirectory(input.full) else { return scanned }
     let inputFullPath = input.full.path(percentEncoded: false)
+    var entriesSinceCancellationCheck = 0
     for name in names {
+      entriesSinceCancellationCheck += 1
+      if entriesSinceCancellationCheck >= 128 {
+        entriesSinceCancellationCheck = 0
+        try checkWorkspaceCancellation()
+      }
       let childPath = join(input.path, name)
       guard only.intersects(childPath) else { continue }
       let childFullPath = joinFileSystemPath(inputFullPath, name)
@@ -2388,7 +2454,7 @@ public actor Workspace {
       entriesSinceCancellationCheck += 1
       if entriesSinceCancellationCheck >= 128 {
         entriesSinceCancellationCheck = 0
-        try Task.checkCancellation()
+        try checkWorkspaceCancellation()
       }
       let path = join(dir, name)
       seen.insert(name)
@@ -2601,7 +2667,7 @@ public actor Workspace {
     var scanned: [ScannedDirectory] = []
     scanned.reserveCapacity(inputs.count)
     for input in inputs {
-      try Task.checkCancellation()
+      try checkWorkspaceCancellation()
       scanned.append(
         try scanDirectory(
           filesRoot: filesRoot, input: input, view: view,
@@ -2709,7 +2775,13 @@ public actor Workspace {
             try await self.platform.fillDirectory(diskPath(filesRoot, item.path), entries: entries)
             let rows = try await WorkspaceScanBudget.shared.withBlockingPermit {
               var rows: [CachedFileHash] = []
+              var entriesSinceCancellationCheck = 0
               for entry in entries where !entry.isDirectory && !entry.isLink {
+                entriesSinceCancellationCheck += 1
+                if entriesSinceCancellationCheck >= 128 {
+                  entriesSinceCancellationCheck = 0
+                  try checkWorkspaceCancellation()
+                }
                 let path = join(item.path, entry.name)
                 let full = diskPath(filesRoot, path)
                 if let meta = try FileStat.lookup(path: full.path(percentEncoded: false)),
@@ -3004,7 +3076,7 @@ public actor Workspace {
               // file made tiny-file trees allocate megabytes they never used.
               var buffer = [UInt8](repeating: 0, count: 1024 * 1024)
               for request in batch {
-                try Task.checkCancellation()
+                try checkWorkspaceCancellation()
                 let blob = try Self.streamedBlobId(of: request.readPath, buffer: &buffer)
                 computedBatch.append(ComputedFileHash(key: request.key, blob: blob))
               }
@@ -3048,7 +3120,7 @@ public actor Workspace {
       // A multi-gigabyte edit is one file of the scan, so the per-file check
       // outside this loop is not enough: cancellation has to arrive inside
       // the stream as well.
-      try Task.checkCancellation()
+      try checkWorkspaceCancellation()
       let count = buffer.withUnsafeMutableBytes { bytes -> Int in
         guard let base = bytes.baseAddress else { return 0 }
         return read(descriptor, base, bytes.count)

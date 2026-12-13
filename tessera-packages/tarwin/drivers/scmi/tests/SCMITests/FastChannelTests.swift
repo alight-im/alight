@@ -45,7 +45,210 @@ final class FastChannelTests: XCTestCase {
     XCTAssertEqual(bench.model.commandCount, commands)
     accesses += 2
     XCTAssertEqual(bench.model.fastChannelAccesses, accesses)
+
+    // Clearing a side is its effective table boundary in fastchannel
+    // memory too; zero remains the wire's partial-update sentinel.
+    try performance.setLimits(domain: 0, PerformanceLimits(lower: nil, upper: 200)).get()
+    XCTAssertEqual(bench.model.commandCount, commands)
+    accesses += 3
+    XCTAssertEqual(bench.model.fastChannelAccesses, accesses)
+    XCTAssertEqual(bench.model.performanceDomains[0].lowerLimit, 100)
+    XCTAssertEqual(
+      try performance.limits(domain: 0).get(), PerformanceLimits(lower: nil, upper: 200))
+    accesses += 2
+    XCTAssertEqual(bench.model.fastChannelAccesses, accesses)
     XCTAssertEqual(bench.model.findings, [])
+  }
+
+  /// Version 4.1's sustained-reduction operation uses its own one-word
+  /// operational memory. Reduction does not rewrite the platform-specified
+  /// attribute, so a later fastchannel write can revert up to that ceiling.
+  func testSustainedReductionFastchannelCarriesTheExactLevel() async throws {
+    var configuration = board()
+    configuration.performanceVersion = 0x4_0001
+    configuration.performanceDomains[0].fastchannels = true
+    configuration.performanceDomains[0].canReduceSustainedLevel = true
+    let bench = try await Bench.started(configuration)
+    let performance = try bench.performance
+
+    try performance.reduceSustainedLevel(domain: 0, level: 100).get()
+    XCTAssertEqual(bench.model.performanceDomains[0].reducedSustainedPerformanceLevel, 100)
+    let commands = bench.model.commandCount
+    var accesses = bench.model.fastChannelAccesses
+
+    try performance.reduceSustainedLevel(domain: 0, level: 200).get()
+    XCTAssertEqual(bench.model.commandCount, commands)
+    accesses += 2
+    XCTAssertEqual(bench.model.fastChannelAccesses, accesses)
+    XCTAssertEqual(bench.model.performanceDomains[0].reducedSustainedPerformanceLevel, 200)
+    XCTAssertEqual(bench.model.performanceDomains[0].sustainedPerformanceLevel, 200)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  /// Level zero is the same control evidence in fastchannel memory as in
+  /// the command payload: autonomous selection where advertised, and an
+  /// accepted no-change request on the non-indexed wire without it.
+  func testAutonomousAndIgnoredZeroUseFastchannelsExactly() async throws {
+    var configuration = board()
+    configuration.performanceVersion = 0x4_0001
+    configuration.performanceDomains[0].fastchannels = true
+    configuration.performanceDomains[0].autonomousPerformance = true
+    configuration.performanceDomains[1].fastchannels = true
+    let bench = try await Bench.started(configuration)
+    let performance = try bench.performance
+
+    try performance.setLevel(domain: 0, level: 0).get()
+    XCTAssertEqual(bench.model.performanceDomains[0].currentLevel, 200)
+    try performance.setLevel(domain: 1, level: 0).get()
+    XCTAssertEqual(bench.model.performanceDomains[1].currentLevel, 50)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  /// Version 4.1 QoS channels are unique by domain, message and exact
+  /// capability descriptor. The EDP8 control is the protocol's one byte-wide
+  /// payload; another control of the same domain uses its own word channel.
+  /// Reset remains command traffic because its scope flags have no
+  /// fastchannel representation.
+  func testQoSFastchannelsAreCapabilitySpecificAndByteExact() async throws {
+    var configuration = board()
+    configuration.performanceVersion = 0x4_0001
+    configuration.performanceDomains[0].fastchannels = true
+    configuration.performanceDomains[0].qosCapabilities = [
+      SimulatedSCMIPerformanceQoS(
+        type: .relativePriority, subtype: .boost, attribute: 8, name: "boost",
+        value: 3, defaultValue: 1),
+      SimulatedSCMIPerformanceQoS(
+        type: .efficiencyDefinedPerformance, subtype: .efficiencyDefinedPerformance8Bit,
+        attribute: 255, name: "edp", value: 20, defaultValue: 10),
+    ]
+    let bench = try await Bench.started(configuration)
+    let performance = try bench.performance
+    let boost = try XCTUnwrap(
+      PerformanceQoSCapability(type: .relativePriority, subtype: .boost))
+    let edp = try XCTUnwrap(
+      PerformanceQoSCapability(
+        type: .efficiencyDefinedPerformance, subtype: .efficiencyDefinedPerformance8Bit))
+
+    XCTAssertEqual(try performance.qosConfiguration(domain: 0, capability: boost).get(), 3)
+    XCTAssertEqual(try performance.qosConfiguration(domain: 0, capability: edp).get(), 20)
+    let descriptions = zip(bench.model.commands(), bench.model.commandParameters())
+      .filter { $0.0.0 == 0x13 && $0.0.1 == 0xb }
+      .map { $0.1 }
+    XCTAssertTrue(descriptions.contains([0, 0x21, boost.descriptor]))
+    XCTAssertTrue(descriptions.contains([0, 0x21, edp.descriptor]))
+
+    try performance.setQoSConfiguration(domain: 0, capability: boost, value: 8).get()
+    try performance.setQoSConfiguration(domain: 0, capability: edp, value: 250).get()
+    let commands = bench.model.commandCount
+    var accesses = bench.model.fastChannelAccesses
+
+    try performance.setQoSConfiguration(domain: 0, capability: boost, value: 7).get()
+    XCTAssertEqual(bench.model.commandCount, commands)
+    accesses += 2
+    try performance.setQoSConfiguration(domain: 0, capability: edp, value: 240).get()
+    XCTAssertEqual(bench.model.commandCount, commands)
+    accesses += 2
+    XCTAssertEqual(try performance.qosConfiguration(domain: 0, capability: boost).get(), 7)
+    XCTAssertEqual(bench.model.commandCount, commands)
+    accesses += 2
+    XCTAssertEqual(try performance.qosConfiguration(domain: 0, capability: edp).get(), 240)
+    XCTAssertEqual(bench.model.commandCount, commands)
+    accesses += 2
+    XCTAssertEqual(bench.model.fastChannelAccesses, accesses)
+    XCTAssertEqual(bench.model.performanceDomains[0].qosCapabilities[0].value, 7)
+    XCTAssertEqual(bench.model.performanceDomains[0].qosCapabilities[1].value, 240)
+
+    let beforeReset = bench.model.commandCount
+    try performance.resetQoSConfiguration(
+      domain: 0, capability: boost, scope: .domain).get()
+    XCTAssertEqual(bench.model.commandCount, beforeReset + 1)
+    XCTAssertEqual(bench.model.commands(since: beforeReset).map { $0.message }, [0x20])
+    XCTAssertEqual(
+      bench.model.commandParameters(since: beforeReset).first, [0, boost.descriptor, 4, 0])
+    XCTAssertEqual(bench.model.performanceDomains[0].qosCapabilities[0].value, 1)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  /// A QoS set channel without a doorbell is the polling form: input memory
+  /// is exact immediately, the platform applies it when its polling time
+  /// advances, and no command transaction is invented in either phase.
+  func testPolledQoSFastchannelAppliesWhenPlatformTimeAdvances() async throws {
+    var configuration = board()
+    configuration.performanceVersion = 0x4_0001
+    configuration.performanceDomains[0].fastchannels = true
+    configuration.performanceDomains[0].fastchannelDoorbell = false
+    configuration.performanceDomains[0].qosCapabilities = [
+      SimulatedSCMIPerformanceQoS(
+        type: .relativePriority, subtype: .boost, attribute: 8, name: "boost",
+        value: 3, defaultValue: 1)
+    ]
+    let bench = try await Bench.started(configuration)
+    let performance = try bench.performance
+    let boost = try XCTUnwrap(
+      PerformanceQoSCapability(type: .relativePriority, subtype: .boost))
+
+    // Warm the independent get channel's one-time discovery before the
+    // steady-state command measurement.
+    XCTAssertEqual(try performance.qosConfiguration(domain: 0, capability: boost).get(), 3)
+    try performance.setQoSConfiguration(domain: 0, capability: boost, value: 6).get()
+    XCTAssertEqual(bench.model.performanceDomains[0].qosCapabilities[0].value, 3)
+    let commands = bench.model.commandCount
+    bench.model.advance(nanoseconds: 1)
+    XCTAssertEqual(bench.model.performanceDomains[0].qosCapabilities[0].value, 6)
+    XCTAssertEqual(try performance.qosConfiguration(domain: 0, capability: boost).get(), 6)
+    XCTAssertEqual(bench.model.commandCount, commands)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  /// QoS fastchannel evidence is independent too. A domain with operational
+  /// level channels but no QoS channel evidence keeps QoS operations on the
+  /// exact descriptor-carrying command form.
+  func testQoSFallsBackToCommandsWithoutChannelEvidence() async throws {
+    var configuration = board()
+    configuration.performanceVersion = 0x4_0001
+    configuration.performanceDomains[0].fastchannels = true
+    configuration.performanceDomains[0].fastchannelMessages = [0x7, 0x8]
+    configuration.performanceDomains[0].qosCapabilities = [
+      SimulatedSCMIPerformanceQoS(
+        type: .relativePriority, subtype: .boost, attribute: 8, name: "boost",
+        value: 3, defaultValue: 1)
+    ]
+    let bench = try await Bench.started(configuration)
+    let performance = try bench.performance
+    let boost = try XCTUnwrap(
+      PerformanceQoSCapability(type: .relativePriority, subtype: .boost))
+
+    try performance.setQoSConfiguration(domain: 0, capability: boost, value: 7).get()
+    // The first get pays one-time evidence that this operation has no
+    // fastchannel; the second is the steady-state command form.
+    XCTAssertEqual(try performance.qosConfiguration(domain: 0, capability: boost).get(), 7)
+    let beforeGet = bench.model.commandCount
+    XCTAssertEqual(try performance.qosConfiguration(domain: 0, capability: boost).get(), 7)
+    XCTAssertEqual(bench.model.commandCount, beforeGet + 1)
+    XCTAssertEqual(bench.model.commands(since: beforeGet).map { $0.message }, [0x21])
+    XCTAssertEqual(
+      bench.model.commandParameters(since: beforeGet).first, [0, boost.descriptor])
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  /// QoS channel size evidence is exact as well: an EDP8 channel claiming
+  /// more than its one byte is malformed firmware evidence rather than a
+  /// wider payload the driver may improvise.
+  func testMalformedQoSFastchannelSizeIsHardwareEvidence() async throws {
+    var configuration = board()
+    configuration.performanceVersion = 0x4_0001
+    configuration.performanceDomains[0].fastchannels = true
+    configuration.performanceDomains[0].qosCapabilities = [
+      SimulatedSCMIPerformanceQoS(
+        type: .efficiencyDefinedPerformance, subtype: .efficiencyDefinedPerformance8Bit,
+        attribute: 255, name: "edp", value: 20, defaultValue: 10)
+    ]
+    configuration.malformedFastchannelSizes = true
+    let bench = try await Bench.started(configuration)
+    let edp = try XCTUnwrap(
+      PerformanceQoSCapability(
+        type: .efficiencyDefinedPerformance, subtype: .efficiencyDefinedPerformance8Bit))
+    XCTAssertTrue(isHardware(try bench.performance.qosConfiguration(domain: 0, capability: edp)))
   }
 
   /// A nonzero preserve mask makes the doorbell an exact read-modify-write:

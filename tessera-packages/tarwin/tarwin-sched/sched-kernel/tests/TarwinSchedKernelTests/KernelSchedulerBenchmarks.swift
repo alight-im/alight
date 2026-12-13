@@ -703,4 +703,58 @@ extension KernelSchedulerBenchmarks {
     XCTAssertEqual(measured, cpus)
     XCTAssertGreaterThan(aggregate.report().switchesBetweenProcesses, 0)
   }
+
+  /// Reclassifying one live thread beside the thread limit's worth of
+  /// residents touches the thread's own queue entry, its resident
+  /// processor's class indices and one settle. The effective-class edge of
+  /// a running thread also arms the ordinary frequency pass of its cluster.
+  /// Neither path may enumerate the resident population.
+  func testReclassifyBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    measure {
+      for _ in 0..<1_024 {
+        guard case .reclassified = scheduler.reclassify(1, qos: SchedClass.utility)
+        else { return XCTFail() }
+        guard case .reclassified = scheduler.reclassify(1, qos: SchedClass.normal)
+        else { return XCTFail() }
+      }
+    }
+  }
+
+  /// A live EEVDF priority and slice mutation through the kernel composition
+  /// closes consumed service under the old weight and requeues one thread on
+  /// its resident processor only. Beside the thread limit's worth of
+  /// residents the mutation must not enumerate other threads or rewrite
+  /// their virtual-service state.
+  func testSetPriorityAndSliceBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    measure {
+      for step in 0..<1_024 {
+        let priority = step % 2 == 0 ? 15 : -16
+        let slice: UInt64 = step % 2 == 0 ? 1_000_000 : 20_000_000
+        guard case .reclassified = scheduler.setPriorityAndSlice(
+          1, priority: priority, slice: slice)
+        else { return XCTFail() }
+      }
+    }
+  }
+
+  /// Deadline admission, ledger replacement and class release for one thread
+  /// beside the thread limit's worth of residents. The ledger is per-cluster
+  /// accounting over exact reservation totals; neither it nor the queue path
+  /// may scan the resident population or the machine's processors beyond the
+  /// cluster's own records.
+  func testReclassifyDeadlineBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    let millisecond = UInt64(1_000_000)
+    measure {
+      for _ in 0..<1_024 {
+        guard case .reclassified = scheduler.reclassifyDeadline(
+          1, budget: millisecond, period: 10 * millisecond, deadline: 10 * millisecond)
+        else { return XCTFail() }
+        guard case .reclassified = scheduler.reclassify(1, qos: SchedClass.normal)
+        else { return XCTFail() }
+      }
+    }
+  }
 }
