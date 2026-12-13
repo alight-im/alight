@@ -83,4 +83,4 @@ if ! grep -Fx 'RV64-DEBUG-NETWORK' "$out/qemu.log" >/dev/null; then
   exit 1
 fi
 
-echo "rv64 debug network: ARP, the TCP handshake and an exact remote-protocol register and memory session with detach against the host debugger through QEMU's user networking"
+echo "rv64 debug network: ARP, the TCP handshake and an exact remote-protocol machine-evidence session with detach against the host debugger through QEMU's user networking"

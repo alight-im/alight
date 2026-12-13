@@ -740,6 +740,16 @@ the code it would run on hardware in its host tests:
   page and the kind of access alone. `measurement` is what the guest was
   built from; the guest's `attest` instruction gets it, with a challenge,
   in a `HostedAttestationReport` that `verifyAttestationReport` checks.
+  The hypervisor port composes the same hardware with tarwin-hv's
+  machine-independent confidential lifecycle: machine-wide frame
+  reservation before donation, fixed radix anti-substitution evidence,
+  measured vCPU formation independent of sparse object numbers,
+  activation, active tombstones, exact destruction-time reclaim and
+  fixed-shape authenticated report generation. Ordinary mappings of a
+  confidential virtual machine are admitted only in its shared upper
+  half. A narrower admitted guest width has its own exact stage-two limit
+  and measured private/shared split; it is never widened to the unit's
+  geometry.
 - Nested virtualization (section 23.6 item 1): `setNestedVirtualization`
   gives a guest CPU a register page in guest memory. The guest's
   accesses to system registers `HostedGuestCPU.nestedRegisterBase` onward

@@ -86,4 +86,4 @@ if ! grep -Fx 'AARCH64-DEBUG-SERIAL' "$out/qemu.log" >/dev/null; then
   exit 1
 fi
 
-echo "aarch64 debug serial: an exact remote-protocol register and memory session with detach over the machine's PL011 serial port"
+echo "aarch64 debug serial: an exact remote-protocol machine-evidence session with detach over the machine's PL011 serial port"

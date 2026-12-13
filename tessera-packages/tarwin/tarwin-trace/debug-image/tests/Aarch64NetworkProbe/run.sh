@@ -5,13 +5,11 @@
 # against the host debugger through QEMU's user networking. The host
 # resolves the endpoint by ARP, completes the TCP handshake, reads and
 # writes exact registers and memory both ways in hexadecimal and
-# binary form, requires exact memory-search, memory-checksum and
-# breakpoint-mutation evidence and exact thread-inventory, selection,
-# halt-reason and per-thread register evidence and exact
-# monitor-console and per-processor attribute evidence and exact chunked
-# query-transfer, memory-map, region-info and JSON inventory
-# evidence, is refused exactly
-# out of range and detaches.
+# binary form, requires the exact target-discovery, register-metadata,
+# target-description, stop-evidence, register-state, batched-memory and
+# error-detail contract together with the memory, thread, monitor,
+# query-transfer and JSON evidence already defined by the protocol,
+# is refused exactly out of range and detaches.
 #
 # AARCH64_QEMU names the emulator to use; EMBEDDED_SWIFTC names the
 # swift.org toolchain compiler when the `swiftc` on PATH cannot build
@@ -84,4 +82,4 @@ if ! grep -Fx 'AARCH64-DEBUG-NETWORK' "$out/qemu.log" >/dev/null; then
   exit 1
 fi
 
-echo "aarch64 debug network: ARP, the TCP handshake and an exact remote-protocol register and memory session with detach against the host debugger through QEMU's user networking"
+echo "aarch64 debug network: ARP, the TCP handshake and an exact remote-protocol machine-evidence session with detach against the host debugger through QEMU's user networking"

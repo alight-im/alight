@@ -727,6 +727,10 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   let pageShift: UInt64
   /// Frames the kernel has given to confidential guests.
   let granules = HostedGranuleTable()
+  /// Machine-wide lifecycle reservations for frames being donated to any
+  /// confidential guest of this unit. This is the kernel-composition owner,
+  /// separate from the hardware granule table each donation must still enter.
+  public let confidentialFrameRegistry = HostedConfidentialFrameRegistry()
   /// What the hardware authenticates attestation reports with.
   let platformKey: [UInt8]
 
@@ -818,9 +822,21 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     processors = (0..<machine.cpuCount).map { _ in Processor(entryCount: cacheEntries) }
   }
 
-  /// A new, empty set of stage-two tables.
+  /// A new, empty set of stage-two tables at the unit's full implemented
+  /// guest-physical width.
   public func makeSpace() -> HostedGuestSpace {
     HostedGuestSpace(pageBytes: pageBytes, addressLimit: UInt64(1) << UInt64(guestAddressBits))
+  }
+
+  /// A new, empty set of stage-two tables for one implemented width, or nil
+  /// where the width is outside what this unit can represent. Narrower
+  /// tables are real translation input, not a clipped view: addresses at or
+  /// above their limit fault exactly as addresses outside the unit's width
+  /// do on a full-width space.
+  public func makeSpace(addressBits: Int) -> HostedGuestSpace? {
+    guard addressBits > pageBytes.trailingZeroBitCount, addressBits <= guestAddressBits
+    else { return nil }
+    return HostedGuestSpace(pageBytes: pageBytes, addressLimit: UInt64(1) << UInt64(addressBits))
   }
 
   /// The machine counter scaled by a fixed-point multiplier: the exact
@@ -1103,10 +1119,11 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   /// The world switch is the kernel's with interrupts masked: nil, having
   /// run nothing, when the caller executes for no CPU of the machine, has
   /// ordinary interrupts unmasked, the identifier is not one the unit
-  /// has, the guest CPU is a confidential guest's that is not active or
-  /// is another unit's, the guest CPU is in the guest on another CPU, or its interrupt
-  /// file is another machine's or in use by another CPU. A physical
-  /// interrupt pending for the CPU ends the guest before its next
+  /// has, the guest CPU is a confidential guest's that is not active,
+  /// is another unit's or has a different implemented width from the
+  /// stage-two space, the guest CPU is in the guest on another CPU, or
+  /// its interrupt file is another machine's or in use by another CPU. A
+  /// physical interrupt pending for the CPU ends the guest before its next
   /// instruction, so one pending at entry runs nothing.
   /// `instructionBudget` bounds the instructions run, as a preemption
   /// timer does.
@@ -1115,7 +1132,9 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     instructionBudget: UInt64 = .max
   ) -> HostedGuestExit? {
     guard let cpu = machine.current(), cpu.mask != 0, Int(identifier) < identifierCount,
-      guest.owner.map({ $0.unit === self && $0.isActive }) ?? true,
+      guest.owner.map({
+        $0.unit === self && $0.isActive && $0.addressLimit == space.addressLimit
+      }) ?? true,
       guest.begin()
     else { return nil }
     defer { guest.end() }

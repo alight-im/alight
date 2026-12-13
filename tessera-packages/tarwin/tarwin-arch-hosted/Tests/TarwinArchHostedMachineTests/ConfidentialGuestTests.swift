@@ -484,4 +484,44 @@ final class ConfidentialGuestTests: XCTestCase {
       XCTAssertEqual(guest.cpu.register(0), 41)
     }
   }
+
+  func testANarrowerConfidentialWidthHasItsOwnMeasuredGeometry() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: 0))
+    let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine))
+    let narrow = try XCTUnwrap(unit.makeConfidentialGuest(addressBits: 39))
+    let full = try XCTUnwrap(unit.makeConfidentialGuest())
+    XCTAssertEqual(narrow.privateLimit, UInt64(1) << 38)
+    XCTAssertEqual(narrow.addressLimit, UInt64(1) << 39)
+    XCTAssertNotEqual(
+      narrow.measurement, full.measurement, "the width is launch-measurement input")
+    XCTAssertNil(unit.makeConfidentialGuest(addressBits: 31))
+    XCTAssertNil(unit.makeConfidentialGuest(addressBits: unit.guestAddressBits + 1))
+
+    let frames = GuestPages(2)
+    let page = UInt64(unit.pageBytes)
+    XCTAssertTrue(narrow.populate(narrow.privateLimit - page, frame: frames.page(0)))
+    XCTAssertFalse(
+      narrow.populate(narrow.privateLimit, frame: frames.page(1)),
+      "the first narrow upper-half address is shared, not donatable private memory")
+    XCTAssertNotNil(narrow.reclaim(narrow.privateLimit - page))
+
+    let narrowSpace = try XCTUnwrap(unit.makeSpace(addressBits: 39))
+    XCTAssertEqual(narrowSpace.addressLimit, narrow.addressLimit)
+    XCTAssertFalse(
+      narrowSpace.map(
+        narrow.addressLimit, host: frames.page(1), pageCount: 1, access: [.read, .write]),
+      "the narrower space ends at its own width rather than the unit's")
+
+    let image = GuestPages(1)
+    HostedGuestInstruction.assemble([.shutdown], into: image.page(0))
+    XCTAssertTrue(narrow.populate(codeAddress, frame: frames.page(1), from: image.page(0)))
+    let cpu = try XCTUnwrap(narrow.makeCPU(entry: codeAddress))
+    XCTAssertTrue(narrow.activate())
+    machine.run(cpu: 0) {
+      XCTAssertNil(
+        unit.enter(cpu, space: unit.makeSpace(), identifier: 4),
+        "a full-width space is not the narrower confidential machine's translation input")
+      XCTAssertEqual(unit.enter(cpu, space: narrowSpace, identifier: 4), .shutdown)
+    }
+  }
 }

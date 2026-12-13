@@ -53,7 +53,9 @@ import PackageDescription
 // publication sections whose terminating work still notifies the owner
 // across normal or throwing return, scoped thread-park observation sections
 // whose consumer work runs only after exactly-once token and owner-side edge
-// consumption, scoped physical-address wake and
+// consumption, scoped nonblocking thread-park token observation sections
+// whose exact empty-token evidence manufactures no parked ticket, scoped
+// physical-address wake and
 // object-signal publication sections whose exact upfront key refusal or
 // deferred FIFO release surrounds throwing bodies correctly, scoped
 // physical-address requeue publication sections whose deferred exact FIFO

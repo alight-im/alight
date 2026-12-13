@@ -6,11 +6,12 @@
 # and writes exact memory both ways in hexadecimal and binary form,
 # requires exact memory-search first-occurrence and not-found evidence,
 # an exact memory checksum, exact breakpoint insertion, refusal and
-# removal dispatch evidence and exact thread-inventory, selection,
-# halt-reason and per-thread register evidence and exact
-# monitor-console and per-processor attribute evidence and exact
-# chunked query-transfer, memory-map, region-info and
-# JSON inventory evidence, requires an exact refusal
+# removal dispatch evidence, exact target-architecture, register-metadata
+# and target-description discovery, exact thread-inventory, selection,
+# halt-reason, per-thread register and register-save/restore evidence,
+# exact monitor-console and per-processor attribute evidence, exact chunked
+# query-transfer, memory-map, region-info and JSON inventory evidence,
+# exact batched memory reads and negotiated error details, requires an exact refusal
 # of an out-of-range read and detaches. Exiting nonzero means the wire byte
 # stream was not exactly what the production byte pump was given.
 import socket
@@ -18,7 +19,34 @@ import sys
 
 port = int(sys.argv[1])
 
-register_count = 128
+# The exact target architecture composition evidence this probe serves.
+# register_bytes is the byte length of one processor's whole register file;
+# register_end is the first register number outside it, spelled in the
+# protocol's hexadecimal form.
+architecture = 'rv64'
+register_bytes = 264
+register_end = b'21'
+target_triple = b'riscv64-unknown-none'
+target_xml = (
+    b'<?xml version="1.0"?><!DOCTYPE target SYSTEM "gdb-target.dtd"><target version="1.0"><architecture>riscv:rv64</architecture><feature name="or'
+    b'g.gnu.gdb.riscv.cpu"><reg name="zero" bitsize="64"/><reg name="ra" bitsize="64" type="code_ptr"/><reg name="sp" bitsize="64" type="data_ptr"'
+    b'/><reg name="gp" bitsize="64"/><reg name="tp" bitsize="64"/><reg name="t0" bitsize="64"/><reg name="t1" bitsize="64"/><reg name="t2" bitsize'
+    b'="64"/><reg name="fp" bitsize="64" type="data_ptr"/><reg name="s1" bitsize="64"/><reg name="a0" bitsize="64"/><reg name="a1" bitsize="64"/><'
+    b'reg name="a2" bitsize="64"/><reg name="a3" bitsize="64"/><reg name="a4" bitsize="64"/><reg name="a5" bitsize="64"/><reg name="a6" bitsize="6'
+    b'4"/><reg name="a7" bitsize="64"/><reg name="s2" bitsize="64"/><reg name="s3" bitsize="64"/><reg name="s4" bitsize="64"/><reg name="s5" bitsi'
+    b'ze="64"/><reg name="s6" bitsize="64"/><reg name="s7" bitsize="64"/><reg name="s8" bitsize="64"/><reg name="s9" bitsize="64"/><reg name="s10"'
+    b' bitsize="64"/><reg name="s11" bitsize="64"/><reg name="t3" bitsize="64"/><reg name="t4" bitsize="64"/><reg name="t5" bitsize="64"/><reg nam'
+    b'e="t6" bitsize="64"/><reg name="pc" bitsize="64" type="code_ptr"/></feature></target>'
+)
+expedited_registers = ((8, 64, 8), (2, 16, 8), (32, 256, 8))
+register_info = (
+    (b'0', b'name:zero;bitsize:64;offset:0;encoding:uint;format:hex;set:General Purpose Registers;gcc:0;dwarf:0;'),
+    (b'1', b'name:ra;bitsize:64;offset:8;encoding:uint;format:hex;set:General Purpose Registers;gcc:1;dwarf:1;generic:ra;'),
+    (b'2', b'name:sp;bitsize:64;offset:16;encoding:uint;format:hex;set:General Purpose Registers;gcc:2;dwarf:2;generic:sp;'),
+    (b'8', b'name:fp;alt-name:s0;bitsize:64;offset:64;encoding:uint;format:hex;set:General Purpose Registers;gcc:8;dwarf:8;generic:fp;'),
+    (b'a', b'name:a0;bitsize:64;offset:80;encoding:uint;format:hex;set:General Purpose Registers;gcc:10;dwarf:10;generic:arg1;'),
+    (b'20', b'name:pc;bitsize:64;offset:256;encoding:uint;format:hex;set:General Purpose Registers;generic:pc;'),
+)
 memory_bytes = 2048
 
 
@@ -132,16 +160,44 @@ session = Session(deadline)
 
 # Feature negotiation is one exact reply: the machine's whole capability
 # set is deterministic composition evidence.
-require(session.command(b"qSupported") == b'PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QThreadSuffixSupported+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:memory-map:read+;qXfer:threads:read+;qXfer:osdata:read+;jThreadsInfo+',
+require(session.command(b"qSupported") == b'PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QThreadSuffixSupported+;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+;QStartNoAckMode+;qXfer:memory-map:read+;qXfer:threads:read+;qXfer:osdata:read+;jThreadsInfo+',
         "the feature negotiation reply was not the exact capability set")
 
+# Machine identity and attach discovery are exact bare-machine evidence: the
+# architecture triple in hexadecimal ASCII, the server's deployed identity,
+# and the invariant fact that the debugger attached rather than launching a
+# process the machine does not have.
+target_facts = (b"triple:" + target_triple.hex().encode("ascii")
+                + b";endian:little;ptrsize:8;")
+require(session.command(b"qHostInfo") == target_facts,
+        "the host-information reply is not the exact target architecture evidence")
+require(session.command(b"qProcessInfo") == target_facts,
+        "the process-information reply is not the exact bare-machine evidence")
+require(session.command(b"qGDBServerVersion") == b"name:tarwin-debug-image;version:26.11.1;",
+        "the server-version reply is not the exact image identity")
+require(session.command(b"qAttached") == b"1",
+        "the attach query was not answered as an existing-machine attach")
+require(session.command(b"qAttached:1") == b"",
+        "the hosted-process attach query was not unsupported")
+
+# Register discovery is exact architecture evidence over the wire: boundary,
+# frame, stack, program-counter, narrow-status and end answers are the same
+# layout the register transfer uses, never a guessed or generic layout.
+for number, expected in register_info:
+    require(session.command(b"qRegisterInfo" + number) == expected,
+            "a register-information reply does not match the exact target layout")
+require(session.command(b"qRegisterInfo" + register_end) == b"E45",
+        "the first register outside the target layout was not the exact end answer")
+require(session.command(b"qRegisterInfoX").startswith(b"E"),
+        "a malformed register-information query was not refused")
+
 # The register file exactly as the probe seeded it.
-seeded = bytes((i * 29 + 3) & 0xFF for i in range(register_count))
+seeded = bytes((i * 29 + 3) & 0xFF for i in range(register_bytes))
 reply = session.command(b"g")
 require(hexbytes(reply) == seeded, "the first register read does not match the seed")
 
 # Replacing the whole file and reading it back exactly.
-replacement = bytes((i * 7 + 19) & 0xFF for i in range(register_count))
+replacement = bytes((i * 7 + 19) & 0xFF for i in range(register_bytes))
 require(session.command(b"G" + replacement.hex().encode("ascii")) == b"OK",
         "the register write was refused")
 reply = session.command(b"g")
@@ -158,7 +214,7 @@ def register_seed(thread, index):
 
 registers = {}
 for thread in range(1, 5):
-    registers[thread] = bytearray(register_seed(thread, i) for i in range(register_count))
+    registers[thread] = bytearray(register_seed(thread, i) for i in range(register_bytes))
 # The whole-file write above rewrote thread one's window.
 registers[1] = bytearray(replacement)
 
@@ -203,12 +259,12 @@ require(hexbytes(reply) == bytes(registers[1]),
         "the first processor's register file does not hold its written bytes")
 
 # Without a suffix a single-register packet acts on the selected
-# processor; a register outside the described sixteen has no
+# processor; a register outside the described target layout has no
 # single-register form.
 reply = session.command(b"p1")
 require(hexbytes(reply) == bytes(registers[1][8:16]),
         "a selected-processor register read does not match the model")
-require(session.command(b"p10") == b"",
+require(session.command(b"p" + register_end) == b"",
         "a register with no description was not answered as unsupported")
 register_write = bytes((i * 13 + 41) & 0xFF for i in range(8))
 require(session.command(b"P3=" + register_write.hex().encode("ascii")) == b"OK",
@@ -226,8 +282,13 @@ require(hexbytes(reply) == bytes(registers[1][8:16]),
 # stopping processor, in the protocol's own field order.
 require(session.command(b"QListThreadsInStopReply") == b"OK",
         "stop-reply thread-list negotiation was refused")
+expedited_evidence = b"".join(
+    ("%x" % number).encode("ascii") + b":"
+    + bytes(registers[1][offset:offset + width]).hex().encode("ascii") + b";"
+    for number, offset, width in expedited_registers)
 require(session.command(b"?") ==
-        b"T05threads:1,2,3,4;thread-pcs:1000,2000,3000,4000;thread:1;",
+        b"T05threads:1,2,3,4;thread-pcs:1000,2000,3000,4000;"
+        + expedited_evidence + b"thread:1;",
         "the halt-reason reply is not the exact machine stop evidence")
 
 # Negotiated explicit-thread evidence: the suffix form exists only
@@ -252,7 +313,7 @@ require(hexbytes(reply) == bytes(registers[3][16:24]),
 reply = session.command(b"g;thread:4;")
 require(hexbytes(reply) == bytes(registers[4]),
         "an explicit-thread register file read does not match the model")
-thread_file_write = bytes((i * 17 + 5) & 0xFF for i in range(register_count))
+thread_file_write = bytes((i * 17 + 5) & 0xFF for i in range(register_bytes))
 require(session.command(b"G" + thread_file_write.hex().encode("ascii") + b";thread:3;") == b"OK",
         "an explicit-thread register file write was refused")
 registers[3] = bytearray(thread_file_write)
@@ -269,6 +330,37 @@ require(session.command(b"p0;thread:0;").startswith(b"E"),
         "a zero thread suffix was not refused")
 require(session.command(b"p1").startswith(b"E"),
         "an unsuffixed register read was not refused after negotiation")
+
+# Register save and restore are exact processor-owned wire evidence. The
+# second processor's frame is captured, deliberately changed, refused through
+# another processor without consuming the save, restored exactly and then
+# gone when the identifier is presented again.
+saved_frame = bytes(registers[2])
+require(session.command(b"QSaveRegisterState;thread:2;") == b"1",
+        "saving the second processor's register frame was refused")
+save_write0 = bytes((i * 31 + 17) & 0xFF for i in range(8))
+save_write1 = bytes((i * 37 + 23) & 0xFF for i in range(8))
+require(session.command(b"P0=" + save_write0.hex().encode("ascii") + b";thread:2;") == b"OK",
+        "the first register mutation after the save was refused")
+require(session.command(b"P1=" + save_write1.hex().encode("ascii") + b";thread:2;") == b"OK",
+        "the second register mutation after the save was refused")
+registers[2][0:8] = save_write0
+registers[2][8:16] = save_write1
+require(session.command(b"QRestoreRegisterState:1;thread:3;").startswith(b"E"),
+        "restoring one processor's saved frame through another was not refused")
+reply = session.command(b"g;thread:3;")
+require(hexbytes(reply) == bytes(registers[3]),
+        "a wrong-processor register restore mutated the processor it named")
+require(session.command(b"QRestoreRegisterState:1;thread:2;") == b"OK",
+        "restoring the saved frame through its own processor was refused")
+registers[2] = bytearray(saved_frame)
+reply = session.command(b"g;thread:2;")
+require(hexbytes(reply) == saved_frame,
+        "the restored frame does not match every byte captured at the save")
+require(session.command(b"QRestoreRegisterState:1;thread:2;").startswith(b"E"),
+        "a consumed register-save identifier was not refused")
+require(session.command(b"QSaveRegisterState").startswith(b"E"),
+        "an unsuffixed register save was not refused after thread-suffix negotiation")
 
 # The monitor console is exact read-only stop evidence over the wire:
 # every fixed verb's output is the hex-encoded ASCII the composition
@@ -338,6 +430,16 @@ threads_doc = ('<?xml version="1.0"?><threads>'
                '</threads>').encode("ascii")
 require(qxfer_read(b"threads", b"", 17) == threads_doc,
         "the thread-list transfer is not the exact canonical document")
+
+# The target description is the architecture's exact canonical XML document,
+# reassembled through the same deliberately small continuation chunks as the
+# other query transfers. Its final empty chunk is exact transfer evidence.
+require(qxfer_read(b"features", b"target.xml", 37) == target_xml,
+        "the target-description transfer is not the exact canonical document")
+require(session.command(b"qXfer:features:read:target.xml:%x,10" % len(target_xml)) == b"l",
+        "a target-description transfer at the document end is not the empty final chunk")
+require(session.command(b"qXfer:features:read:target.xml:0,0") == b"",
+        "a zero-length target-description transfer was not unsupported")
 
 types_doc = ('<?xml version="1.0"?><osdata type="types">'
              '<item><column name="Type">cpus</column>'
@@ -444,6 +546,21 @@ reply = session.command(b"m120,10")
 require(hexbytes(reply) == bytes(memory[0x120:0x130]),
         "bytes beside the binary write changed")
 
+# Batched memory reads are exact independent-range evidence over one binary
+# reply. Lengths are hexadecimal, the byte payload is concatenated in request
+# order after the semicolon and every byte is compared with the peer's model.
+reply = session.command(b"MultiMemRead:ranges:0,10,100,20,120,8;")
+require(reply == b"10,20,8;" + bytes(memory[0x0:0x10])
+        + bytes(memory[0x100:0x120]) + bytes(memory[0x120:0x128]),
+        "a batched memory read does not match the exact modelled ranges")
+# A range crossing the end of machine memory contributes only its proved
+# prefix; a later zero-length range remains independent evidence.
+reply = session.command(b"MultiMemRead:ranges:7f0,20,0,0;")
+require(reply == b"10,0;" + bytes(memory[0x7f0:0x800]),
+        "a batched memory read did not preserve exact prefix and zero-length evidence")
+require(session.command(b"MultiMemRead:ranges:0,1").startswith(b"E"),
+        "a batched memory read missing its terminator was not refused")
+
 # Memory search is exact first-occurrence evidence against the model. The
 # pattern begins inside the binary-written block and carries escaped wire
 # bytes, so the search also exercises binary packet unescaping on this
@@ -497,17 +614,34 @@ require(session.command(b"z0,200,4") == b"OK",
 require(session.command(b"z0,200,4").startswith(b"E"),
         "removing an absent breakpoint was not refused")
 
-# An out-of-range read is an exact refusal, never silent bytes.
+# An out-of-range read is an exact refusal, never silent bytes. Error-string
+# negotiation is connection-local wire state: before it the same machine
+# failure is the plain numeric reply, and after it the reply carries the
+# exact stable ASCII detail in hexadecimal form.
 reply = session.command(b"m%x,10" % memory_bytes)
-require(reply.startswith(b"E"), "an out-of-range memory read was not refused")
+require(reply == b"E01", "an out-of-range memory read was not refused exactly")
+require(session.command(b"QEnableErrorStringsx") == b"",
+        "a trailing error-string negotiation probe was not unsupported")
+require(session.command(b"QEnableErrorStrings") == b"OK",
+        "error-string negotiation was refused")
+memory_error_detail = b"memory read failed".hex().encode("ascii")
+reply = session.command(b"m%x,10" % memory_bytes)
+require(reply == b"E01;" + memory_error_detail,
+        "an out-of-range memory read did not carry the negotiated exact detail")
+write_error_detail = b"memory write failed".hex().encode("ascii")
+reply = session.command(b"M%x,1:00" % memory_bytes)
+require(reply == b"E01;" + write_error_detail,
+        "an out-of-range memory write did not carry the negotiated exact detail")
 
 # Detach resumes the machine model and ends the session with the protocol's
 # own acknowledgement.
 require(session.command(b"D") == b"OK", "detach was refused")
 deadline.close()
-print("peer: exact register and memory reads and writes both ways in hexadecimal "
-      "and binary form, exact memory-search, checksum and breakpoint dispatch "
-      "evidence, exact thread-inventory, selection, halt-reason and per-thread "
-      "register evidence, exact monitor-console and per-processor attribute "
-      "evidence, exact chunked query-transfer, memory-map, region-info and JSON inventory evidence, "
-      "an exact out-of-range refusal and a clean detach")
+print("peer: exact target-architecture, register-metadata and target-description "
+      "discovery, exact register and memory reads and writes both ways in hexadecimal "
+      "and binary form, exact memory-search, checksum, batched-memory and breakpoint "
+      "dispatch evidence, exact thread-inventory, selection, halt-reason, per-thread "
+      "register and register-save/restore evidence, exact monitor-console and "
+      "per-processor attribute evidence, exact chunked query-transfer, memory-map, "
+      "region-info and JSON inventory evidence, negotiated error details, an exact "
+      "out-of-range refusal and a clean detach")

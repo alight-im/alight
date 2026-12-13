@@ -73,6 +73,18 @@ public struct ParkWakeConsumption: Equatable, Sendable {
   }
 }
 
+/// Result of a scoped nonblocking park-token observation section.
+/// `.notified` means one present unpark token was consumed exactly once
+/// before the body ran as that notification's consumer. `.unavailable` means
+/// no token was present at the atomic admission edge; the scope manufactured
+/// no queued ticket and ran no body. A throwing body has no compensation
+/// publication: token ownership had already transferred, and republishing
+/// would manufacture a notification the unpark owner did not publish.
+public enum ThreadParkScopedTryParkResult<R: ~Copyable>: ~Copyable {
+  case notified(R)
+  case unavailable
+}
+
 /// Race-exact per-thread parking over one edge wait queue.
 ///
 /// The parker implements the kernel side of park/unpark without turning every
@@ -83,7 +95,9 @@ public struct ParkWakeConsumption: Equatable, Sendable {
 /// * an unpark racing admission cannot be lost;
 /// * a timeout or cancellation that loses to a wake observes notification,
 ///   while one that wins leaves any concurrently published token for the next
-///   park.
+///   park;
+/// * `tryPark` observes empty-token evidence without manufacturing a queued
+///   ticket for a caller that cannot sleep.
 ///
 /// The race rule comes from one ordering, not from a retry loop. `unpark`
 /// publishes the token with release ordering and then enters the wait queue's
@@ -176,6 +190,33 @@ public struct ThreadParker: ~Copyable {
       ).exchanged { return (false, generation) }
       pause()
     }
+  }
+
+  /// Consume a coalesced unpark token only when one is already present.
+  /// This is owner-side consumption under the same one-parker/one-thread
+  /// contract as the parking fast path: an unrelated thread must not use it
+  /// to take a notification published for this parker's owner. False is exact
+  /// empty-token evidence at the atomic sample edge: no ticket is admitted,
+  /// no fixed edge-wait storage changes and no thread parameter is needed
+  /// because the caller never joins the waiting population. The edge is one
+  /// lock-free token publication/consumption operation rather than a
+  /// queue-gate composition, so it has no separate architecture-masked form.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryPark(pause: () -> Void = {}) -> Bool {
+    consumeToken(pause: pause)
+  }
+
+  /// Run `body` once as the consumer of one already present unpark token.
+  /// Empty-token evidence consumes nothing, manufactures no parked ticket and
+  /// runs no body. Consumption is complete before the body because the token
+  /// is the consumer work's input; a throwing body therefore cannot trigger
+  /// a compensation publication without manufacturing a second notification.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryPark<R: ~Copyable>(
+    pause: () -> Void = {}, _ body: () throws -> R
+  ) rethrows -> ThreadParkScopedTryParkResult<R> {
+    guard tryPark(pause: pause) else { return .unavailable }
+    return .notified(try body())
   }
 
   /// Park unless a coalesced unpark token is present. `context` is the

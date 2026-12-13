@@ -5,12 +5,14 @@
 // server: it speaks the remote serial protocol — feature negotiation,
 // exact register reads and writes, exact memory reads and writes in
 // hexadecimal and binary form, exact memory-search, memory-checksum
-// and breakpoint-mutation evidence, exact thread-inventory,
-// selection, halt-reason and per-thread register evidence, exact
-// monitor-console and per-processor attribute evidence and exact
-// chunked query-transfer, memory-map, region-info and JSON
-// inventory evidence,
-// an out-of-range refusal and detach —
+// and breakpoint-mutation evidence, exact target-architecture,
+// register-metadata and target-description discovery, exact
+// thread-inventory, selection, halt-reason, per-thread register and
+// register-save/restore evidence, exact monitor-console and
+// per-processor attribute evidence, exact chunked query-transfer,
+// memory-map, region-info and JSON inventory evidence, exact batched
+// memory reads, negotiated error details, an out-of-range refusal
+// and detach —
 // against the production packet parser, stop session and machine
 // operations, then closes. The probe is the
 // kernel, in EL2; the serial line has no handshake, checksum or
@@ -19,7 +21,7 @@
 // probe does not control.
 //
 // The probe's debuggee is a machine model with real memory: four
-// processors, each with its own 128-byte register window seeded per
+// processors, each with its own architecture-sized register window seeded per
 // thread, and a flat 2,048-byte memory whose addresses are
 // their offsets, all in ordinary RAM the probe owns. What the peer reads
 // back is exactly what was written, so the wire evidence covers the whole
@@ -63,15 +65,15 @@ private func nanoseconds() -> UInt64 {
 /// remote-protocol memory address is an offset into the flat memory:
 /// address zero is the window's first byte.
 private let registerWindowAddress: UInt = 0x47f0_0000
-private let registerByteCount: UInt64 = 128
 /// The debuggee machine model's processors: four remote-protocol
 /// threads, each with its own register window a fixed stride apart
 /// inside the same machine RAM. Thread one's window begins at the
-/// window base exactly as a one-processor model's did; the stride
-/// keeps one thread's bytes out of every other thread's evidence
-/// even under an off-by-one dispatch.
+/// window base exactly as a one-processor model's did. The 512-byte
+/// stride is outside every supported target register file and well
+/// inside the 4-KiB register area, so one thread's bytes stay out of
+/// every other thread's evidence even under an off-by-one dispatch.
 private let probeThreadCount: UInt64 = 4
-private let registerWindowStride: UInt64 = 0x100
+private let registerWindowStride: UInt64 = 0x200
 private let memoryWindowAddress: UInt = 0x47f0_1000
 private let memoryWindowBytes: UInt64 = 2048
 
@@ -92,6 +94,12 @@ func probeMain() -> UInt64 {
   guard let line = PolledSerialPL011(
     registers: SerialPort(), clockHertz: 24_000_000, bitsPerSecond: 115_200)
   else { return 1 }
+
+  // The probe serves exactly one target architecture. Its byte count is
+  // evaluated inside the machine entry point rather than through a global
+  // initializer, so freestanding startup carries no runtime initialization.
+  let targetArchitecture: DebugTargetArchitecture = .aarch64
+  let registerByteCount: UInt64 = targetArchitecture.registerBytes
 
   guard let registerWindow = UnsafeMutableRawPointer(bitPattern: registerWindowAddress),
     let memoryWindow = UnsafeMutableRawPointer(bitPattern: memoryWindowAddress)
@@ -232,6 +240,9 @@ func probeMain() -> UInt64 {
         breakpointRemovals &+= 1
         return true
       },
+      targetXmlBytes: targetArchitecture.targetXmlBytes,
+      targetXmlByte: { offset in targetArchitecture.targetXmlByte(offset) },
+      targetArchitecture: targetArchitecture,
       threadCount: probeThreadCount,
       currentThread: 1,
       selectThread: { thread in
@@ -245,9 +256,10 @@ func probeMain() -> UInt64 {
         return true
       },
       registerSpan: { number -> (offset: UInt64, bytes: UInt64)? in
-        // Sixteen eight-byte registers fill the 128-byte window.
-        guard number < 16 else { return nil }
-        return (offset: number &* 8, bytes: 8)
+        // Register discovery, expedited stop evidence and program-counter
+        // mutation all use the exact contiguous layout of the target
+        // architecture whose bytes fill one processor's window.
+        return targetArchitecture.registerSpan(number)
       },
       memoryMapRegionCount: 1,
       memoryMapRegion: { index -> (start: UInt64, length: UInt64, type: DebugMemoryType)? in

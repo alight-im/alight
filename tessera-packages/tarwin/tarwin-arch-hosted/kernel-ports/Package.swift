@@ -75,7 +75,9 @@ import PackageDescription
 // - `TarwinArchHostedHV`: the hosted stage-two translation, invalidation,
 //   guest-execution and cancellation edges as tarwin-hv's production create
 //   admission, extent lifetime, creator-thread run state and fixed exit ABI
-//   (sections 23.1 through 23.3).
+//   (sections 23.1 through 23.3), and the hosted confidential machine as
+//   tarwin-hv's measured donation, vCPU formation, activation, reclaim and
+//   attestation lifecycle (section 23.6).
 let package = Package(
   name: "TarwinArchHostedKernelPorts",
   platforms: [.macOS(.v26)],

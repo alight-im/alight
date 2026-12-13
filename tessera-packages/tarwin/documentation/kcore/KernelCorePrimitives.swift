@@ -152,6 +152,20 @@ enum KernelCorePrimitives {
         The failure boundary is explicit. A repairable generation that fails before activation retires its ticket as uncertainty and withdraws every exact mailbox request before the reservation is released; a target already inside its local half can finish, but the stale acknowledgment cannot become evidence. An irreversible generation activates before delivery, so a refused doorbell remains active and retry scans exactly the captured entries still owing that ticket. Abandonment first preserves a generation that is already complete. Otherwise it withdraws the exact ticket while the reservation remains held, so stale target service cannot satisfy a later repair generation. Explicit target capture makes start, polling, retry, progress and abandonment cost the target population rather than machine width. Diagnostic progress counts captured entries without performing the terminal transition, so deadline policy can observe a stuck generation without accidentally completing or cancelling it.
         """#)
 
+        DocText("Evidence collection from running processors").docHeading(1).tocID("cpu-evidence")
+
+        DocText(#"""
+        KernelCPUEvidenceCollection is the machine-independent algebra for observing machine state that exists only inside running processors. Clock-skew measurement, performance-counter reaping and cache or translation diagnostic capture share one shape: every captured processor must write its own bounded sample for exactly one generation, and the collection is evidence only where each write is exact. The fanout proves routines ran but carries nothing back, the rendezvous orders machine-visible transitions but deliberately owns no payload, and the stop board captures bytes only from stopped processors. kcore owns the missing observation algebra; what is sampled, how delivery is signalled and how long to wait remain composition decisions because only the composition knows what machine state is safe to read.
+        """#)
+
+        DocText(#"""
+        Formation binds one caller-pinned payload region of a fixed nonzero byte count per logical CPU in dense CPU order beside the mailbox table and generation scratch. Because collection publishes nothing machine-visible there is no irreversible form: a refused sampler or initial delivery retires the generation as exact rollback, withdrawing every exact mailbox request while the reservation is still held. A target writes its complete sample into its own pinned stride and acknowledges only after the sampler returns true, so neither accepted delivery nor a refused or superseded sampler ever becomes evidence. The composition owes one homogeneous sampler meaning per generation — bytes written by different samplers cannot be one exact sample of machine state — and non-reentrant or concurrency-safe delivery on one CPU, because the mailbox is evidence rather than a service-in-progress mutex.
+        """#)
+
+        DocText(#"""
+        Copy-out is exact per-mailbox evidence rather than generation membership alone. It refuses unless the presented ticket is the generation the fixed scratch currently describes and one that actually activated, the mailbox completed exactly that ticket, the CPU was a captured target and a double validation brackets the byte copy. The activation gate is what keeps exact rollback honest: bytes that reached a mailbox behind a generation that never activated are real memory writes but never evidence, so a failed begin closes the superseded generation's copy window without opening its own. An acknowledged target's bytes remain valid evidence after abandonment, while bytes written by a sampler whose acknowledgment was never accepted never satisfy copy-out. Begin, polling, retry, progress, abandonment and copy-out all cost the captured target population rather than machine width or transition history.
+        """#)
+
         DocText("Intrusive multi-producer queues").docHeading(1).tocID("intrusive-mpsc")
 
         DocText(#"""

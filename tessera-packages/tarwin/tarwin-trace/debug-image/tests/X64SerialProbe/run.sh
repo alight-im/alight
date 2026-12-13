@@ -87,4 +87,4 @@ if ! grep -Fx 'X64-DEBUG-SERIAL' "$out/qemu.log" >/dev/null; then
   exit 1
 fi
 
-echo "x64 debug serial: an exact remote-protocol register and memory session with detach over the machine's 16550 serial port"
+echo "x64 debug serial: an exact remote-protocol machine-evidence session with detach over the machine's 16550 serial port"

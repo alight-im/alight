@@ -12,6 +12,36 @@ import KCore
 // shared memory: the ordinary stage-two tables the kernel passes to
 // `enter`, for devices and for buffers the guest chooses to show.
 
+/// Machine-wide reservations of memory frames being donated to confidential
+/// guests. This registry is the kernel-composition ownership edge, distinct
+/// from the hardware granule table inside `HostedConfidentialGuest`: the
+/// lifecycle reserves here before asking hardware to donate, so two machine
+/// objects on one unit cannot even reach donation with the same pinned
+/// frame. The hardware table remains the vendor authority that proves the
+/// donation itself did not duplicate a frame.
+public final class HostedConfidentialFrameRegistry: @unchecked Sendable {
+  private let lock = HostMonitor()
+  private var held: Set<UInt64> = []
+
+  public init() {}
+
+  /// Reserve one exact frame token. False means it is already reserved.
+  public func take(frame: UInt64) -> Bool {
+    lock.withLock { held.insert(frame).inserted }
+  }
+
+  /// Return a frame after hardware reclaim has proved it is no longer
+  /// private memory. Returning a frame that was not reserved is a no-op.
+  public func give(frame: UInt64) {
+    lock.withLock { _ = held.remove(frame) }
+  }
+
+  /// Diagnostic reservation evidence for a composition.
+  public func holds(frame: UInt64) -> Bool {
+    lock.withLock { held.contains(frame) }
+  }
+}
+
 /// Frames given to confidential guests, across a unit: a frame is one
 /// guest's page at a time.
 final class HostedGranuleTable: @unchecked Sendable {
@@ -56,6 +86,10 @@ public struct HostedAttestationReport: Equatable, Sendable {
 public final class HostedConfidentialGuest: @unchecked Sendable {
   public let unit: HostedVirtualizationUnit
   public let pageBytes: Int
+  /// This guest's implemented guest-physical address width.
+  public let addressBits: Int
+  /// The first address outside this guest's implemented width.
+  public let addressLimit: UInt64
   /// Guest physical addresses below this are private.
   public let privateLimit: UInt64
 
@@ -76,11 +110,14 @@ public final class HostedConfidentialGuest: @unchecked Sendable {
   private var digest: [UInt8]
   private var cpuCount: UInt64 = 0
 
-  init(unit: HostedVirtualizationUnit) {
+  init(unit: HostedVirtualizationUnit, addressBits implementedAddressBits: Int? = nil) {
     self.unit = unit
     pageBytes = unit.pageBytes
     pageShift = unit.pageShift
-    privateLimit = UInt64(1) << UInt64(unit.guestAddressBits - 1)
+    let width = implementedAddressBits ?? unit.guestAddressBits
+    addressBits = width
+    addressLimit = UInt64(1) << UInt64(width)
+    privateLimit = UInt64(1) << UInt64(width - 1)
     digest = HostedSHA256.digest(
       Array("tarwin hosted confidential guest".utf8) + Self.bytes(UInt64(unit.pageBytes))
         + Self.bytes(privateLimit))
@@ -88,6 +125,7 @@ public final class HostedConfidentialGuest: @unchecked Sendable {
 
   deinit {
     for page in pages.values {
+      page.memory.initializeMemory(as: UInt8.self, repeating: 0, count: pageBytes)
       page.memory.deallocate()
       unit.granules.give(page.frame)
     }
@@ -102,7 +140,8 @@ public final class HostedConfidentialGuest: @unchecked Sendable {
     digest = HostedSHA256.digest(digest + [kind] + Self.bytes(first) + rest)
   }
 
-  var isNew: Bool { lock.withLock { state == .new } }
+  /// Whether the guest is still in measured construction.
+  public var isNew: Bool { lock.withLock { state == .new } }
 
   /// Whether the guest has been activated and not destroyed.
   public var isActive: Bool { lock.withLock { state == .active } }
@@ -114,6 +153,50 @@ public final class HostedConfidentialGuest: @unchecked Sendable {
   /// (entry point) before activation, in order. The kernel can read it;
   /// a guest gets it, vouched for, in an attestation report.
   public var measurement: [UInt8] { lock.withLock { digest } }
+
+  /// Platform-authenticated report evidence for one exact challenge, written
+  /// into caller-owned storage, without reading or writing the guest's
+  /// private memory.
+  ///
+  /// This is the security processor's report-generation operation, not a
+  /// host shortcut around attestation: only the hardware platform key signs
+  /// the bytes, the measurement is the locked architectural measurement of
+  /// this exact guest, and the operation exists only after activation has
+  /// closed that measurement. The guest's own `attest` instruction remains
+  /// the private-memory transfer path; this entry point is for a port that
+  /// relays attestation evidence through the machine-independent lifecycle
+  /// after that lifecycle has already proved its memory transfer shape.
+  /// False means either buffer is not exactly its architectural length or
+  /// the guest is not active; the output is then unwritten.
+  public func attestationReport(
+    challenge: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard challenge.count == HostedAttestationReport.challengeByteCount,
+      output.count == HostedAttestationReport.byteCount
+    else { return false }
+    return lock.withLock {
+      guard state == .active else { return false }
+      var asked = [UInt8](repeating: 0, count: HostedAttestationReport.challengeByteCount)
+      asked.withUnsafeMutableBytes { $0.copyMemory(from: challenge) }
+      let encoded = HostedAttestationReport.encode(
+        measurement: digest, challenge: asked, key: unit.platformKey)
+      encoded.withUnsafeBytes { output.copyMemory(from: $0) }
+      return true
+    }
+  }
+
+  /// Platform-authenticated report evidence as hosted memory for users that
+  /// already work in byte arrays. The fixed-buffer form above is the kernel
+  /// composition edge; this convenience performs exactly that operation.
+  public func attestationReport(challenge: [UInt8]) -> [UInt8]? {
+    var encoded = [UInt8](repeating: 0, count: HostedAttestationReport.byteCount)
+    let written = challenge.withUnsafeBytes { challengeBuffer in
+      encoded.withUnsafeMutableBytes { output in
+        attestationReport(challenge: challengeBuffer, into: output)
+      }
+    }
+    return written ? encoded : nil
+  }
 
   public var privatePageCount: Int { lock.withLock { pages.count } }
 
@@ -167,6 +250,7 @@ public final class HostedConfidentialGuest: @unchecked Sendable {
     let number = address >> pageShift
     return lock.withLock {
       guard let page = pages.removeValue(forKey: number) else { return nil }
+      page.memory.initializeMemory(as: UInt8.self, repeating: 0, count: pageBytes)
       page.memory.deallocate()
       unit.granules.give(page.frame)
       switch state {
@@ -241,6 +325,8 @@ public final class HostedConfidentialGuest: @unchecked Sendable {
   /// (fewer than a page), or the address of the first page that is
   /// missing.
   private func find(_ address: UInt64, _ count: Int) -> Result<PrivatePages, MissingPage> {
+    guard count > 0, address < privateLimit, UInt64(count) <= privateLimit - address
+    else { return .failure(MissingPage(address: address & ~UInt64(pageBytes - 1))) }
     let number = address >> pageShift
     guard let first = pages[number] else {
       return .failure(MissingPage(address: number << pageShift))
@@ -271,6 +357,58 @@ public final class HostedConfidentialGuest: @unchecked Sendable {
       case .success(let found):
         body(found)
         return nil
+      }
+    }
+  }
+
+  /// The security processor's fixed-shape challenge collection. This is
+  /// not general kernel access to private memory: it exists only for an
+  /// active guest, only for the architectural challenge size and only as
+  /// one preflighting hardware transfer into caller storage.
+  public func readAttestationChallenge(
+    address: UInt64, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard output.count == HostedAttestationReport.challengeByteCount,
+      let destination = output.baseAddress
+    else { return false }
+    return lock.withLock {
+      guard state == .active else { return false }
+      switch find(address, HostedAttestationReport.challengeByteCount) {
+      case .failure: return false
+      case .success(let found):
+        found.transfer(destination, toGuest: false)
+        return true
+      }
+    }
+  }
+
+  /// Whether the fixed-shape report destination is currently backed by
+  /// active private memory. Validation is separate so an attestation
+  /// composition can distinguish memory evidence from platform refusal.
+  public func validateAttestationReportDestination(address: UInt64) -> Bool {
+    lock.withLock {
+      guard state == .active else { return false }
+      if case .success = find(address, HostedAttestationReport.byteCount) { return true }
+      return false
+    }
+  }
+
+  /// The security processor's fixed-shape report publication. The range was
+  /// normally validated immediately before this call on the same lifecycle
+  /// lane; this operation still preflights it under the hardware lock rather
+  /// than trusting that caller evidence.
+  public func writeAttestationReport(
+    address: UInt64, from input: UnsafeRawBufferPointer
+  ) -> Bool {
+    guard input.count == HostedAttestationReport.byteCount, let source = input.baseAddress
+    else { return false }
+    return lock.withLock {
+      guard state == .active else { return false }
+      switch find(address, HostedAttestationReport.byteCount) {
+      case .failure: return false
+      case .success(let found):
+        found.transfer(UnsafeMutableRawPointer(mutating: source), toGuest: true)
+        return true
       }
     }
   }
@@ -312,9 +450,14 @@ public final class HostedConfidentialGuest: @unchecked Sendable {
 }
 
 extension HostedVirtualizationUnit {
-  /// A new confidential guest, nil on a unit that makes none.
-  public func makeConfidentialGuest() -> HostedConfidentialGuest? {
-    hasConfidentialGuests ? HostedConfidentialGuest(unit: self) : nil
+  /// A new confidential guest, nil on a unit that makes none or for an
+  /// architectural width it cannot implement. A width below the unit's own
+  /// is exact rather than truncated: the guest's private/shared split and
+  /// measurement geometry are halves of the width it was given.
+  public func makeConfidentialGuest(addressBits: Int? = nil) -> HostedConfidentialGuest? {
+    let width = addressBits ?? guestAddressBits
+    guard hasConfidentialGuests, width >= 32, width <= guestAddressBits else { return nil }
+    return HostedConfidentialGuest(unit: self, addressBits: width)
   }
 
   /// How many frames confidential guests of the unit hold.

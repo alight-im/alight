@@ -6,9 +6,10 @@ import TarwinSyscall
 
 // Section 23 virtualization over the hosted machine. The machine supplies
 // real stage-two translation, translation-cache invalidation, instruction
-// execution, cancellation and exit evidence. tarwin-hv supplies the create
-// admission, mapping lifecycle, run-state ownership and fixed exit ABI. This
-// port composes those production rules with the hardware model; it does not
+// execution, cancellation, confidential-memory measurement and exit
+// evidence. tarwin-hv supplies the create admission, mapping lifecycle,
+// run-state ownership, confidential lifecycle and fixed exit ABI. This port
+// composes those production rules with the hardware model; it does not
 // maintain a second copy of the rules. As with the hardware contracts they
 // adapt, mapping mutations are called under the virtual machine owner's
 // address-space writer lock.
@@ -85,26 +86,47 @@ public final class HostedVirtualMachine: @unchecked Sendable {
   public let configuration: VirtualMachineConfiguration
   public let identifier: UInt16
   public let space: HostedGuestSpace
+  /// The measured confidential lifecycle, present exactly when the admitted
+  /// configuration is confidential. Ordinary stage-two mappings still exist
+  /// for such a machine, but only in its architectural shared upper half.
+  public let confidential: HostedConfidentialMachinePort?
   private var extents: [UInt64: GuestExtent] = [:]
 
   /// Creates a machine only after production admission accepts it. Nil is
   /// the exact admission refusal in object form; callers that need the
   /// refusal distinction call `admitHostedGuest` first and use this only
-  /// for `.ok`.
+  /// for `.ok`. `confidentialRadixNodeCapacity` pins the fixed metadata
+  /// storage available to a confidential machine's private-page index; it is
+  /// memory-accounting input, not a behavioral mode.
   public init?(
     unit: HostedVirtualizationUnit, identifier: UInt16,
     configuration: VirtualMachineConfiguration, hasEntitlement: Bool, hasResource: Bool,
-    liveMachines: UInt64
+    liveMachines: UInt64,
+    confidentialRadixNodeCapacity: Int = HostedConfidentialMachinePort.defaultRadixNodeCapacity
   ) {
     guard Int(identifier) < unit.identifierCount,
       unit.admitHostedGuest(
         configuration, hasEntitlement: hasEntitlement, hasResource: hasResource,
-        liveMachines: liveMachines) == .ok
+        liveMachines: liveMachines) == .ok,
+      let admittedSpace = unit.makeSpace(addressBits: Int(configuration.addressBits))
     else { return nil }
+    if configuration.confidential {
+      // A narrower confidential VM has a narrower architectural
+      // private/shared split. The machine model implements that width
+      // exactly and measures the split, so admission must not substitute
+      // the unit's wider geometry for the configuration it accepted.
+      guard let confidential = HostedConfidentialMachinePort(
+        unit: unit, addressBits: Int(configuration.addressBits),
+        radixNodeCapacity: confidentialRadixNodeCapacity)
+      else { return nil }
+      self.confidential = confidential
+    } else {
+      confidential = nil
+    }
     self.unit = unit
     self.configuration = configuration
     self.identifier = identifier
-    space = unit.makeSpace()
+    space = admittedSpace
   }
 
   private func pageCount(of length: UInt64) -> Int? {
@@ -149,6 +171,11 @@ public final class HostedVirtualMachine: @unchecked Sendable {
     permissions: UInt64 = 3, rights: UInt64 = 7
   ) -> Bool {
     guard extents[guest] == nil else { return false }
+    if let geometry = confidential?.geometry,
+      !geometry.isSharedRange(base: guest, length: length)
+    {
+      return false
+    }
     var extent = GuestExtent()
     let mapped = TarwinHV.changeMapping(
       TarwinCall.virtualMachineMap, &extent, guest, 0, length, space.addressLimit, objectSize,
@@ -235,13 +262,96 @@ public final class HostedVirtualMachine: @unchecked Sendable {
     unit.makeInterruptFile(interruptCount: interruptCount)
   }
 
-  /// Makes one virtual CPU object. Index validation and the machine-wide
-  /// 512-vCPU bound remain production tarwin-hv's.
+  /// Makes one ordinary virtual CPU object. Index validation and the
+  /// machine-wide 512-vCPU bound remain production tarwin-hv's.
+  ///
+  /// A confidential machine has no ordinary mutable-state CPUs: its vCPUs
+  /// are formed with their measured entry point by `makeConfidentialCPU`.
   public func makeCPU(index: UInt64, present: Bool, count: UInt64, creator: UInt64)
     -> HostedVirtualCPU?
   {
+    guard confidential == nil else { return nil }
     guard TarwinHV.admitVcpu(index, present, count) == .ok else { return nil }
     return HostedVirtualCPU(machine: self, index: index, creator: creator)
+  }
+
+  /// Donate one pinned frame as measured or zeroed private memory of this
+  /// confidential machine. The production lifecycle decides whether the
+  /// operation is valid for the current construction/active phase; the
+  /// frame remains pinned caller memory until an exact reclaim.
+  @discardableResult
+  public func populateConfidentialMemory(
+    guest: UInt64, frame: UnsafeMutableRawPointer, source: UnsafeRawPointer? = nil
+  ) -> ConfidentialPopulationOutcome {
+    guard let confidential else { return .invalid }
+    return confidential.populatePrivatePage(address: guest, frame: frame, source: source)
+  }
+
+  /// Reclaim one donated private page. Active-machine reclaims leave the
+  /// anti-substitution tombstone in both the lifecycle index and hardware.
+  @discardableResult
+  public func reclaimConfidentialMemory(guest: UInt64) -> Bool {
+    confidential?.reclaimPrivatePage(address: guest) ?? false
+  }
+
+  /// Close confidential construction and finalize measurement.
+  @discardableResult
+  public func activateConfidentialGuest() -> Bool {
+    confidential?.activate() ?? false
+  }
+
+  /// The production confidential lifecycle phase, or nil for an ordinary VM.
+  public var confidentialPhase: ConfidentialGuestPhase? {
+    confidential?.machine.phase
+  }
+
+  /// End confidential execution. Private memory remains donated until it is
+  /// explicitly reclaimed or the whole machine port is destroyed.
+  @discardableResult
+  public func destroyConfidentialGuest() -> Bool {
+    confidential?.destroy() ?? false
+  }
+
+  /// Reclaim every private frame still held after confidential destruction.
+  /// False means teardown is incomplete; ownership is never silently dropped.
+  @discardableResult
+  public func reclaimAllConfidentialMemory() -> Bool {
+    confidential?.reclaimAll() ?? false
+  }
+
+  /// Hardware-authenticated attestation evidence for one exact challenge.
+  /// Production lifecycle activation and the platform key govern the result;
+  /// the host kernel neither reads private memory nor fabricates measurement.
+  public func confidentialAttestationReport(
+    challenge: TVISAAttestationChallenge
+  ) -> TVISAAttestationReport? {
+    confidential?.attestationReport(challenge: challenge)
+  }
+
+  /// Run the machine-independent fixed-shape guest attestation transfer.
+  /// Hosted direct execution normally performs its `attest` instruction in
+  /// hardware; this composition is the same lifecycle operation for nested
+  /// or intercepted confidential-attestation paths and keeps memory-failure
+  /// evidence architecturally distinct.
+  public func confidentialGuestAttestation(
+    challengeAddress: UInt64, reportAddress: UInt64
+  ) -> ConfidentialAttestationOutcome? {
+    confidential?.guestAttestation(
+      challengeAddress: challengeAddress, reportAddress: reportAddress)
+  }
+
+  /// Make the next measured confidential vCPU at its architectural entry.
+  /// Production vCPU admission owns the machine-wide index shape, including
+  /// sparse machine-object numbering. That object index is not measurement
+  /// input: confidential measurement records the creation order and entry
+  /// exactly, so a sparse index neither reorders nor splices construction.
+  public func makeConfidentialCPU(
+    index: UInt64, present: Bool, count: UInt64, creator: UInt64, entry: UInt64
+  ) -> HostedVirtualCPU? {
+    guard let confidential, TarwinHV.admitVcpu(index, present, count) == .ok else { return nil }
+    let created = confidential.makeConfidentialCPU(entry: entry)
+    guard created.outcome == .created, let hardware = created.cpu else { return nil }
+    return HostedVirtualCPU(machine: self, index: index, creator: creator, hardware: hardware)
   }
 }
 
@@ -257,10 +367,10 @@ public final class HostedVirtualCPU: @unchecked Sendable {
   private let sleepBackend: HostedSleepBackend
   private let wakeWord: KernelAtomicUInt32
 
-  init(machine: HostedVirtualMachine, index: UInt64, creator: UInt64) {
+  init(machine: HostedVirtualMachine, index: UInt64, creator: UInt64, hardware: HostedGuestCPU? = nil) {
     owner = machine
     self.index = index
-    hardware = HostedGuestCPU()
+    self.hardware = hardware ?? HostedGuestCPU()
     state = VirtualCpuState(creator: creator)
     let backend = HostedSleepBackend()
     sleepBackend = backend
@@ -397,6 +507,14 @@ public final class HostedVirtualCPU: @unchecked Sendable {
   /// whenever it enters, because the hardware enter operation is the real
   /// world switch rather than a simulated state transition.
   public func run(thread: UInt64, instructionBudget: UInt64 = .max) -> Result<ExitRecord, HvError> {
+    if let phase = owner.confidentialPhase, phase != .active {
+      // A confidential vCPU is hardware-measured construction input until
+      // activation and execution evidence only while active. Unlike an
+      // ordinary absent enter, that lifecycle refusal is known before the
+      // production creator is armed, so it is an invalid-state error rather
+      // than a cancellation of a run that never had a valid world switch.
+      return .failure(.invalid)
+    }
     var blockGeneration: UInt32 = 0
     return TarwinHV.runIdleAwareCpu(
       TarwinCall.virtualCpuRun, thread: thread,

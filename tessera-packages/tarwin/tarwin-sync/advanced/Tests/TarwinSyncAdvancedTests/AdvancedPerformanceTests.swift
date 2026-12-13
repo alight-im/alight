@@ -425,6 +425,29 @@ final class AdvancedPerformanceTests: XCTestCase {
     XCTAssertFalse(rig.parker.pointee.hasToken())
   }
 
+  /// Scoped nonblocking token consumption is the no-sleeper hot path for
+  /// callers that cannot park merely to learn that no notification exists:
+  /// one constant-time atomic publication and one scoped consumption whose
+  /// empty refusal would manufacture no edge-queue ticket.
+  func testThreadParkerScopedTryParkTurnoverBenchmark() throws {
+    let rig = ParkerRig()
+    var failed = false
+    measure {
+      for _ in 0..<512 {
+        _ = rig.parker.pointee.unpark { _ in }
+        let section: ThreadParkScopedTryParkResult<Void> =
+          rig.parker.pointee.withTryPark {}
+        guard case .notified = consume section else {
+          failed = true
+          continue
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+  }
+
   /// Blocking mutex timeout admission composes the primitive's admission,
   /// donation, cancellation and inheritance publication behind one scheduler
   /// boundary. Keep a maximum-size mixed-precedence queue standing while the

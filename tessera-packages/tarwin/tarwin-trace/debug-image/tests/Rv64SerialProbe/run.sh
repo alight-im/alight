@@ -82,4 +82,4 @@ if [ "$status" -ne 0 ]; then
   exit 1
 fi
 
-echo "rv64 debug serial: an exact remote-protocol register and memory session with detach over the machine's 16550 serial port, with the machine's pass evidence on the same wire"
+echo "rv64 debug serial: an exact remote-protocol machine-evidence session with detach over the machine's 16550 serial port, with the machine's pass evidence on the same wire"

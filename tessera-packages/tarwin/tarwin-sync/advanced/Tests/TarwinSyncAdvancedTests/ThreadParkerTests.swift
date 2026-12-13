@@ -964,4 +964,100 @@ final class ThreadParkerTests: XCTestCase {
     XCTAssertEqual(machine.parks.count, 1)
     XCTAssertFalse(rig.parker.pointee.hasToken())
   }
+
+  /// Nonblocking parking is exact token consumption rather than a queued
+  /// admission: empty evidence leaves the edge queue untouched, while a
+  /// present token is consumed exactly once and cannot be observed again.
+  func testTryParkConsumesOnlyPresentTokenWithoutQueueing() throws {
+    let rig = ParkerRig()
+    var pauses = 0
+    XCTAssertFalse(rig.parker.pointee.tryPark(pause: { pauses += 1 }))
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+
+    _ = rig.parker.pointee.unpark { _ in }
+    XCTAssertTrue(rig.parker.pointee.tryPark(pause: { pauses += 1 }))
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+    XCTAssertFalse(rig.parker.pointee.tryPark(pause: { pauses += 1 }))
+    XCTAssertEqual(pauses, 0)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+
+    // No hidden ticket or retained notification was manufactured: an ordinary
+    // park after the consumed token really commits to the fixed edge queue.
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    XCTAssertEqual(rig.parker.pointee.finish(ticket, as: .cancelled), .ended(tokenLeft: false))
+  }
+
+  /// Coalesced unparks remain one consumable notification for nonblocking
+  /// admission exactly as they do for the blocking fast path.
+  func testTryParkObservesCoalescedUnparksExactlyOnce() throws {
+    let rig = ParkerRig()
+    _ = rig.parker.pointee.unpark { _ in }
+    let second = rig.parker.pointee.unpark { _ in }
+    XCTAssertTrue(second.tokenWasPresent)
+
+    XCTAssertTrue(rig.parker.pointee.tryPark())
+    XCTAssertFalse(rig.parker.pointee.tryPark())
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    XCTAssertEqual(rig.parker.pointee.finish(ticket, as: .timeout), .ended(tokenLeft: false))
+  }
+
+  /// A scoped nonblocking observation consumes the token before consumer
+  /// work starts. Empty evidence is not conservative retry advice: it runs no
+  /// body and leaves both the token protocol and edge queue unmutated.
+  func testScopedTryParkConsumesBeforeBodyAndRefusalRunsNoBody() {
+    let rig = ParkerRig()
+    _ = rig.parker.pointee.unpark { _ in }
+
+    var bodyRuns = 0
+    let result: ThreadParkScopedTryParkResult<Int> =
+      rig.parker.pointee.withTryPark {
+        bodyRuns += 1
+        XCTAssertFalse(rig.parker.pointee.hasToken())
+        return 27
+      }
+    guard case .notified(let value) = consume result else {
+      return XCTFail("scoped nonblocking park did not report notification")
+    }
+    XCTAssertEqual(value, 27)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+
+    let refusal: ThreadParkScopedTryParkResult<Int> =
+      rig.parker.pointee.withTryPark {
+        bodyRuns += 1
+        return 28
+      }
+    guard case .unavailable = consume refusal else {
+      return XCTFail("empty scoped nonblocking park was not exact refusal evidence")
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+  }
+
+  /// A throwing scoped consumer owns the notification it already consumed.
+  /// The scope does not fabricate a replacement token, so the next ordinary
+  /// park must queue rather than observe phantom unpark evidence.
+  func testScopedTryParkThrowDoesNotRepublishConsumedToken() throws {
+    let rig = ParkerRig()
+    _ = rig.parker.pointee.unpark { _ in }
+
+    var bodyRuns = 0
+    do {
+      let throwing: ThreadParkScopedTryParkResult<Int> =
+        try rig.parker.pointee.withTryPark { () -> Int in
+          bodyRuns += 1
+          throw ScopedParkFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped nonblocking park returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedParkFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    XCTAssertEqual(rig.parker.pointee.finish(ticket, as: .cancelled), .ended(tokenLeft: false))
+  }
 }
