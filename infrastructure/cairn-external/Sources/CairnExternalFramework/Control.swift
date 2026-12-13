@@ -2803,10 +2803,11 @@ public actor Daemon {
     }
   }
 
-  /// Every five seconds, each workspace on the Cairn file system whose
+  /// Every five seconds, each workspace on the Cairn file system whose own
   /// volume is gone (its extension restarted, or was replaced by an update)
-  /// is mounted again, so its folder is never left empty. The check reads
-  /// the kernel's mount table only; it never touches a volume.
+  /// is mounted again, so its folder is never left empty or hidden by a
+  /// stale foreign mount. The check reads the kernel's mount table only; it
+  /// never touches a volume.
   private func keepFileSystemsMounted() {
     #if os(macOS)
       Task.detached { [self] in
@@ -2824,9 +2825,15 @@ public actor Daemon {
 
   #if os(macOS)
     private func remountMissingVolumes() async {
+      let mounts = kernelMountTable()
       for workspace in live where await !workspace.isRetired {
         let state = await workspace.state()
-        guard state.projection == .fskit, !isMountPoint(state.rootURL) else { continue }
+        guard state.projection == .fskit else { continue }
+        if let mounted = mountEntry(in: mounts, at: state.rootURL), let files = state.filesURL,
+          isCairnMount(type: mounted.type, source: mounted.source, backing: files)
+        {
+          continue
+        }
         do {
           _ = try await FSKitProjection(store: store).connect(workspace: workspace)
           FileHandle.standardError.write(Data("cairnd: mounted \(state.root) again\n".utf8))

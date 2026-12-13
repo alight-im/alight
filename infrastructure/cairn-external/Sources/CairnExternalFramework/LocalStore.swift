@@ -892,11 +892,6 @@ public struct SnapshotDocument: Codable, Sendable, Equatable {
   }
 }
 
-/// `fnv`: the same FNV-1a the Rust client hashes a workspace prefix with.
-func fnvHash(_ text: String) -> UInt64 {
-  text.utf8.reduce(1_469_598_103_934_665_603) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
-}
-
 /// `sanitize`: a repository name safe inside a filename.
 func sanitize(_ name: String) -> String {
   String(name.map { character in

@@ -238,6 +238,20 @@ public enum SchedulerEvacuationOutcome: Equatable, Sendable {
   case rejected(SchedulerEvacuationRejection)
 }
 
+/// Owner-recorded resident-CPU evidence for work-interval frequency demand.
+/// The thread owner maintains the answer at admission and every migration;
+/// a composition implements this fixed-size projection so a frequency pass
+/// reads that evidence instead of scanning a frequency domain. Lookup is a
+/// bounded synchronous read serialized by the same scheduler composition
+/// lock as the active work-interval visit using it. It must not allocate,
+/// sleep, mutate scheduler state or re-enter the work-interval object owner.
+public protocol SchedulerWorkIntervalResidency {
+  /// The CPU the owner currently records for `thread`, or nil when the
+  /// thread is unknown or not resident.
+  @_semantics("tarwin.context.any")
+  func residentCPU(of thread: UInt64) -> Int?
+}
+
 /// SMP wake-time load balancing composition. The coordinator owns neither
 /// the per-CPU hearts nor their machine frames. Its exact contract is the
 /// section 12.8 wake routing order: read the sleeping or suspended thread's
@@ -740,6 +754,22 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
       })
   }
 
+  // Invariant: as the owner-record scan primitive above; `resident` is a
+  // synchronous owner-record projection under the same composition lock.
+  @_semantics("tarwin.context.any")
+  private borrowing func workIntervalFrequencyDemand<Resident: SchedulerWorkIntervalResidency>(
+    cluster: UInt32, interval: borrowing WorkInterval, now: UInt64, resident: Resident
+  ) -> UInt32? {
+    workIntervalFrequencyDemand(
+      cluster: cluster, interval: interval, now: now,
+      residentInCluster: { member in
+        guard let cpu = resident.residentCPU(of: member), unsafe cpus.indices.contains(cpu),
+          unsafe cpus[cpu].cluster == cluster
+        else { return false }
+        return unsafe cpus[cpu].heart.pointee.residence(of: member) != .absent
+      })
+  }
+
   /// Maximum frequency demand every active work interval places on one
   /// cluster at `now`. `forEachActive` is the object owner's serialized
   /// active-list visit, normally the work-interval object space's serialized
@@ -786,12 +816,17 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   /// frequency domain. Demand remains time-dependent and exact, so it cannot
   /// be cached as a membership or boot summary; what changes here is only
   /// how residency evidence is read.
-  // Invariant: as the scan form above; `resident` is non-escaping and names
-  // the owner-recorded CPU under the same scheduler composition lock.
+  /// Residency is a value projection rather than another non-escaping
+  /// visitation closure: the active-list serializer and the resident lookup
+  /// then compose without copying a closure context or depending on closure
+  /// recursion rules.
+  // Invariant: as the scan form above; `resident` names the owner-recorded
+  // CPU under the same scheduler composition lock and satisfies the
+  // `SchedulerWorkIntervalResidency` synchronization contract.
   @_semantics("tarwin.context.any")
-  public borrowing func maximumWorkIntervalFrequencyDemand(
+  public borrowing func maximumWorkIntervalFrequencyDemand<Resident: SchedulerWorkIntervalResidency>(
     cluster: UInt32, at now: UInt64,
-    resident: (UInt64) -> Int?,
+    resident: Resident,
     forEachActive: (_ body: (borrowing WorkInterval) -> Void) -> Void
   ) -> UInt32? {
     guard firstCPU(inCluster: cluster) != nil else { return nil }

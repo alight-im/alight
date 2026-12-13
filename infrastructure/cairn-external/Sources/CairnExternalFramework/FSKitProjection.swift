@@ -65,11 +65,26 @@ import Foundation
     }
 
     /// Mounts the volume when it is not mounted already: a volume outlives
-    /// the daemon, since the extension serves it.
+    /// the daemon, since the extension serves it. A mount already at the
+    /// workspace folder is reused only when the kernel's mount table shows
+    /// it is this workspace's Cairn volume; anything else is a stale or
+    /// foreign mount, and accepting it would hide the backing folder behind
+    /// a file system that can never serve this workspace.
     public func connect(workspace: Workspace) async throws -> FSKitConnection {
       let state = await workspace.state()
       guard let files = state.filesURL else {
         throw ClientError("this workspace has no backing folder; mount it again")
+      }
+      if let mounted = mountEntry(at: state.rootURL),
+        !isCairnMount(type: mounted.type, source: mounted.source, backing: files)
+      {
+        FileHandle.standardError.write(Data(
+          "cairnd: replacing stale \(mounted.type) mount at \(state.root)\n".utf8))
+        try await unmountVolume(at: state.rootURL)
+        if mountEntry(at: state.rootURL) != nil {
+          throw ClientError(
+            "a foreign file system is still mounted at \(state.root) after unmounting it")
+        }
       }
       if !isMountPoint(state.rootURL) {
         try FileManager.default.createDirectory(at: state.rootURL, withIntermediateDirectories: true)
@@ -114,22 +129,67 @@ import Foundation
     public let root: URL
   }
 
-  /// Whether a file system is mounted at `url`, read from the kernel's
-  /// mount table without touching any volume (`MNT_NOWAIT`): a `stat` of a
-  /// mount point whose file system stopped answering blocks, and must never
-  /// block the daemon.
-  func isMountPoint(_ url: URL) -> Bool {
-    let wanted = normalizedMountPath(url.path(percentEncoded: false))
+  /// One kernel mount-table entry, reduced to the strings mount recovery
+  /// decides on so the `statfs` memory never leaves the lookup.
+  struct FSKitMountEntry: Equatable, Sendable {
+    var type: String
+    var source: String
+  }
+
+  /// The kernel's mount table by mount point, read without touching any
+  /// volume (`MNT_NOWAIT`): a `stat` of a mount point whose file system
+  /// stopped answering blocks, and must never block the daemon. Recovery
+  /// passes over many workspaces share one table; reading it once per
+  /// workspace would make the pass quadratic in the number of mounts.
+  func kernelMountTable() -> [String: FSKitMountEntry] {
     var table: UnsafeMutablePointer<statfs>?
     let count = getmntinfo(&table, MNT_NOWAIT)
-    guard count > 0, let table else { return false }
+    guard count > 0, let table else { return [:] }
+    var entries: [String: FSKitMountEntry] = [:]
     for index in 0 ..< Int(count) {
       let mountedOn = withUnsafeBytes(of: table[index].f_mntonname) { bytes in
         String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
       }
-      if normalizedMountPath(mountedOn) == wanted { return true }
+      let type = withUnsafeBytes(of: table[index].f_fstypename) { bytes in
+        String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+      }
+      let source = withUnsafeBytes(of: table[index].f_mntfromname) { bytes in
+        String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+      }
+      entries[normalizedMountPath(mountedOn)] = FSKitMountEntry(type: type, source: source)
     }
-    return false
+    return entries
+  }
+
+  /// The file system mounted at `url` in an already-read table.
+  func mountEntry(in table: [String: FSKitMountEntry], at url: URL) -> FSKitMountEntry? {
+    table[normalizedMountPath(url.path(percentEncoded: false))]
+  }
+
+  /// The file system mounted at `url`.
+  func mountEntry(at url: URL) -> FSKitMountEntry? {
+    mountEntry(in: kernelMountTable(), at: url)
+  }
+
+  /// Whether a file system is mounted at `url`.
+  func isMountPoint(_ url: URL) -> Bool {
+    mountEntry(at: url) != nil
+  }
+
+  /// Whether the kernel entry is a Cairn volume serving `backing`. FSKit
+  /// may report a synthesized, non-path source for a path resource; that
+  /// does not disprove ownership. An absolute source does: one naming a
+  /// different backing folder belongs to another workspace or a dead
+  /// registration and must never be reused for this one.
+  func isCairnMount(type: String, source: String, backing: URL) -> Bool {
+    guard type == fsKitShortName else { return false }
+    guard source.hasPrefix("/") else { return true }
+    let mountedSource = normalizedMountPath(
+      URL(fileURLWithPath: source, isDirectory: true)
+        .resolvingSymlinksInPath().path(percentEncoded: false))
+    let wantedSource = normalizedMountPath(
+      backing.resolvingSymlinksInPath().path(percentEncoded: false))
+    return mountedSource == wantedSource
   }
 
   private func normalizedMountPath(_ path: String) -> String {

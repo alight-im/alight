@@ -367,10 +367,21 @@ extension KernelScheduler {
     guard let record = unsafe Platform.record(of: thread) else { return false }
     let resident = unsafe record.pointee.resident
     guard resident >= 0, resident < cpuCount,
-      let own = unsafe heart(resident).pointee.ownClass(of: thread),
-      unsafe heart(resident).pointee.inheritClass(
-        thread, propagated > own ? propagated : nil, now: now)
+      let own = unsafe heart(resident).pointee.ownClass(of: thread)
     else { return false }
+    let inheritance = unsafe heart(resident).pointee.inheritClassReportingEffectiveChange(
+      thread, propagated > own ? propagated : nil, now: now)
+    guard inheritance.applied else { return false }
+    // A lent class is one of the frequency governor's inputs only while the
+    // lent thread is running. The mutation can leave that thread selected (a
+    // propagation owner holds its own lock and cannot switch here), so the
+    // effective-class edge itself arms the ordinary bounded pass. A queued or
+    // sleeping thread owes none: runnable load or the dispatch that later
+    // selects it is the evidence for that phase. Inherited state hidden below
+    // the thread's own class is not frequency input either.
+    if inheritance.effectiveChanged, unsafe heart(resident).pointee.running == thread {
+      noteFrequencyEvidence(on: resident, now: now, from: cpu)
+    }
     if resident == cpu { changedHere = true } else { notify(resident, from: cpu) }
     return true
   }

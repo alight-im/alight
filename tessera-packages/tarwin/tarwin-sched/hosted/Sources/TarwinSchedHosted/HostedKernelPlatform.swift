@@ -487,6 +487,9 @@ public protocol HostedKernelSchedulerOwner {
   /// The frequency thermal policy allows a cluster now.
   static func thermalCeilingHz(cluster: UInt32) -> UInt64
   /// What the work intervals with threads on a cluster demand of it now.
+  /// The scheduler invokes this under its lock; exact owner residency makes
+  /// the cost proportional to active intervals and their membership, never
+  /// to inactive objects or membership multiplied by cluster width.
   static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32
   /// One exactly paired execution slice of a WorkInterval worker. The hook
   /// runs inside the scheduler's machine switch serialization; the owner

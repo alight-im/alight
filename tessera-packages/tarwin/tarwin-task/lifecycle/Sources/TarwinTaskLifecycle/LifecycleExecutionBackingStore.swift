@@ -234,6 +234,36 @@ public struct LifecycleTaskExecutionBackingStorage: ~Copyable {
     defer { gate.unlock() }
     return unsafe body(jobs.pointee)
   }
+
+  /// Serialized mutable access to the live process lifecycle owning one
+  /// thread object and the job table whose accounting it composes. Directory
+  /// lookup, owner-slot validation, exact generation validation,
+  /// execution-state staging, job ceiling or ledger mutation and the
+  /// caller-supplied scheduler transaction all remain beneath this one gate,
+  /// so withdrawal cannot interpose between association lookup and mutation.
+  /// Unlike the read capability used by object-information staging, this
+  /// edge is for owner-composed control mutations. The supplied scheduler
+  /// mutation is the scheduler owner's inner serialized state change. The
+  /// caller enters scheduler serialization before this backing edge; the
+  /// mutation is forbidden from re-entering that public scheduler edge or
+  /// lifecycle/job ownership. Lifecycle/job backing therefore always nests beneath
+  /// scheduler serialization in one machine-wide lock order. The closure
+  /// still never copies to user memory, waits, faults intentionally or
+  /// mutates object authority.
+  fileprivate func withMutatingProcessLifecycle<R>(
+    forThreadObjectKoid objectKoid: UInt64,
+    _ body: (inout ProcessExecutionLifecycle, inout JobTable, UInt64) -> R
+  ) -> R? {
+    gate.lock()
+    defer { gate.unlock() }
+    guard let evidence = unsafe directory.pointee.ownerEvidence(forThreadObjectKoid: objectKoid)
+    else { return nil }
+    let index = Int(evidence.owner)
+    guard unsafe index < slots.count, unsafe slots[index].live,
+      let lifecycle = unsafe slots[index].lifecycle
+    else { return nil }
+    return unsafe body(&lifecycle.pointee, &jobs.pointee, evidence.processObjectKoid)
+  }
 }
 
 /// Copyable machine capability to one pinned
@@ -243,7 +273,9 @@ public struct LifecycleTaskExecutionBackingStorage: ~Copyable {
 /// fault-recoverable user copy begins. The capability is plain machine
 /// evidence; it allocates nothing, scans nothing and outlives the pinned
 /// storage never.
-public struct LifecycleTaskExecutionBackingStore: LifecycleTaskExecutionBacking {
+public struct LifecycleTaskExecutionBackingStore: LifecycleTaskExecutionBacking,
+  LifecycleTaskExecutionMutationBacking
+{
   private let storage: UnsafeMutablePointer<LifecycleTaskExecutionBackingStorage>
 
   @unsafe public init(
@@ -265,5 +297,14 @@ public struct LifecycleTaskExecutionBackingStore: LifecycleTaskExecutionBacking 
     _ body: (borrowing JobTable) -> R
   ) -> R {
     unsafe storage.pointee.withJobTable(body)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func withMutatingProcessLifecycle<R>(
+    forThreadObjectKoid objectKoid: UInt64,
+    _ body: (inout ProcessExecutionLifecycle, inout JobTable, UInt64) -> R
+  ) -> R? {
+    unsafe storage.pointee.withMutatingProcessLifecycle(
+      forThreadObjectKoid: objectKoid, body)
   }
 }

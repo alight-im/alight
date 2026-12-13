@@ -43,15 +43,20 @@ private func home(server: String, token: String, tokenExpiresAt: TimeInterval? =
 private actor RefreshTransport: ClientTransport {
   private(set) var requests: [URLRequest] = []
   let refreshStatus: Int
+  let refreshPause: Duration
 
-  init(refreshStatus: Int = 200) {
+  init(refreshStatus: Int = 200, refreshPause: Duration = .zero) {
     self.refreshStatus = refreshStatus
+    self.refreshPause = refreshPause
   }
 
   func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
     requests.append(request)
     guard let url = request.url else { throw ClientError("a request without a URL") }
     let refresh = url.path == "/api/auth/cli-token"
+    if refresh, refreshPause > .zero {
+      try? await Task.sleep(for: refreshPause)
+    }
     let status = refresh ? refreshStatus : 200
     let body = refresh && status == 200
       ? Data(#"{"token":"cairn_cli_renewed","expiresInDays":90}"#.utf8)
@@ -68,6 +73,39 @@ private actor RefreshTransport: ClientTransport {
 private actor ReplacingRefreshTransport: ClientTransport {
   private(set) var requests: [URLRequest] = []
   let home: URL
+  let refreshStatus: Int
+
+  init(home: URL, refreshStatus: Int = 200) {
+    self.home = home
+    self.refreshStatus = refreshStatus
+  }
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    requests.append(request)
+    guard let url = request.url else { throw ClientError("a request without a URL") }
+    let refresh = url.path == "/api/auth/cli-token"
+    if refresh {
+      try? ClientConfig(server: "http://cairn.example", token: "cairn_cli_login")
+        .save(homeDirectory: home)
+    }
+    let body = refresh && refreshStatus == 200
+      ? Data(#"{"token":"cairn_cli_renewed","expiresInDays":90}"#.utf8)
+      : Data("{}".utf8)
+    let status = refresh ? refreshStatus : 200
+    guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+    else { throw ClientError("could not build a test response") }
+    return (body, response)
+  }
+}
+
+/// The first rotation races a login and fails; the replacement credential's
+/// own rotation then succeeds. It observes both sides of the replacement
+/// boundary in one process, where a stale in-memory backoff would hide the
+/// second mint.
+private actor ReplacingThenRecoveringRefreshTransport: ClientTransport {
+  private(set) var requests: [URLRequest] = []
+  let home: URL
+  private var refreshAttempts = 0
 
   init(home: URL) {
     self.home = home
@@ -76,16 +114,36 @@ private actor ReplacingRefreshTransport: ClientTransport {
   func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
     requests.append(request)
     guard let url = request.url else { throw ClientError("a request without a URL") }
-    if url.path == "/api/auth/cli-token" {
-      try? ClientConfig(server: "http://cairn.example", token: "cairn_cli_login")
-        .save(homeDirectory: home)
+    let refresh = url.path == "/api/auth/cli-token"
+    if refresh {
+      refreshAttempts += 1
+      if refreshAttempts == 1 {
+        try? ClientConfig(server: "http://cairn.example", token: "cairn_cli_login")
+          .save(homeDirectory: home)
+      }
     }
-    let body = url.path == "/api/auth/cli-token"
+    let firstFailedRefresh = refresh && refreshAttempts == 1
+    let body = refresh && !firstFailedRefresh
       ? Data(#"{"token":"cairn_cli_renewed","expiresInDays":90}"#.utf8)
       : Data("{}".utf8)
-    guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+    let status = firstFailedRefresh ? 500 : 200
+    guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
     else { throw ClientError("could not build a test response") }
     return (body, response)
+  }
+}
+
+/// A rotation attempt canceled before any server answer. Cancellation is
+/// caller-local evidence, never a machine-wide verdict about the credential.
+private actor CancellingRefreshTransport: ClientTransport {
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    guard let url = request.url else { throw ClientError("a request without a URL") }
+    if url.path == "/api/auth/cli-token" {
+      throw URLError(.cancelled)
+    }
+    guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+    else { throw ClientError("could not build a test response") }
+    return (Data("{}".utf8), response)
   }
 }
 
@@ -199,6 +257,76 @@ struct FollowedConfigTests {
     #expect(try ClientConfig.read(homeDirectory: home, environment: [:]).token == "cairn_cli_original")
   }
 
+  @Test func aFailedRotationBacksOffEveryClientOnTheMachine() async throws {
+    let home = try home(
+      server: "http://cairn.example", token: "cairn_cli_original",
+      tokenExpiresAt: Date().timeIntervalSince1970 + 60)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let failing = RefreshTransport(refreshStatus: 500)
+    let first = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: failing)
+    _ = try await first.getApi("/health")
+
+    // A fresh client has none of the first client's in-memory state. This is
+    // the fleet case: every agent is its own process, and only the credential
+    // object's machine-wide backoff can keep them from taking turns hammering
+    // the rotation route while it cannot succeed.
+    let succeeding = RefreshTransport()
+    let second = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: succeeding)
+    _ = try await second.getApi("/health")
+    let requests = await succeeding.requests
+    #expect(requests.map { $0.url?.path } == ["/api/health"])
+  }
+
+  @Test func concurrentNearExpiryRotationsMintOnlyOneReplacement() async throws {
+    let home = try home(
+      server: "http://cairn.example", token: "cairn_cli_original",
+      tokenExpiresAt: Date().timeIntervalSince1970 + 60)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let transport = RefreshTransport(refreshPause: .milliseconds(50))
+    let clients = try (0..<16).map { _ in
+      try ClientApi(
+        following: FollowedConfig(homeDirectory: home, environment: [:]), transport: transport)
+    }
+
+    // Independent ClientApi actors stand in for independent agent processes:
+    // none can use the first actor's in-memory refresh serialization, so only
+    // the machine-wide rotation lock keeps the simultaneous expiry decisions
+    // from minting replacement after replacement.
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      for client in clients {
+        group.addTask {
+          _ = try await client.getApi("/health")
+        }
+      }
+      try await group.waitForAll()
+    }
+
+    #expect(
+      try ClientConfig.read(homeDirectory: home, environment: [:]).token == "cairn_cli_renewed")
+    let requests = await transport.requests
+    #expect(requests.filter { $0.url?.path == "/api/auth/cli-token" }.count == 1)
+  }
+
+  @Test func aCancelledRotationIsNotMachineFailureEvidence() async throws {
+    let home = try home(
+      server: "http://cairn.example", token: "cairn_cli_original",
+      tokenExpiresAt: Date().timeIntervalSince1970 + 60)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let cancelled = CancellingRefreshTransport()
+    let first = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: cancelled)
+    _ = try await first.getApi("/health")
+
+    let succeeding = RefreshTransport()
+    let second = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: succeeding)
+    _ = try await second.getApi("/health")
+    let requests = await succeeding.requests
+    #expect(requests.map { $0.url?.path } == ["/api/auth/cli-token", "/api/health"])
+  }
+
   @Test func aLoginWhileRotationIsInFlightIsNeverOverwritten() async throws {
     let home = try home(
       server: "http://cairn.example", token: "cairn_cli_original",
@@ -211,6 +339,65 @@ struct FollowedConfigTests {
     _ = try await api.getApi("/health")
     let saved = try ClientConfig.read(homeDirectory: home, environment: [:])
     #expect(saved.token == "cairn_cli_login")
+  }
+
+  @Test func aServerOverrideNeverRotatesTheFilesCredentialAcrossServers() async throws {
+    let home = try home(
+      server: "http://file.example", token: "cairn_cli_original",
+      tokenExpiresAt: Date().timeIntervalSince1970 + 60)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let transport = RefreshTransport()
+    let api = try ClientApi(
+      following: FollowedConfig(
+        homeDirectory: home, environment: ["CAIRN_SERVER": "http://override.example"]),
+      transport: transport)
+    _ = try await api.getApi("/health")
+    let requests = await transport.requests
+    #expect(requests.map { $0.url?.path } == ["/api/health"])
+    let saved = try ClientConfig.read(homeDirectory: home, environment: [:])
+    #expect(saved.token == "cairn_cli_original")
+  }
+
+  @Test func anImpossiblyFarRotationBackoffIsNotAStickyVerdict() async throws {
+    let home = try home(
+      server: "http://cairn.example", token: "cairn_cli_original",
+      tokenExpiresAt: Date().timeIntervalSince1970 + 60)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let file = home.appendingPathComponent("config.json")
+    var object = try #require(
+      JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    object["tokenRefreshNotBefore"] = Date().timeIntervalSince1970 + 365.0 * 24 * 60 * 60
+    try JSONSerialization.data(withJSONObject: object).write(to: file)
+
+    let transport = RefreshTransport()
+    let api = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: transport)
+    _ = try await api.getApi("/health")
+    let requests = await transport.requests
+    #expect(requests.map { $0.url?.path } == ["/api/auth/cli-token", "/api/health"])
+  }
+
+  @Test func aFailedRotationOfAReplacedCredentialDoesNotBackOffTheLogin() async throws {
+    let home = try home(
+      server: "http://cairn.example", token: "cairn_cli_original",
+      tokenExpiresAt: Date().timeIntervalSince1970 + 60)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let transport = ReplacingThenRecoveringRefreshTransport(home: home)
+    let api = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: transport)
+    _ = try await api.getApi("/health")
+
+    // The failed rotation belonged to the replaced credential. The login that
+    // landed during it is a different credential state, so the next request
+    // in this same process rotates it instead of inheriting that failure;
+    // the machine-wide write must not have attached it either.
+    _ = try await api.getApi("/health")
+    let requests = await transport.requests
+    #expect(
+      requests.map { $0.url?.path } == [
+        "/api/auth/cli-token", "/api/health",
+        "/api/auth/cli-token", "/api/health",
+      ])
   }
 
   @Test func externallyManagedAndEnvironmentTokensAreNotRotatedIntoTheFile() async throws {

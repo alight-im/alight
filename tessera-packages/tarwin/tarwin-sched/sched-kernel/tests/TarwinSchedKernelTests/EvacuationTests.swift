@@ -700,6 +700,300 @@ final class EvacuationTests: XCTestCase {
       FlatPlatform.state.frequencyRequestLog.contains { $0.cluster == 1 && $0.hz == 2_000_000_000 })
   }
 
+  /// Sections 12.4 and 12.7: an interval object's own membership, window or
+  /// history change is frequency evidence even while its only member sleeps.
+  /// The boost hook does not run frequency work synchronously and no dispatch
+  /// is needed to discover it: it arms the quiet cluster's bounded pass, and
+  /// the next timer-carried pass observes the owner's high demand floor.
+  func testWorkIntervalChangeArmsFrequencyDemandPassWithoutADispatch() {
+    let scheduler = filled(
+      threads: 1, cpus: 1, threadsPerCPU: 2, timerSlots: 2, clusterWidth: 1)
+    let low = UInt64(1_000_000_000)
+    let high = UInt64(2_000_000_000)
+    let points = UnsafeMutableBufferPointer<FrequencyPoint>.allocate(capacity: 2)
+    points.initializeElement(
+      at: 0, to: FrequencyPoint(hz: low, capacity: 500_000_000, energy: 1))
+    points.initializeElement(
+      at: 1, to: FrequencyPoint(hz: high, capacity: 1_000_000_000, energy: 2))
+    defer {
+      FlatPlatform.state.points = nil
+      points.deallocate()
+    }
+    FlatPlatform.state.points = points
+
+    XCTAssertEqual(
+      sendToSleep(scheduler, thread: 1, deadline: scheduler.monotonic() + 3_600_000_000_000), 0)
+    XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+    let mask = scheduler.enter()
+    let cluster = scheduler.clusterRecord(of: 0)
+    unsafe cluster.pointee.lastPassAt = 0
+    unsafe cluster.pointee.nextPassAt = KernelSchedulerCluster.never
+    unsafe cluster.pointee.carrier = -1
+    unsafe cluster.pointee.frequencyDue = false
+    scheduler.leave(mask)
+    FlatPlatform.drain()
+
+    let memberStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+    memberStorage.initialize(repeating: 0)
+    defer { memberStorage.deallocate() }
+    guard var interval = WorkInterval(owner: 1, referenceCapacity: 1_000, members: memberStorage)
+    else { return XCTFail("interval storage refused") }
+    XCTAssertTrue(interval.join(1, by: 1))
+    let start = UInt64(20_000_000)
+    guard let first = interval.begin(by: 1, start: start, deadline: start + 1_000_000)
+    else { return XCTFail("first interval begin refused") }
+    XCTAssertTrue(interval.charge(1, epoch: first, from: start, to: start + 800_000, capacity: 1_000))
+    XCTAssertTrue(interval.complete(by: 1, epoch: first, now: start + 1_000_000))
+    guard interval.begin(by: 1, start: start + 1_000_000, deadline: start + 2_000_000) != nil
+    else { return XCTFail("current interval begin refused") }
+
+    FlatPlatform.state.now = start + 1_500_000
+    FlatPlatform.state.workIntervalMembers = [1]
+    FlatPlatform.state.workIntervalDemandPpb = 1_000_000_000
+    FlatPlatform.state.frequencyRequestLog.removeAll()
+    FlatPlatform.state.cpu = 0
+    let now = scheduler.monotonic()
+    XCTAssertTrue(scheduler.applyWorkIntervalBoosts(interval, now: now))
+    XCTAssertTrue(FlatPlatform.state.frequencyRequestLog.isEmpty)
+    XCTAssertTrue(unsafe cluster.pointee.frequencyDue)
+    XCTAssertNotEqual(unsafe cluster.pointee.nextPassAt, KernelSchedulerCluster.never)
+
+    scheduler.timerInterrupt()
+    scheduler.interruptThreadWork()
+    XCTAssertTrue(
+      FlatPlatform.state.frequencyRequestLog.contains { $0.cluster == 0 && $0.hz == high })
+
+    // A member leaving the interval is the same kind of input change in the
+    // other direction. With the cluster quiet at the high point and the
+    // owner's demand withdrawn, clearing the departing member's boost arms
+    // the pass that restores the low point.
+    let reset = scheduler.enter()
+    unsafe cluster.pointee.lastPassAt = 0
+    unsafe cluster.pointee.nextPassAt = KernelSchedulerCluster.never
+    unsafe cluster.pointee.carrier = -1
+    unsafe cluster.pointee.frequencyDue = false
+    scheduler.leave(reset)
+    FlatPlatform.state.workIntervalMembers = []
+    FlatPlatform.state.workIntervalDemandPpb = 0
+    FlatPlatform.state.frequencyRequestLog.removeAll()
+    FlatPlatform.state.now += 20_000_000
+    XCTAssertTrue(scheduler.clearWorkIntervalBoost(1, now: scheduler.monotonic()))
+    XCTAssertTrue(FlatPlatform.state.frequencyRequestLog.isEmpty)
+    XCTAssertTrue(unsafe cluster.pointee.frequencyDue)
+    XCTAssertNotEqual(unsafe cluster.pointee.nextPassAt, KernelSchedulerCluster.never)
+
+    scheduler.timerInterrupt()
+    scheduler.interruptThreadWork()
+    XCTAssertTrue(
+      FlatPlatform.state.frequencyRequestLog.contains { $0.cluster == 0 && $0.hz == low })
+  }
+
+  /// Boost validation is all-or-nothing queue mutation, but it is not the
+  /// frequency evidence boundary. When one member is unknown, the interval
+  /// object has still changed and every valid member's cluster must owe the
+  /// bounded pass even though no processor is told to select again.
+  func testFailedWorkIntervalBoostValidationStillArmsFrequencyEvidence() {
+    let scheduler = filled(
+      threads: 1, cpus: 1, threadsPerCPU: 2, timerSlots: 2, clusterWidth: 1)
+    let points = UnsafeMutableBufferPointer<FrequencyPoint>.allocate(capacity: 2)
+    points.initializeElement(
+      at: 0, to: FrequencyPoint(hz: 1_000_000_000, capacity: 500_000_000, energy: 1))
+    points.initializeElement(
+      at: 1, to: FrequencyPoint(hz: 2_000_000_000, capacity: 1_000_000_000, energy: 2))
+    defer {
+      FlatPlatform.state.points = nil
+      points.deallocate()
+    }
+    FlatPlatform.state.points = points
+
+    XCTAssertEqual(
+      sendToSleep(scheduler, thread: 1, deadline: scheduler.monotonic() + 3_600_000_000_000), 0)
+    XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+    let mask = scheduler.enter()
+    let cluster = scheduler.clusterRecord(of: 0)
+    unsafe cluster.pointee.lastPassAt = 0
+    unsafe cluster.pointee.nextPassAt = KernelSchedulerCluster.never
+    unsafe cluster.pointee.carrier = -1
+    unsafe cluster.pointee.frequencyDue = false
+    scheduler.leave(mask)
+    FlatPlatform.drain()
+
+    let memberStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
+    memberStorage.initialize(repeating: 0)
+    defer { memberStorage.deallocate() }
+    guard var interval = WorkInterval(owner: 1, referenceCapacity: 1_000, members: memberStorage)
+    else { return XCTFail("interval storage refused") }
+    XCTAssertTrue(interval.join(1, by: 1))
+    XCTAssertTrue(interval.join(99, by: 1))
+    let start = UInt64(20_000_000)
+    guard let first = interval.begin(by: 1, start: start, deadline: start + 1_000_000)
+    else { return XCTFail("first interval begin refused") }
+    XCTAssertTrue(interval.charge(1, epoch: first, from: start, to: start + 800_000, capacity: 1_000))
+    XCTAssertTrue(interval.complete(by: 1, epoch: first, now: start + 1_000_000))
+    guard interval.begin(by: 1, start: start + 1_000_000, deadline: start + 2_000_000) != nil
+    else { return XCTFail("current interval begin refused") }
+
+    FlatPlatform.state.now = start + 1_500_000
+    FlatPlatform.state.workIntervalMembers = [1]
+    FlatPlatform.state.workIntervalDemandPpb = 1_000_000_000
+    FlatPlatform.state.frequencyRequestLog.removeAll()
+    FlatPlatform.state.cpu = 0
+    XCTAssertFalse(scheduler.applyWorkIntervalBoosts(interval, now: scheduler.monotonic()))
+    XCTAssertTrue(FlatPlatform.state.frequencyRequestLog.isEmpty)
+    XCTAssertTrue(unsafe cluster.pointee.frequencyDue)
+    XCTAssertNotEqual(unsafe cluster.pointee.nextPassAt, KernelSchedulerCluster.never)
+  }
+
+  /// Reclassifying the thread that keeps running is frequency evidence even
+  /// though the selection does not switch, whether it enters another QoS
+  /// class or deadline class. A no-op reclassification leaves the quiet
+  /// cluster unarmed: exact effective-class evidence, not the API call
+  /// itself, is the input edge.
+  func testReclassificationArmsFrequencyEvidenceOnlyWhenEffectiveClassChanges() {
+    let scheduler = filled(
+      threads: 1, cpus: 1, threadsPerCPU: 2, timerSlots: 2, clusterWidth: 1)
+    let points = UnsafeMutableBufferPointer<FrequencyPoint>.allocate(capacity: 2)
+    points.initializeElement(
+      at: 0, to: FrequencyPoint(hz: 1_000_000_000, capacity: 500_000_000, energy: 1))
+    points.initializeElement(
+      at: 1, to: FrequencyPoint(hz: 2_000_000_000, capacity: 1_000_000_000, energy: 2))
+    defer {
+      FlatPlatform.state.points = nil
+      points.deallocate()
+    }
+    FlatPlatform.state.points = points
+
+    XCTAssertTrue(scheduler.wake(1))
+    FlatPlatform.drain()
+    guard case .reclassified = scheduler.reclassify(1, qos: SchedClass.background) else {
+      return XCTFail("initial reclassification refused")
+    }
+    FlatPlatform.drain()
+    XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+    let mask = scheduler.enter()
+    let cluster = scheduler.clusterRecord(of: 0)
+    unsafe cluster.pointee.lastPassAt = 0
+    unsafe cluster.pointee.nextPassAt = KernelSchedulerCluster.never
+    unsafe cluster.pointee.carrier = -1
+    unsafe cluster.pointee.frequencyDue = false
+    scheduler.leave(mask)
+    FlatPlatform.drain()
+    FlatPlatform.state.frequencyRequestLog.removeAll()
+    FlatPlatform.state.cpu = 0
+
+    guard case .reclassified = scheduler.reclassify(1, qos: SchedClass.interactive) else {
+      return XCTFail("effective reclassification refused")
+    }
+    XCTAssertTrue(FlatPlatform.state.frequencyRequestLog.isEmpty)
+    XCTAssertTrue(unsafe cluster.pointee.frequencyDue)
+    XCTAssertNotEqual(unsafe cluster.pointee.nextPassAt, KernelSchedulerCluster.never)
+
+    let quiet = scheduler.enter()
+    unsafe cluster.pointee.nextPassAt = KernelSchedulerCluster.never
+    unsafe cluster.pointee.carrier = -1
+    unsafe cluster.pointee.frequencyDue = false
+    scheduler.leave(quiet)
+    guard case .reclassified = scheduler.reclassify(1, qos: SchedClass.interactive) else {
+      return XCTFail("no-op reclassification refused")
+    }
+    XCTAssertFalse(unsafe cluster.pointee.frequencyDue)
+
+    guard case .reclassified = scheduler.reclassifyDeadline(
+      1, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000)
+    else { return XCTFail("deadline reclassification refused") }
+    XCTAssertTrue(unsafe cluster.pointee.frequencyDue)
+    XCTAssertNotEqual(unsafe cluster.pointee.nextPassAt, KernelSchedulerCluster.never)
+  }
+
+  /// Wait propagation can raise the class of the owner while no processor
+  /// is allowed to switch: the owner of the wait holds its own lock inside
+  /// the propagation operation. That effective-class edge is frequency
+  /// evidence in its own right, so the quiet cluster owes the bounded pass.
+  func testWaitPropagationArmsFrequencyEvidenceWithoutADispatch() {
+    let scheduler = filled(
+      threads: 2, cpus: 1, threadsPerCPU: 3, timerSlots: 2, clusterWidth: 1)
+    let points = UnsafeMutableBufferPointer<FrequencyPoint>.allocate(capacity: 2)
+    points.initializeElement(
+      at: 0, to: FrequencyPoint(hz: 1_000_000_000, capacity: 500_000_000, energy: 1))
+    points.initializeElement(
+      at: 1, to: FrequencyPoint(hz: 2_000_000_000, capacity: 1_000_000_000, energy: 2))
+    defer {
+      FlatPlatform.state.points = nil
+      points.deallocate()
+    }
+    FlatPlatform.state.points = points
+
+    XCTAssertTrue(scheduler.wake(1))
+    FlatPlatform.drain()
+    guard case .reclassified = scheduler.reclassify(1, qos: SchedClass.background)
+    else { return XCTFail("initial reclassification refused") }
+    guard case .reclassified = scheduler.reclassify(2, qos: SchedClass.interactive)
+    else { return XCTFail("waiter reclassification refused") }
+    FlatPlatform.drain()
+    XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+    let mask = scheduler.enter()
+    let cluster = scheduler.clusterRecord(of: 0)
+    unsafe cluster.pointee.lastPassAt = 0
+    unsafe cluster.pointee.nextPassAt = KernelSchedulerCluster.never
+    unsafe cluster.pointee.carrier = -1
+    unsafe cluster.pointee.frequencyDue = false
+    scheduler.leave(mask)
+    FlatPlatform.drain()
+    FlatPlatform.state.frequencyRequestLog.removeAll()
+    FlatPlatform.state.cpu = 0
+
+    scheduler.withPropagation { graph, own, inherit in
+      XCTAssertNotNil(
+        graph.begin(
+          .mutex, waiter: 2, owner: 1,
+          waiterClass: own(2)!, ownerClass: own(1)!))
+      graph.forEachPropagationUpdate(from: 1, baseClass: own, body: inherit)
+    }
+    XCTAssertTrue(FlatPlatform.state.frequencyRequestLog.isEmpty)
+    XCTAssertTrue(unsafe cluster.pointee.frequencyDue)
+    XCTAssertNotEqual(unsafe cluster.pointee.nextPassAt, KernelSchedulerCluster.never)
+  }
+
+  /// Removing a queued or sleeping thread withdraws its future utilization
+  /// from the source cluster even though no dispatch belongs to the removal.
+  /// The input change arms the ordinary bounded frequency pass rather than
+  /// running frequency work inside the removal.
+  func testRemovingSleepingThreadArmsFrequencyEvidenceWithoutADispatch() {
+    let scheduler = filled(
+      threads: 1, cpus: 1, threadsPerCPU: 2, timerSlots: 2, clusterWidth: 1)
+    let points = UnsafeMutableBufferPointer<FrequencyPoint>.allocate(capacity: 2)
+    points.initializeElement(
+      at: 0, to: FrequencyPoint(hz: 1_000_000_000, capacity: 500_000_000, energy: 1))
+    points.initializeElement(
+      at: 1, to: FrequencyPoint(hz: 2_000_000_000, capacity: 1_000_000_000, energy: 2))
+    defer {
+      FlatPlatform.state.points = nil
+      points.deallocate()
+    }
+    FlatPlatform.state.points = points
+
+    XCTAssertEqual(
+      sendToSleep(scheduler, thread: 1, deadline: scheduler.monotonic() + 3_600_000_000_000), 0)
+    XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+    let mask = scheduler.enter()
+    let cluster = scheduler.clusterRecord(of: 0)
+    unsafe cluster.pointee.lastPassAt = 0
+    unsafe cluster.pointee.nextPassAt = KernelSchedulerCluster.never
+    unsafe cluster.pointee.carrier = -1
+    unsafe cluster.pointee.frequencyDue = false
+    scheduler.leave(mask)
+    FlatPlatform.drain()
+    FlatPlatform.state.frequencyRequestLog.removeAll()
+    FlatPlatform.state.cpu = 0
+
+    guard case .removed = scheduler.remove(1) else {
+      return XCTFail("sleeping thread removal refused")
+    }
+    XCTAssertTrue(FlatPlatform.state.frequencyRequestLog.isEmpty)
+    XCTAssertTrue(unsafe cluster.pointee.frequencyDue)
+    XCTAssertNotEqual(unsafe cluster.pointee.nextPassAt, KernelSchedulerCluster.never)
+  }
+
   /// A thread that wakes after its migration runs on a surviving processor
   /// and its sleep ends at the deadline the timer was armed with, never
   /// early: migration preserved the instant exactly.

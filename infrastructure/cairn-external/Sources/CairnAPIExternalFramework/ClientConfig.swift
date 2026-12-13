@@ -13,6 +13,12 @@ import Foundation
 /// - `workspaces/<id>.json`: one file per mounted workspace
 /// - `blobs/`: downloaded file contents, shared by every workspace
 public struct ClientConfig: Codable, Sendable, Equatable {
+  /// The non-credential config key carrying the next time any client on this
+  /// machine may try rotating the credential again. It lives in the existing
+  /// config object rather than a side file so credential writes, readers and
+  /// future clients all treat it as part of the one atomic credential state.
+  static let tokenRefreshNotBeforeKey = "tokenRefreshNotBefore"
+
   /// The server address(es) — a comma-separated group is allowed.
   public var server: String
   /// The bearer token from `cairn login`.
@@ -235,18 +241,24 @@ public struct ClientConfig: Codable, Sendable, Equatable {
   /// installer added survive an older client's login or credential rotation.
   /// The three credential keys themselves are always replaced as a group;
   /// in particular a nil expiry is removed rather than left describing what
-  /// is now a different token. Rewriting an unchanged, already-private file
-  /// is skipped so fifty agents signing in with the same externally managed
-  /// key do not churn the inode every daemon follows.
+  /// is now a different token. Replacing the credential supersedes every
+  /// earlier rotation failure, so its machine-wide backoff is removed with
+  /// the credential it described; rewriting the same credential preserves it.
+  /// Rewriting an unchanged, already-private file is skipped so fifty agents
+  /// signing in with the same externally managed key do not churn the inode
+  /// every daemon follows.
   func writeUnlocked(homeDirectory: URL) throws {
     let path = homeDirectory.appendingPathComponent("config.json")
-    var fields: [String: Any] = [:]
-    if let existing = try? Data(contentsOf: path),
-      let object = try? JSONSerialization.jsonObject(with: existing),
-      let objectFields = object as? [String: Any]
-    {
-      fields = objectFields
+    var fields = Self.jsonObjectFields(at: path) ?? [:]
+    let priorServer = (fields["server"] as? String).map {
+      Self.serverRoots($0).joined(separator: ",")
     }
+    // Rotation backoff belongs to the exact credential. Rewriting the same
+    // credential must not clear it — that would let many clients continually
+    // overwrite each other's backoff with unchanged settings — while any real
+    // replacement is fresh evidence and starts without the old failure.
+    let replacingCredential = priorServer != normalizedServer
+      || fields["token"] as? String != token
     fields["server"] = server
     fields["token"] = token
     if let tokenExpiresAt {
@@ -254,10 +266,70 @@ public struct ClientConfig: Codable, Sendable, Equatable {
     } else {
       fields.removeValue(forKey: "tokenExpiresAt")
     }
+    if replacingCredential {
+      fields.removeValue(forKey: Self.tokenRefreshNotBeforeKey)
+    }
     let contents = try JSONSerialization.data(
       withJSONObject: fields, options: [.prettyPrinted, .sortedKeys])
     if configFileAlreadyContains(path, contents: contents) { return }
     try writePrivateFile(at: path, contents: contents)
+  }
+
+  /// The next time any client on this machine may try rotating the config's
+  /// credential, or nil when no failed rotation is being backed off. This is
+  /// read only on the rotation path, never on ordinary requests.
+  static func tokenRefreshNotBefore(homeDirectory: URL) -> TimeInterval? {
+    let path = homeDirectory.appendingPathComponent("config.json")
+    guard let fields = jsonObjectFields(at: path),
+      let number = fields[tokenRefreshNotBeforeKey] as? NSNumber
+    else { return nil }
+    let notBefore = number.doubleValue
+    guard notBefore.isFinite, notBefore > 0 else { return nil }
+    return notBefore
+  }
+
+  /// Records a failed credential rotation for every client on this machine.
+  /// The rotation lock already serializes minters; this takes the ordinary
+  /// config lock only for the small atomic merge, and a concurrent login or
+  /// credential write wins by making the backoff unnecessary to record. The
+  /// failure applies only to the exact server group and credential whose
+  /// rotation failed: a login that landed while that network request was in
+  /// flight must never inherit its backoff.
+  static func writeTokenRefreshNotBefore(
+    _ notBefore: TimeInterval, homeDirectory: URL,
+    server: String, token: String
+  ) throws {
+    // This is a best-effort epilogue on an operation path, not a writer that
+    // may stall it behind a wedged peer: the rotation lock has already stopped
+    // the machine's other minters, and the usual outage case finds this lock
+    // free at once.
+    guard let lock = try ConfigFileLock.acquire(homeDirectory: homeDirectory, blocking: false)
+    else { return }
+    defer { lock.unlock() }
+    let path = homeDirectory.appendingPathComponent("config.json")
+    guard var fields = jsonObjectFields(at: path) else {
+      throw ClientError("config.json is not a whole credential object")
+    }
+    let configuredServer = (fields["server"] as? String).map {
+      Self.serverRoots($0).joined(separator: ",")
+    }
+    guard configuredServer == server, fields["token"] as? String == token else { return }
+    fields[tokenRefreshNotBeforeKey] = notBefore
+    let contents = try JSONSerialization.data(
+      withJSONObject: fields, options: [.prettyPrinted, .sortedKeys])
+    if configFileAlreadyContains(path, contents: contents) { return }
+    try writePrivateFile(at: path, contents: contents)
+  }
+
+  /// The object currently in `path`, or nil when it is missing or not one
+  /// whole JSON object. Writers start fresh in that case; readers of a
+  /// non-credential key treat it as absent rather than repairing the file
+  /// behind the credential write path's back.
+  private static func jsonObjectFields(at path: URL) -> [String: Any]? {
+    guard let existing = try? Data(contentsOf: path),
+      let object = try? JSONSerialization.jsonObject(with: existing)
+    else { return nil }
+    return object as? [String: Any]
   }
 }
 

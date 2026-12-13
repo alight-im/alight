@@ -303,6 +303,22 @@ private actor CredentialBenchTransport: ClientTransport {
   }
 }
 
+/// A credential-rotation route that always fails. Every later maintenance
+/// pass, even one in a fresh client, must use the machine-wide backoff in the
+/// config instead of adding another request.
+private actor FailingCredentialRefreshTransport: ClientTransport {
+  private(set) var requests = 0
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    requests += 1
+    guard let url = request.url,
+      let response = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)
+    else {
+      throw ClientError("could not build a credential benchmark response")
+    }
+    return (Data("{}".utf8), response)
+  }
+}
 
 /// Registration concurrency observed by the daemon-restore benchmark. The
 /// delay stands for a kernel projection registration; the exact projection
@@ -385,7 +401,7 @@ struct BenchOptions {
   var useExisting = false
   var cases: Set<String> = [
     "status-cold", "status-warm", "status-warm-restart", "status-path", "diff-warm",
-    "credential-maintenance", "config-save",
+    "credential-maintenance", "credential-refresh-backoff", "config-save",
   ]
   var label = "run"
   var root = FileManager.default.temporaryDirectory
@@ -470,6 +486,8 @@ func usage() -> Never {
     status-unfilled-replace  scan one unfilled tree copied over another at scale
     inode-renames         2,000 build-output renames with --files paths already
                           numbered (the file system's path ↔ inode map)
+    directory-version     fingerprint one directory enumeration of --files
+                          entries for its file-system verifier
     mount-unlink-forget   --files create/unlink/forget lifecycles through the
                           file-system backing (removed contents die with the
                           last kernel reference)
@@ -479,6 +497,8 @@ func usage() -> Never {
                           registration concurrency and elapsed restore time
     credential-maintenance  --files daemon maintenance checks against an unchanged,
                           unexpired credential (one config stat each, no request)
+    credential-refresh-backoff  --files fresh-client maintenance checks after a
+                          failed rotation (one machine-wide backoff, no requests)
     config-save             --files saves of an unchanged credential config
                           (no replacement after the first)
 
@@ -1354,6 +1374,48 @@ do {
       throw ClientError("credential maintenance made a request for an unexpired credential")
     }
   }
+  if options.cases.contains("credential-refresh-backoff") {
+    // Rotation failure is the fleet storm case: each agent is a fresh client,
+    // and without a machine-wide verdict every one mints its own doomed
+    // replacement. The first failure is seeded outside the measurement; every
+    // measured pass then constructs a fresh client exactly like a short-lived
+    // CLI and must cost only its constant local config inspection.
+    let backoffHome = options.root.appendingPathComponent("credential-backoff-home", isDirectory: true)
+    try FileManager.default.createDirectory(at: backoffHome, withIntermediateDirectories: true)
+    try ClientConfig(
+      server: "http://bench", token: "cairn_cli_bench",
+      tokenExpiresAt: Date().timeIntervalSince1970 + 60)
+      .save(homeDirectory: backoffHome)
+    let transport = FailingCredentialRefreshTransport()
+    let seeding = try ClientApi(
+      following: FollowedConfig(homeDirectory: backoffHome, environment: [:]),
+      transport: transport)
+    await seeding.maintainCredentials()
+    let seededRequests = await transport.requests
+    guard seededRequests > 0 else {
+      throw ClientError("credential refresh benchmark did not seed a failed rotation")
+    }
+    for repeatIndex in 0..<options.repeats {
+      _ = try await measure(
+        label: options.label, caseName: "credential-refresh-backoff", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { checks in checks }
+      ) {
+        var checks = 0
+        for _ in 0..<options.files {
+          let client = try ClientApi(
+            following: FollowedConfig(homeDirectory: backoffHome, environment: [:]),
+            transport: transport)
+          await client.maintainCredentials()
+          checks += 1
+        }
+        return checks
+      }
+    }
+    if await transport.requests != seededRequests {
+      throw ClientError("a backed-off credential rotation made another request")
+    }
+  }
   if options.cases.contains("backing-rename-placeholders") {
     // Moving a dataless build tree must be one metadata rename however many
     // placeholders it contains. Their bytes are immutable and already named
@@ -1436,6 +1498,23 @@ do {
     ) {
       for index in 0..<2_000 {
         await journal.rename(from: ".build/out/object-\(index).o.tmp", to: ".build/out/object-\(index).o")
+      }
+    }
+  }
+  if options.cases.contains("directory-version") {
+    // Enumerating a huge folder already reads every row. The verifier's
+    // fingerprint must cost one pass over those rows and nothing more.
+    let entries = (0..<options.files).map { index in
+      DirectoryEntryIdentity(
+        name: "object-\(index).o", inode: UInt64(index + 2))
+    }
+    for repeatIndex in 0..<options.repeats {
+      _ = try await measure(
+        label: options.label, caseName: "directory-version", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { version in version == 0 ? 0 : options.files }
+      ) {
+        directoryEntriesVersion(entries)
       }
     }
   }

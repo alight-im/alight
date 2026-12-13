@@ -53,6 +53,12 @@ struct SMPTopology {
   }
 }
 
+struct SMPFixtureResidency: SchedulerWorkIntervalResidency {
+  let fixture: SMPFixture
+
+  func residentCPU(of thread: UInt64) -> Int? { fixture.residentIfAny(of: thread) }
+}
+
 final class SMPFixture {
   let count: Int
   let hearts: UnsafeMutablePointer<SchedulerHeart<SMPMachine>>

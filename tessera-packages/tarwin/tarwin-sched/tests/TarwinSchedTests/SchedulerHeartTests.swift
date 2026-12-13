@@ -688,6 +688,38 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(machine.events, [.save(2), .restore(1)])
   }
 
+  /// Effective-class reporting separates the frequency input edge from exact
+  /// inherited wait state: inheritance hidden below the thread's own class is
+  /// recorded, but it is not an effective-class change.
+  func testInheritanceReportsOnlyEffectiveClassChanges() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+
+    var change = heart.inheritClassReportingEffectiveChange(
+      1, SchedClass.utility, now: 1)
+    XCTAssertTrue(change.applied)
+    XCTAssertFalse(change.effectiveChanged)
+    XCTAssertEqual(heart.effectiveClass(of: 1, now: 1), SchedClass.normal)
+
+    change = heart.inheritClassReportingEffectiveChange(
+      1, SchedClass.interactive, now: 2)
+    XCTAssertTrue(change.applied)
+    XCTAssertTrue(change.effectiveChanged)
+    XCTAssertEqual(heart.effectiveClass(of: 1, now: 2), SchedClass.interactive)
+
+    change = heart.inheritClassReportingEffectiveChange(
+      1, SchedClass.interactive, now: 3)
+    XCTAssertTrue(change.applied)
+    XCTAssertFalse(change.effectiveChanged)
+
+    change = heart.inheritClassReportingEffectiveChange(1, nil, now: 4)
+    XCTAssertTrue(change.applied)
+    XCTAssertTrue(change.effectiveChanged)
+    XCTAssertEqual(heart.effectiveClass(of: 1, now: 4), SchedClass.normal)
+  }
+
   /// An inherited class and a withdrawn receiver can be recorded without a
   /// selection: the running thread stays until the next dispatch.
   func testClassAndReceiverChangesCanWaitForTheNextDispatch() throws {

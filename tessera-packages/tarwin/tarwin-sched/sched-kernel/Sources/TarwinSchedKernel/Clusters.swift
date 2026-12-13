@@ -10,7 +10,8 @@ import TarwinTime
 // There is no tick behind it (sections 12.7 rule 2 and 17.2 rule 3). A pass
 // is armed only while it has something to do: a processor of the cluster
 // has a thread waiting behind the one it runs, or something a frequency
-// depends on changed (a processor of the cluster switched threads, or the
+// depends on changed (a processor of the cluster switched threads, a
+// migration or work-interval object changed demand ownership, or the
 // platform said so) and the last pass had not yet found the frequency at
 // rest. An armed pass is carried by the timer of one processor of the
 // cluster that runs a thread, the carrier, and never by an idle one; any
@@ -274,6 +275,21 @@ extension KernelScheduler {
     }
   }
 
+  /// Mark that frequency input evidence naming one processor's cluster has
+  /// changed, and make the cluster's ordinary bounded pass observe it. The
+  /// pass remains timer-carried and at most one cluster period away; callers
+  /// use this for evidence already produced under the scheduler lock rather
+  /// than running frequency work inside an unrelated operation.
+  // Invariant: as this file's header.
+  @_semantics("tarwin.context.any")
+  func noteFrequencyEvidence(on cpu: Int, now: UInt64, from here: Int) {
+    guard cpu >= 0, cpu < cpuCount else { return }
+    let cluster = unsafe clusterRecord(of: cpu)
+    guard unsafe cluster.pointee.governed else { return }
+    unsafe cluster.pointee.frequencyDue = true
+    unsafe armClusterPass(cluster, now: now, from: here)
+  }
+
   /// Mark the frequency evidence of a migration that crossed a cluster
   /// boundary. A migrated thread changes both where its future utilization
   /// is charged and, when it belongs to a work interval, which cluster the
@@ -295,14 +311,8 @@ extension KernelScheduler {
     let source = unsafe clusterRecord(of: sourceCPU)
     let destination = unsafe clusterRecord(of: destinationCPU)
     guard unsafe source.pointee.id != destination.pointee.id else { return }
-    if unsafe source.pointee.governed {
-      unsafe source.pointee.frequencyDue = true
-      unsafe armClusterPass(source, now: now, from: here)
-    }
-    if unsafe destination.pointee.governed {
-      unsafe destination.pointee.frequencyDue = true
-      unsafe armClusterPass(destination, now: now, from: here)
-    }
+    noteFrequencyEvidence(on: sourceCPU, now: now, from: here)
+    noteFrequencyEvidence(on: destinationCPU, now: now, from: here)
   }
 
   /// A processor's part in its cluster's pass at the end of a scheduler
@@ -865,9 +875,12 @@ extension KernelScheduler {
   /// The platform says that what the frequency of a processor's cluster
   /// depends on changed outside the scheduler: its operating points came
   /// or went with their driver, thermal policy moved its ceiling (section
-  /// 26.4), or a work interval's demand changed (section 12.4). The
-  /// cluster's next pass, at most one period after its last, chooses again.
-  /// False for a processor the scheduler does not have.
+  /// 26.4), or owner policy changed a work-interval input the scheduler's
+  /// interval hooks do not already observe (section 12.4). Membership,
+  /// window, history and departure changes made through those hooks arm the
+  /// affected clusters themselves. The cluster's next pass, at most one
+  /// period after its last, chooses again. False for a processor the
+  /// scheduler does not have.
   // Invariant: as this file's header; `cpu` is checked.
   @_semantics("tarwin.context.any")
   @discardableResult

@@ -975,6 +975,17 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
     cpu.propagateQoS(id, to: inherited, now: now)
   }
 
+  /// `inheritClass`, also reporting whether the thread's effective class
+  /// changed. Frequency evidence needs that distinction because inherited
+  /// state below the thread's own class is exact wait state but does not
+  /// change the class the frequency governor observes.
+  @_semantics("tarwin.context.any")
+  public mutating func inheritClassReportingEffectiveChange(
+    _ id: UInt64, _ inherited: UInt8?, now: UInt64
+  ) -> (applied: Bool, effectiveChanged: Bool) {
+    cpu.propagateQoSReportingEffectiveChange(id, to: inherited, now: now)
+  }
+
   /// `withdraw` without the selection: the receiver is runnable again and
   /// the running thread stays, for the same compositions as `inheritClass`.
   @_semantics("tarwin.context.any")
@@ -985,6 +996,13 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
   /// The class a resident thread was given by its owner.
   @_semantics("tarwin.context.any")
   public mutating func ownClass(of id: UInt64) -> UInt8? { cpu.ownClass(of: id) }
+
+  /// The effective class of one resident thread, including deadline budget
+  /// state, wait donation and work-interval boost state.
+  @_semantics("tarwin.context.any")
+  public mutating func effectiveClass(of id: UInt64, now: UInt64) -> UInt8? {
+    cpu.effectiveClass(of: id, now: now)
+  }
 
   /// Zero-execution origin for the first cluster frequency window.
   @_semantics("tarwin.context.any")

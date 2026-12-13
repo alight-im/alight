@@ -506,7 +506,7 @@ final class SchedulerPerformanceTests: XCTestCase {
           for _ in 0..<16 {
             observed = coordinator.maximumWorkIntervalFrequencyDemand(
               cluster: 1, at: 150,
-              resident: { ownerResidency[$0] }
+              resident: TestWorkIntervalResidency(residency: ownerResidency)
             ) { visit in
               for _ in 0..<8 { visit(interval) }
             } ?? 0

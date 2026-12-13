@@ -476,6 +476,12 @@ public protocol KernelSchedulerPlatform {
 
   /// What the work intervals with threads on the cluster demand of it now,
   /// in parts per billion of its capacity (sections 12.4 and 12.7 rule 1).
+  /// Called under the scheduler lock. The exact answer is proportional to
+  /// the intervals actually active and their membership, never to inactive
+  /// objects or to membership multiplied by the cluster's width; an owner
+  /// with serialized active intervals uses
+  /// `KernelScheduler.maximumWorkIntervalFrequencyDemandLocked` rather than
+  /// rediscovering residency through the CPUs.
   @_semantics("tarwin.context.any")
   static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32
 

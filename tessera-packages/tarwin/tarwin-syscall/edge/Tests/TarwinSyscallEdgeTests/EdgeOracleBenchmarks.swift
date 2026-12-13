@@ -942,3 +942,48 @@ extension EdgeOracleBenchmarks {
     XCTAssertEqual(accepted, iterations * 5)
   }
 }
+
+extension EdgeOracleBenchmarks {
+  func testNamespaceMutableEdgeBenchmark() {
+    let iterations = 200_000
+    let lookupPath = Array("shared/library/tessera".utf8)
+    let forward = NamespacePathMutableEvidence()
+    let capped = NamespacePathMutableEvidence(baseRights: 0x0fff)
+    let renameEvidence = NamespacePathMutableEvidence()
+    let watchEvidence = NamespaceWatchMutableEvidence(installation: .installed(21))
+    var accepted = 0
+    reportOracleBest("namespaceMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 4 {
+        case 0:
+          let plan = assessNamespacePathMutableWire(
+            operation: .lookup, requestedRights: UInt64.max, sourcePath: lookupPath,
+            evidence: forward)
+          if plan.outcome == .forwarded && plan.forwardedRights == 0xffff_ffff {
+            accepted += 1
+          }
+        case 1:
+          let plan = assessNamespacePathMutableWire(
+            operation: .create, requestedRights: 0xffff, sourcePath: Array("n".utf8),
+            evidence: capped)
+          if plan.outcome == .forwarded && plan.forwardedRights == 0x0fff {
+            accepted += 1
+          }
+        case 2:
+          let plan = assessNamespacePathMutableWire(
+            operation: .rename, requestedRights: 0, sourcePath: Array("a".utf8),
+            destinationPath: Array("b".utf8), evidence: renameEvidence)
+          if plan.outcome == .forwarded {
+            accepted += 1
+          }
+        default:
+          let plan = assessNodeWatchMutableWire(evidence: watchEvidence)
+          if plan.outcome == .watching(21) && plan.constructionReferenceReleased {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}

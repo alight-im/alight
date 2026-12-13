@@ -166,11 +166,17 @@ public actor ClientApi {
   /// retries. It is in memory only: no negative verdict can survive a
   /// process restart, and even here it never gates a request.
   private let health = ServerHealthMonitor()
-  /// Refresh is best-effort and serialized; a failure waits this long before
-  /// another request tries it again, so an outage never adds one credential
-  /// round-trip to every operation.
+  /// Refresh is best-effort and serialized. A failure waits this long before
+  /// another request in this process tries it again, and is also recorded in
+  /// the atomic credential state so every other client on the machine backs
+  /// off instead of adding one credential round-trip to every operation.
   private var refreshingCliToken = false
   private var cliTokenRefreshNotBefore = 0.0
+  /// Whether the file state already read on this rotation generation rules
+  /// rotation out (most importantly a process-specific server override). It
+  /// is reset whenever the followed file is taken in again, so it never
+  /// becomes a sticky negative verdict.
+  private var cliTokenRotationSuppressed = false
 
   /// The lifetime the server gives a CLI credential. Current login flows
   /// carry the answer's expiry explicitly; this is only the compatibility
@@ -295,6 +301,7 @@ public actor ClientApi {
     guard !servers.isEmpty, !config.token.isEmpty else { return }
     followedStamp = stamp
     let followedServer = servers.joined(separator: ",")
+    let replacingCredential = followedServer != server || config.token != token
     if followedServer != server {
       roots = servers.map { "\($0)/api" }
       server = followedServer
@@ -302,6 +309,13 @@ public actor ClientApi {
     }
     token = config.token
     tokenExpiresAt = config.tokenExpiresAt
+    if replacingCredential {
+      // Backoff is evidence about the credential that failed, never about
+      // its replacement. The machine-wide writer proves this before it
+      // writes; the in-memory clock needs the same replacement boundary.
+      cliTokenRefreshNotBefore = 0
+    }
+    cliTokenRotationSuppressed = false
   }
 
   /// Mints an independent CLI credential from the credential this client is
@@ -356,20 +370,52 @@ public actor ClientApi {
     guard let followed, followed.environment["CAIRN_TOKEN"] == nil, !refreshingCliToken else { return }
     let now = Date().timeIntervalSince1970
     guard now >= cliTokenRefreshNotBefore,
+      !cliTokenRotationSuppressed,
       cliTokenNeedsRefresh(token, expiresAt: tokenExpiresAt, now: now)
     else { return }
+    // The credential state whose rotation is in flight is the file's.
+    // Capture it once read so a failure cannot attach its backoff to a login
+    // that replaced the credential while the network request was in flight.
+    var rotatingFileServer: String?
+    var rotatingFileToken: String?
     refreshingCliToken = true
     defer { refreshingCliToken = false }
+    // One machine-wide refresh may be in flight. This separate lock may
+    // span the network request because logins and config writes never take
+    // it; a stalled server therefore cannot stall a person logging in.
+    // Config-lock critical sections below still never span the network. It is
+    // held into the failure epilogue as well: the machine-wide backoff is
+    // written before another process may become the next minter.
+    let rotationLock: ConfigFileLock
     do {
-      // One machine-wide refresh may be in flight. This separate lock may
-      // span the network request because logins and config writes never take
-      // it; a stalled server therefore cannot stall a person logging in.
-      // Config-lock critical sections below still never span the network.
-      guard let rotationLock = try ConfigFileLock.acquire(
+      guard let acquired = try ConfigFileLock.acquire(
         homeDirectory: followed.homeDirectory, blocking: false,
         file: "config.json.refresh.lock")
       else { return }
-      defer { rotationLock.unlock() }
+      rotationLock = acquired
+    } catch {
+      cliTokenRefreshNotBefore = Date().timeIntervalSince1970 + Self.cliTokenRefreshRetryPause
+      return
+    }
+    defer { rotationLock.unlock() }
+
+    do {
+      // The rotation lock serializes concurrent minters, but it cannot carry
+      // a failure after the process that made it has moved on. That verdict
+      // lives in the credential object itself, so a fleet of short-lived CLIs
+      // does not take turns minting one doomed replacement each while the
+      // server is down or the credential can no longer authorize rotation.
+      if let machineNotBefore = ClientConfig.tokenRefreshNotBefore(
+        homeDirectory: followed.homeDirectory),
+        now < machineNotBefore,
+        // The only legitimate writer backs off for one fixed pause. A copied,
+        // restored or corrupted config carrying a farther future must not
+        // become a persistent negative verdict that disables rotation.
+        machineNotBefore <= now + Self.cliTokenRefreshRetryPause
+      {
+        cliTokenRefreshNotBefore = max(cliTokenRefreshNotBefore, machineNotBefore)
+        return
+      }
 
       // Read under the config lock, drop it while minting the replacement,
       // then take it again and prove the file still names the same server
@@ -384,15 +430,37 @@ public actor ClientApi {
         fileConfig = try ClientConfig.read(
           homeDirectory: followed.homeDirectory, environment: [:])
       }
-      guard fileConfig.token == token,
+      // A process-specific CAIRN_SERVER override may name a different
+      // account database entirely. Minting there but writing the replacement
+      // into the file's server state would poison every non-override client;
+      // such a process needs CAIRN_TOKEN or its own CAIRN_HOME, not a shared
+      // rotation.
+      guard fileConfig.normalizedServer == server,
+        fileConfig.token == token,
         cliTokenNeedsRefresh(fileConfig.token, expiresAt: fileConfig.tokenExpiresAt, now: now)
-      else { return }
+      else {
+        // This exact file generation cannot or need not rotate. Do not make
+        // every operation stat-lock-read-parse the same answer again; any
+        // edit that makes rotation possible also changes the followed stamp,
+        // which clears the suppression in followConfig.
+        cliTokenRotationSuppressed = true
+        return
+      }
+      rotatingFileServer = fileConfig.normalizedServer
+      rotatingFileToken = fileConfig.token
       let issued = try await issueCliToken()
       var writtenStamp: FollowedConfig.Stamp?
       do {
         guard let lock = try ConfigFileLock.acquire(
           homeDirectory: followed.homeDirectory, blocking: false)
-        else { return }
+        else {
+          // The mint already happened. Even though a writer currently holds
+          // the file — possibly a login whose replacement will make this
+          // backoff unnecessary — the failure epilogue must get its chance
+          // to coordinate the machine instead of silently freeing every
+          // process to mint again.
+          throw ClientError("config.json is busy after credential rotation")
+        }
         defer { lock.unlock() }
         let currentConfig = try ClientConfig.read(
           homeDirectory: followed.homeDirectory, environment: [:])
@@ -415,8 +483,36 @@ public actor ClientApi {
       tokenExpiresAt = issued.expiresAt
       followedStamp = writtenStamp
       cliTokenRefreshNotBefore = 0
+    } catch is CancellationError {
+      // Cancellation says nothing about the server or credential. Recording
+      // it as rotation evidence would manufacture exactly the false negative
+      // this backoff exists to bound.
+      return
+    } catch let error as URLError where error.code == .cancelled {
+      return
     } catch {
-      cliTokenRefreshNotBefore = Date().timeIntervalSince1970 + Self.cliTokenRefreshRetryPause
+      let retryAt = Date().timeIntervalSince1970 + Self.cliTokenRefreshRetryPause
+      // Best effort like the refresh itself: the next request can still use
+      // the credential it already has, and a missing backoff must never turn
+      // into a failure of that request. When the write does land it is part
+      // of the same atomic config object login and rotation already merge.
+      if let rotatingFileServer, let rotatingFileToken {
+        // The actor is re-entered while minting. If a concurrent request
+        // already followed the replacement login, the old credential's
+        // failure must not reattach this process's backoff after that reset.
+        if server == rotatingFileServer, token == rotatingFileToken {
+          cliTokenRefreshNotBefore = retryAt
+        }
+        try? ClientConfig.writeTokenRefreshNotBefore(
+          retryAt, homeDirectory: followed.homeDirectory,
+          server: rotatingFileServer, token: rotatingFileToken)
+      } else {
+        // A failure before the file's credential could even be proved (most
+        // importantly an unreadable config) is not machine evidence about
+        // that credential, but this process need not retry its local parse
+        // on every operation either.
+        cliTokenRefreshNotBefore = retryAt
+      }
     }
   }
 

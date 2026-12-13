@@ -51,17 +51,27 @@ public enum ProcessExecutionSpawnOutcome: Equatable, Sendable {
   case inconsistentRollback
 }
 
-/// Result of replacing one thread's requested QoS class. Ceiling refusal is
-/// distinct from malformed input and execution state because the public call
-/// maps it to access denial rather than a bad-state or quota failure.
-public enum ProcessQoSControlOutcome: Equatable, Sendable {
-  case updated
+/// Outcome of replacing requested QoS as one execution/scheduler
+/// transaction. Validation refusals mean the scheduler mutation was never
+/// entered. `mutationRefused` carries the scheduler's own evidence after the
+/// generationed execution value was staged and then restored bit-for-bit;
+/// `committed` is the only outcome in which either owner's new class remains
+/// visible. `inconsistentExecutionState` is machine-integrity evidence rather
+/// than user input: exact-generation validation and compensation cannot fail
+/// in a correct serialized composition.
+public enum ProcessQoSTransactionOutcome<Result> {
+  case committed(result: Result, qos: UInt8)
+  case mutationRefused(Result)
   case invalidQoS
   case qosCeilingExceeded
+  case notEntitled
+  case missingRealtimeReservation
   case realtimeOwned
   case processTerminated
   case invalidToken
   case badState
+  case inconsistentJobMembership
+  case inconsistentExecutionState
 }
 
 /// Outcome of replacing relative priority and requested slice as one
@@ -1057,25 +1067,75 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     threads.setBlocked(blocked, of: token)
   }
 
-  /// Replace one exact generation's requested QoS while that thread can still
-  /// execute. Ceiling and entitlement decisions remain with the job/object
-  /// owners that call this composition; the execution registry is the exact
-  /// stopping/end boundary.
-  @discardableResult
-  public mutating func setThreadRequestedQoS(
-    _ qos: UInt8, of token: ThreadExecutionToken, jobs: inout JobTable
-  ) -> ProcessQoSControlOutcome {
+  /// Replace one exact generation's requested QoS as a transaction with the
+  /// scheduler owner. The public QoS class is live placement state, not a
+  /// passive information field: the scheduler must move the thread's exact
+  /// run-queue placement from the old class to the new one in the same
+  /// cross-owner edge that makes object information and later execution
+  /// snapshots report it. This lifecycle validates input, process death,
+  /// exact generation state, the inherited job ceiling, class-five
+  /// entitlement evidence and deadline-reservation ownership before either
+  /// owner mutates, then stages execution truth and invokes
+  /// `mutation` exactly once with old and replacement values.
+  ///
+  /// A declined mutation restores the prior value through a compensation edge
+  /// that deliberately bypasses a fresh policy-admission check. That bypass
+  /// is required for exactness: job ceilings tighten monotonically, so the
+  /// old class of an already admitted thread may be above the current
+  /// ceiling, yet a refused scheduler mutation must still return the thread
+  /// to the exact state it occupied before the transaction. The mutation runs
+  /// beneath the caller's cross-owner serialization, must perform only the
+  /// scheduler state change and must not re-enter this lifecycle or job
+  /// table. QoS carries no capacity charge, so no job ledger transaction is
+  /// needed beyond the ceiling validation above. Deadline ownership is exact:
+  /// a lower class cannot replace a live reservation, an entitled class-five
+  /// request without one is unsupported rather than a new unreserved realtime
+  /// class, and class five with one is a reaffirming scheduler operation whose
+  /// old and replacement values are both five.
+  public mutating func transactThreadQoS<Result>(
+    of token: ThreadExecutionToken,
+    qos: UInt8,
+    realtimeEntitled: Bool,
+    jobs: inout JobTable,
+    mutation: (UInt8, UInt8) -> (result: Result, commit: Bool)
+  ) -> ProcessQoSTransactionOutcome<Result> {
     guard qos <= 5 else { return .invalidQoS }
     guard !termination.isTerminated else { return .processTerminated }
     guard let snapshot = threadSnapshot(of: token) else { return .invalidToken }
-    // A deadline reservation owns the scheduling class until its execution
-    // generation ends. There is no partial transition in which the thread
-    // keeps reserved bandwidth while an independent QoS mutation erases the
-    // deadline class; refusing here keeps reservation and scheduler domain in
-    // one ownership edge.
-    guard snapshot.realtime == nil else { return .realtimeOwned }
+    guard jobs.contains(job) else { return .inconsistentJobMembership }
     guard jobs.allowsQoS(in: job, qos: qos) else { return .qosCeilingExceeded }
-    return threads.setRequestedQoS(qos, of: token) ? .updated : .badState
+    // The job ceiling is the first policy boundary for every class, matching
+    // the public operation's denial precedence. Realtime class five then
+    // requires executable/job entitlement evidence; lower classes do not.
+    guard qos != 5 || realtimeEntitled else { return .notEntitled }
+    if snapshot.realtime != nil {
+      // Deadline execution owns every lower-class transition. Reaffirming
+      // class five remains a scheduler operation because the public contract
+      // validates entitlement before asking the scheduling owner; consistency
+      // requires execution truth already to carry that class.
+      guard qos == 5 else { return .realtimeOwned }
+      guard snapshot.requestedQoS == 5 else { return .inconsistentExecutionState }
+    } else if qos == 5 {
+      // An entitled class-five request is still unsupported until a deadline
+      // reservation exists. The reservation is lifecycle-owned execution
+      // truth, so this edge refuses before invoking a scheduler mutation that
+      // could otherwise publish reserved-class placement without reserved
+      // bandwidth.
+      return .missingRealtimeReservation
+    }
+    let old = snapshot.requestedQoS
+    guard threads.setRequestedQoS(qos, of: token) else {
+      return snapshot.phase == .suspended || snapshot.phase == .running
+        ? .inconsistentExecutionState : .badState
+    }
+    let output = mutation(old, qos)
+    if output.commit {
+      return .committed(result: output.result, qos: qos)
+    }
+    guard threads.rollbackRequestedQoS(qos, restoring: old, of: token) else {
+      return .inconsistentExecutionState
+    }
+    return .mutationRefused(output.result)
   }
 
   /// Replace one exact generation's relative priority and requested slice as

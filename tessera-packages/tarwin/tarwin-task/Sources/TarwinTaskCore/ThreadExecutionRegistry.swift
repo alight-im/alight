@@ -701,6 +701,26 @@ public struct ProcessThreadRegistry: ~Copyable {
     return true
   }
 
+  /// Reverse a just-installed QoS replacement when the scheduler half of the
+  /// cross-owner transaction declines commit. This is exact compensation,
+  /// not another semantic policy admission: the generation must still hold
+  /// the staged replacement, and the prior value returns bit-for-bit even
+  /// when monotonic job-ceiling tightening would refuse that old value as a
+  /// new user request.
+  @discardableResult
+  mutating func rollbackRequestedQoS(
+    _ installed: UInt8,
+    restoring old: UInt8,
+    of token: ThreadExecutionToken
+  ) -> Bool {
+    guard installed <= 5, old <= 5, let slot = exactIndex(of: token),
+      slots[slot].phase == .suspended || slots[slot].phase == .running,
+      slots[slot].requestedQoS == installed
+    else { return false }
+    slots[slot].requestedQoS = old
+    return true
+  }
+
   /// Whether this exact generation can accept replacement section 12.2
   /// scheduling parameters. Suspended and running threads both have a future
   /// scheduling domain: suspension is the created-not-started state, not a

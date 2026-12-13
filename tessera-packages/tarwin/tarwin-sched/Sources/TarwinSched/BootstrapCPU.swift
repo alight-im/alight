@@ -1677,15 +1677,27 @@ public struct BootstrapCPU: ~Copyable {
   /// outrank QoS.
   @_semantics("tarwin.context.any")
   public mutating func propagateQoS(_ id: UInt64, to inherited: UInt8?, now: UInt64) -> Bool {
-    guard account(now), let i = find(id), slots[i].state != .free else { return false }
+    propagateQoSReportingEffectiveChange(id, to: inherited, now: now).applied
+  }
+
+  /// `propagateQoS`, also reporting whether the thread's effective class
+  /// changed. An inherited value below the thread's own class is exact wait
+  /// state but not a frequency input change.
+  @_semantics("tarwin.context.any")
+  public mutating func propagateQoSReportingEffectiveChange(
+    _ id: UInt64, to inherited: UInt8?, now: UInt64
+  ) -> (applied: Bool, effectiveChanged: Bool) {
+    guard account(now), let i = find(id), slots[i].state != .free else {
+      return (false, false)
+    }
     if let inherited,
       !(SchedClass.background...SchedClass.interactive).contains(inherited)
-    { return false }
+    { return (false, false) }
     let old = effectiveClass(i)
     slots[i].inheritedQos = inherited ?? 0
     let new = effectiveClass(i)
     moveClass(i, from: old, to: new)
-    return true
+    return (true, old != new)
   }
 
   /// Preflight under the same scheduler lock and timestamp as
@@ -1804,6 +1816,14 @@ public struct BootstrapCPU: ~Copyable {
   public mutating func extendedVectorSaveMask(of id: UInt64) -> UInt8? {
     guard let i = find(id), slots[i].state != .free else { return nil }
     return slots[i].extendedVectors.saveMask
+  }
+
+  /// The effective class of one live thread, including deadline budget
+  /// state, wait donation and work-interval boost state.
+  @_semantics("tarwin.context.any")
+  public mutating func effectiveClass(of id: UInt64, now: UInt64) -> UInt8? {
+    guard account(now), let i = find(id), slots[i].state != .free else { return nil }
+    return effectiveClass(i)
   }
 
   /// Preflight under the same scheduler lock and timestamp as reclassify.

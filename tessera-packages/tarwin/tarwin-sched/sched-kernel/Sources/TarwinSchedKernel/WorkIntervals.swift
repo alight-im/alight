@@ -14,14 +14,38 @@ import TarwinSched
 // is the one the platform keeps in the thread, in place while the run
 // queues hold the thread, and it is read under the scheduler lock, which
 // the caller holds for every `Locked` operation.
+@safe
+struct KernelSchedulerWorkIntervalResidency<Platform: KernelSchedulerPlatform>:
+  SchedulerWorkIntervalResidency
+{
+  let cpuCount: Int
+
+  // Invariant: the platform record is the one the owner keeps for the thread;
+  // it is read under the scheduler lock, as WorkIntervals.swift's header
+  // states for the operations using this projection.
+  @_semantics("tarwin.context.any")
+  func residentCPU(of thread: UInt64) -> Int? {
+    guard let record = unsafe Platform.record(of: thread) else { return nil }
+    let resident = unsafe record.pointee.resident
+    guard resident >= 0, resident < cpuCount else { return nil }
+    return resident
+  }
+}
+
 extension KernelScheduler {
   /// Raise or clear every member's independent work-interval boost from the
   /// interval's current estimate and deadline. Members are validated before
   /// the first run queue changes; an unknown thread or one no longer resident
   /// makes the whole application fail rather than leaving a partial boost.
-  /// Every processor holding a member is told to select again. The caller
-  /// holds the scheduler lock and settles its own processor after the object
-  /// operation that made this change.
+  /// Every processor holding a member is told to select again. The same
+  /// membership pass marks the frequency input changed: the interval's
+  /// estimate, deadline, activity and membership are frequency evidence even
+  /// when every member is queued or sleeping, and the object owner has already
+  /// serialized exactly that change before invoking this hook. Frequency
+  /// evidence is therefore marked even when boost validation fails for one
+  /// member; the valid members' clusters still owe the observation.
+  /// The caller holds the scheduler lock and settles its own processor after
+  /// the object operation that made this change.
   // Invariant: as this file's header states; the scheduler lock is held.
   @_semantics("tarwin.context.any")
   @discardableResult
@@ -37,17 +61,32 @@ extension KernelScheduler {
         guard resident >= 0, resident < cpuCount else { return nil }
         return resident
       })
-    guard applied else { return false }
+    if applied {
+      interval.forEachMember { thread in
+        guard let record = unsafe Platform.record(of: thread) else { return }
+        let resident = unsafe record.pointee.resident
+        guard resident >= 0, resident < cpuCount else { return }
+        noteFrequencyEvidence(on: resident, now: now, from: here)
+        notify(resident, from: here)
+      }
+      return true
+    }
+    // Boost validation failed before any queue mutation. The interval object
+    // still changed, so valid members' clusters still owe the frequency
+    // observation even though no processor is told to select again.
     interval.forEachMember { thread in
       guard let record = unsafe Platform.record(of: thread) else { return }
       let resident = unsafe record.pointee.resident
       guard resident >= 0, resident < cpuCount else { return }
-      notify(resident, from: here)
+      noteFrequencyEvidence(on: resident, now: now, from: here)
     }
-    return true
+    return false
   }
 
-  /// Clear the boost an interval raised for a thread that left it. The
+  /// Clear the boost an interval raised for a thread that left it. Leaving
+  /// also removes the thread's residency from the interval's frequency input;
+  /// that evidence is marked before the boost queue mutation is examined so
+  /// teardown ordering cannot keep the old cluster's demand invisible. The
   /// caller holds the scheduler lock and settles its own processor after the
   /// object operation that made this change.
   // Invariant: as this file's header states; the scheduler lock is held.
@@ -56,10 +95,12 @@ extension KernelScheduler {
   public func clearWorkIntervalBoostLocked(_ thread: UInt64, now: UInt64) -> Bool {
     guard let record = unsafe Platform.record(of: thread) else { return false }
     let resident = unsafe record.pointee.resident
-    guard resident >= 0, resident < cpuCount,
-      unsafe heart(resident).pointee.stateWorkIntervalBoost(thread, enabled: false, now: now)
+    guard resident >= 0, resident < cpuCount else { return false }
+    let here = Platform.currentCPU()
+    noteFrequencyEvidence(on: resident, now: now, from: here)
+    guard unsafe heart(resident).pointee.stateWorkIntervalBoost(thread, enabled: false, now: now)
     else { return false }
-    notify(resident, from: Platform.currentCPU())
+    notify(resident, from: here)
     return true
   }
 
@@ -102,12 +143,7 @@ extension KernelScheduler {
   ) -> UInt32? {
     unsafe coordinator.pointee.maximumWorkIntervalFrequencyDemand(
       cluster: cluster, at: now,
-      resident: { thread in
-        guard let record = unsafe Platform.record(of: thread) else { return nil }
-        let resident = unsafe record.pointee.resident
-        guard resident >= 0, resident < cpuCount else { return nil }
-        return resident
-      },
+      resident: KernelSchedulerWorkIntervalResidency<Platform>(cpuCount: cpuCount),
       forEachActive: forEachActive)
   }
 

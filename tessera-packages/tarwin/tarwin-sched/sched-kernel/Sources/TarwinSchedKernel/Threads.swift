@@ -457,6 +457,11 @@ extension KernelScheduler {
       leave(mask)
       return outcome
     }
+    // Removal withdraws the thread's future utilization and owner-resident
+    // interval input from the source cluster. That input change belongs to
+    // removal even when the thread was queued or sleeping and no processor
+    // will select because of it; the ordinary bounded pass observes it.
+    noteFrequencyEvidence(on: from, now: now, from: cpu)
     // The thread cannot leave a work interval later: the object space takes
     // it out now, under the same scheduler lock (section 12.4).
     Platform.workIntervalThreadExited(thread)
@@ -537,6 +542,7 @@ extension KernelScheduler {
       return .rejected(.unknownThread)
     }
     let now = monotonic()
+    let effectiveBefore = unsafe heart(resident).pointee.effectiveClass(of: thread, now: now)
     let outcome: SchedulerDeadlineMutationOutcome
     if reservation == 0 {
       outcome = unsafe coordinator.pointee.reclassify(
@@ -552,6 +558,16 @@ extension KernelScheduler {
       }
     }
     if case .reclassified(let at) = outcome {
+      // Base class is a frequency input only through the effective class of
+      // the thread the governor observes running. A reclassification hidden
+      // by stronger donation or boost state is exact queue state but does not
+      // owe a frequency pass; neither does one of a queued or sleeping thread,
+      // whose runnable-load or dispatch edge is the evidence for that phase.
+      if effectiveBefore != (unsafe heart(at).pointee.effectiveClass(of: thread, now: now)),
+        unsafe heart(at).pointee.running == thread
+      {
+        noteFrequencyEvidence(on: at, now: now, from: cpu)
+      }
       settleReclassification(at: at, from: cpu, now: now)
       classChanged(thread, here: cpu)
     }
@@ -611,6 +627,7 @@ extension KernelScheduler {
     }
     let facts = Platform.placement(of: thread)
     let now = monotonic()
+    let effectiveBefore = unsafe heart(resident).pointee.effectiveClass(of: thread, now: now)
     let outcome = transactDeadlineMutation(
       thread: thread, oldPpb: old, newPpb: request, refusal: .admissionRejected
     ) {
@@ -620,6 +637,14 @@ extension KernelScheduler {
         jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled, ledger: &ledger.pointee)
     }
     if case .reclassified(let at) = outcome {
+      // Entering deadline class, or changing the budget state its effective
+      // class depends on, is the same no-switch frequency input edge as an
+      // ordinary reclassification.
+      if effectiveBefore != (unsafe heart(at).pointee.effectiveClass(of: thread, now: now)),
+        unsafe heart(at).pointee.running == thread
+      {
+        noteFrequencyEvidence(on: at, now: now, from: cpu)
+      }
       settleReclassification(at: at, from: cpu, now: now)
       classChanged(thread, here: cpu)
     }

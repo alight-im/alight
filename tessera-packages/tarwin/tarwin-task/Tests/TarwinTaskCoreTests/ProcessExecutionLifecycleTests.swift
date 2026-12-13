@@ -408,10 +408,15 @@ private func start(
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 1)
       #expect(start(&lifecycle, lifecycle.mainThread))
 
-      let qosAccepted = lifecycle.setThreadRequestedQoS(4, of: lifecycle.mainThread, jobs: &jobs)
+      let qosAccepted = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 4, realtimeEntitled: false, jobs: &jobs
+      ) { _, _ in (result: (), commit: true) }
       let chargeAccepted = lifecycle.chargeThreadCPU(29, to: lifecycle.mainThread, now: 10, jobs: &jobs)
       let blockAccepted = lifecycle.setThreadBlocked(true, of: lifecycle.mainThread)
-      #expect(qosAccepted == .updated)
+      guard case .committed = qosAccepted else {
+        Issue.record("runnable QoS transaction did not commit")
+        return
+      }
       #expect(chargeAccepted)
       #expect(blockAccepted)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .blocked)
@@ -424,11 +429,16 @@ private func start(
         Issue.record("process exit was not accepted")
         return
       }
-      let dyingQoSAccepted = lifecycle.setThreadRequestedQoS(1, of: lifecycle.mainThread, jobs: &jobs)
+      let dyingQoSAccepted = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 1, realtimeEntitled: false, jobs: &jobs
+      ) { _, _ in (result: (), commit: true) }
       let dyingBlockedChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread, now: 11, jobs: &jobs)
       let dyingUnblockAccepted = lifecycle.setThreadBlocked(false, of: lifecycle.mainThread)
       let dyingChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread, now: 11, jobs: &jobs)
-      #expect(dyingQoSAccepted == .processTerminated)
+      guard case .processTerminated = dyingQoSAccepted else {
+        Issue.record("terminated process accepted QoS replacement")
+        return
+      }
       #expect(!dyingBlockedChargeAccepted)
       #expect(dyingUnblockAccepted)
       #expect(dyingChargeAccepted)
@@ -439,10 +449,15 @@ private func start(
 
       #expect(lifecycle.completeThreadStop(lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs)
         == .ended(processEmpty: true, termination: nil))
-      let endedQoSAccepted = lifecycle.setThreadRequestedQoS(1, of: lifecycle.mainThread, jobs: &jobs)
+      let endedQoSAccepted = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 1, realtimeEntitled: false, jobs: &jobs
+      ) { _, _ in (result: (), commit: true) }
       let endedChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread, now: 11, jobs: &jobs)
       let endedBlockAccepted = lifecycle.setThreadBlocked(true, of: lifecycle.mainThread)
-      #expect(endedQoSAccepted == .processTerminated)
+      guard case .processTerminated = endedQoSAccepted else {
+        Issue.record("ended thread accepted QoS replacement")
+        return
+      }
       #expect(!endedChargeAccepted)
       #expect(!endedBlockAccepted)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .terminated)
@@ -1275,9 +1290,21 @@ private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
         return
       }
       #expect(start(&lifecycle, token))
-      #expect(lifecycle.setThreadRequestedQoS(4, of: token, jobs: &jobs) == .qosCeilingExceeded)
+      let aboveCeiling = lifecycle.transactThreadQoS(
+        of: token, qos: 4, realtimeEntitled: false, jobs: &jobs
+      ) { _, _ in (result: (), commit: true) }
+      guard case .qosCeilingExceeded = aboveCeiling else {
+        Issue.record("above-ceiling QoS transaction was not refused")
+        return
+      }
       #expect(lifecycle.threadSnapshot(of: token)?.requestedQoS == 3)
-      #expect(lifecycle.setThreadRequestedQoS(2, of: token, jobs: &jobs) == .updated)
+      let beneathCeiling = lifecycle.transactThreadQoS(
+        of: token, qos: 2, realtimeEntitled: false, jobs: &jobs
+      ) { _, _ in (result: (), commit: true) }
+      guard case .committed = beneathCeiling else {
+        Issue.record("ceiling-permitted QoS transaction did not commit")
+        return
+      }
       #expect(lifecycle.threadSnapshot(of: token)?.requestedQoS == 2)
       #expect(lifecycle.setThreadRealtime(
         of: token, period: 10_000_000, computation: 1_000, constraint: 1_000,
@@ -2263,6 +2290,232 @@ private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
         return
       }
       #expect(observedOld == creation)
+    }
+  }
+}
+
+@Test func qosTransactionCommitsAndRestoresExactGenerationState() throws {
+  try withLifecycle(capacity: 2, mainQoS: 1) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      var mutations: [(old: UInt8, replacement: UInt8)] = []
+      let refused = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 4, realtimeEntitled: false, jobs: &jobs
+      ) { old, replacement in
+        mutations.append((old, replacement))
+        return (result: 81, commit: false)
+      }
+      guard case .mutationRefused(let refusalEvidence) = refused else {
+        Issue.record("scheduler-refused QoS transaction did not preserve evidence")
+        return
+      }
+      #expect(refusalEvidence == 81)
+      #expect(mutations.count == 1)
+      #expect(mutations.first?.old == 1)
+      #expect(mutations.first?.replacement == 4)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 1)
+
+      let committed = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 4, realtimeEntitled: false, jobs: &jobs
+      ) { old, replacement in
+        mutations.append((old, replacement))
+        return (result: 82, commit: true)
+      }
+      guard case .committed(let commitEvidence, let installed) = committed else {
+        Issue.record("valid QoS transaction was refused")
+        return
+      }
+      #expect(commitEvidence == 82)
+      #expect(installed == 4)
+      #expect(mutations.count == 2)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 4)
+
+      let beforeInvalid = mutations.count
+      let invalid = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 6, realtimeEntitled: false, jobs: &jobs
+      ) { _, _ in
+        mutations.append((99, 99))
+        return (result: 83, commit: true)
+      }
+      guard case .invalidQoS = invalid else {
+        Issue.record("out-of-domain QoS reached or misclassified the transaction")
+        return
+      }
+      #expect(mutations.count == beforeInvalid)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 4)
+    }
+  }
+}
+
+
+@Test func qosTransactionRealtimeClassRequiresExactEntitlementEvidence() throws {
+  try withLifecycle(capacity: 1, mainQoS: 2) { lifecycle in
+    withJobs(maximumThreads: 1) { jobs in
+      var mutations: [(old: UInt8, replacement: UInt8)] = []
+      let unentitled = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 5, realtimeEntitled: false, jobs: &jobs
+      ) { old, replacement in
+        mutations.append((old, replacement))
+        return (result: 91, commit: true)
+      }
+      guard case .notEntitled = unentitled else {
+        Issue.record("realtime QoS class committed without entitlement evidence")
+        return
+      }
+      #expect(mutations.isEmpty)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 2)
+
+      let unreserved = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 5, realtimeEntitled: true, jobs: &jobs
+      ) { old, replacement in
+        mutations.append((old, replacement))
+        return (result: 92, commit: true)
+      }
+      guard case .missingRealtimeReservation = unreserved else {
+        Issue.record("entitled realtime QoS class committed without a reservation")
+        return
+      }
+      #expect(mutations.isEmpty)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 2)
+
+      let reservation = lifecycle.transactThreadRealtime(
+        of: lifecycle.mainThread,
+        replacing: 0,
+        period: 10_000_000,
+        computation: 2_000_000,
+        constraint: 5_000_000,
+        realtimeEntitled: true,
+        jobs: &jobs
+      ) { _ in (result: true, commit: true) }
+      guard case .committed = reservation else {
+        Issue.record("realtime reservation for class-five reaffirmation failed")
+        return
+      }
+      let reaffirmed = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 5, realtimeEntitled: true, jobs: &jobs
+      ) { old, replacement in
+        mutations.append((old, replacement))
+        return (result: 93, commit: true)
+      }
+      guard case .committed(let evidence, let installed) = reaffirmed else {
+        Issue.record("reserved realtime QoS class did not reaffirm")
+        return
+      }
+      #expect(evidence == 93)
+      #expect(installed == 5)
+      #expect(mutations.count == 1)
+      #expect(mutations.first?.old == 5)
+      #expect(mutations.first?.replacement == 5)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 5)
+    }
+  }
+}
+
+@Test func qosTransactionRollbackIgnoresLaterCeilingTighteningExactly() throws {
+  try withLifecycle(capacity: 1, mainQoS: 4) { lifecycle in
+    withJobs(maximumThreads: 1) { jobs in
+      // Tighten after the thread already carries class four. A later mutation
+      // down to class three is legal, but if the scheduler declines it the
+      // compensation must restore the preexisting class four even though a
+      // fresh user request for class four would now exceed the ceiling.
+      #expect(jobs.tightenPolicy(of: 1, to: ceilingPolicy(maxThreads: 1, ceiling: 3)) == .tightened)
+      var mutations = 0
+      let outcome = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 3, realtimeEntitled: false, jobs: &jobs
+      ) { old, replacement in
+        mutations += 1
+        #expect(old == 4)
+        #expect(replacement == 3)
+        return (result: false, commit: false)
+      }
+      guard case .mutationRefused(let evidence) = outcome else {
+        Issue.record("scheduler-refused QoS transaction beneath a tightened ceiling failed")
+        return
+      }
+      #expect(evidence == false)
+      #expect(mutations == 1)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 4)
+
+      let upward = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 4, realtimeEntitled: false, jobs: &jobs
+      ) { _, _ in
+        mutations += 1
+        return (result: true, commit: true)
+      }
+      guard case .qosCeilingExceeded = upward else {
+        Issue.record("a fresh move to the old above-ceiling class was not refused")
+        return
+      }
+      #expect(mutations == 1)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 4)
+    }
+  }
+}
+
+@Test func qosTransactionStopsAtRealtimeKillAndProcessDeathBoundaries() throws {
+  try withLifecycle(capacity: 1) { lifecycle in
+    withJobs(maximumThreads: 1) { jobs in
+      var mutations = 0
+      guard case .installed = lifecycle.setThreadRealtime(
+        of: lifecycle.mainThread, period: 10_000_000, computation: 2_000_000,
+        constraint: 5_000_000, realtimeEntitled: true, jobs: &jobs)
+      else {
+        Issue.record("realtime installation for QoS transaction test failed")
+        return
+      }
+      let realtimeOwned = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 1, realtimeEntitled: false, jobs: &jobs
+      ) { _, _ in
+        mutations += 1
+        return (result: true, commit: true)
+      }
+      guard case .realtimeOwned = realtimeOwned else {
+        Issue.record("deadline-owned thread accepted independent QoS replacement")
+        return
+      }
+      #expect(mutations == 0)
+
+      guard case .revoked = lifecycle.revokeThreadRealtime(of: lifecycle.mainThread, jobs: &jobs)
+      else {
+        Issue.record("realtime revocation for stop-boundary test failed")
+        return
+      }
+      guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+        Issue.record("main-thread start failed")
+        return
+      }
+      #expect(lifecycle.requestThreadStop(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs) == .stopRequested)
+      let stoppingAfterRevocation = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 1, realtimeEntitled: false, jobs: &jobs
+      ) { _, _ in
+        mutations += 1
+        return (result: true, commit: true)
+      }
+      guard case .badState = stoppingAfterRevocation else {
+        Issue.record("stopping thread accepted a new QoS domain")
+        return
+      }
+      #expect(mutations == 0)
+
+      let completion = lifecycle.completeThreadStop(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs)
+      guard case .ended(let processEmpty, let termination) = completion else {
+        Issue.record("safe-point completion did not end the killed thread")
+        return
+      }
+      #expect(processEmpty)
+      #expect(termination != nil)
+      let dead = lifecycle.transactThreadQoS(
+        of: lifecycle.mainThread, qos: 1, realtimeEntitled: false, jobs: &jobs
+      ) { _, _ in
+        mutations += 1
+        return (result: true, commit: true)
+      }
+      guard case .processTerminated = dead else {
+        Issue.record("terminated process accepted QoS mutation")
+        return
+      }
+      #expect(mutations == 0)
     }
   }
 }

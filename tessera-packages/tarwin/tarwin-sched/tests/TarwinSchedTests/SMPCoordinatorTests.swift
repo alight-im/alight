@@ -1,6 +1,12 @@
 import TarwinSched
 import XCTest
 
+struct TestWorkIntervalResidency: SchedulerWorkIntervalResidency {
+  let residency: [UInt64: Int]
+
+  func residentCPU(of thread: UInt64) -> Int? { residency[thread] }
+}
+
 final class SMPCoordinatorTests: XCTestCase {
 
   func testRunningFrequencyBoostUsesOnlyRunningContextsInSelectedCluster() throws {
@@ -549,7 +555,8 @@ final class SMPCoordinatorTests: XCTestCase {
     let memberCount = 64
     for cpuCount in [8, 128] {
       let fixture = SMPFixture((0..<cpuCount).map {
-        SMPTopology(cluster: $0 == 0 ? 0 : 1, energy: UInt32($0 + 1))
+        SMPTopology(
+          cluster: $0 == 0 ? 0 : ($0 == 1 ? 2 : 1), energy: UInt32($0 + 1))
       })
       for id in UInt64(1)...UInt64(memberCount - 1) {
         XCTAssertTrue(fixture.heart(0).pointee.create(id: id, qos: SchedClass.normal))
@@ -591,9 +598,11 @@ final class SMPCoordinatorTests: XCTestCase {
           // residency is read once per member and no cluster CPU is probed.
           XCTAssertEqual(ownerLookups, memberCount)
 
+          // Cluster two has no owner-resident member, so the exact group
+          // demand is not charged to it.
           ownerLookups = 0
           let absent = coordinator.workIntervalFrequencyDemand(
-            cluster: 0, interval: interval, now: 150,
+            cluster: 2, interval: interval, now: 150,
             resident: { thread in
               ownerLookups += 1
               return ownerResidency[thread]
@@ -683,7 +692,7 @@ final class SMPCoordinatorTests: XCTestCase {
             }
             let owned = coordinator.maximumWorkIntervalFrequencyDemand(
               cluster: cluster, at: 150,
-              resident: { thread in fixture.residentIfAny(of: thread) }
+              resident: SMPFixtureResidency(fixture: fixture)
             ) { visit in
               visit(first)
               visit(second)
@@ -693,7 +702,7 @@ final class SMPCoordinatorTests: XCTestCase {
           XCTAssertNil(
             coordinator.maximumWorkIntervalFrequencyDemand(
               cluster: 7, at: 150,
-              resident: { thread in fixture.residentIfAny(of: thread) }
+              resident: SMPFixtureResidency(fixture: fixture)
             ) { visit in
               visit(first)
               visit(second)

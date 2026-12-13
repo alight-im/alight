@@ -16,13 +16,13 @@ private func backingKeys() -> ProcessKeySet {
     ia: key(11), ib: key(21), da: key(31), db: key(41), ga: key(51))
 }
 
-private func backingLaunch() -> ProcessLaunchContract {
+private func backingLaunch(entitlements: UInt64 = 0) -> ProcessLaunchContract {
   ProcessLaunchContract(
     isa: .aarch64,
     identity: TarwinTaskCore.ProcessIdentity(
       application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false,
       isMain: true),
-    entitlements: 0, entitlementCeiling: .max, keys: backingKeys(),
+    entitlements: entitlements, entitlementCeiling: .max, keys: backingKeys(),
     memoryTagging: .disabled,
     machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: ProcessShadowStackConfiguration(
@@ -116,7 +116,7 @@ private final class BackingCopyPrimitive: UserCopyPrimitive {
 /// never-reused koids they issue are the identities carried by the job table,
 /// the lifecycle and the association store — the production ordering in
 /// which the execution owner records object identity rather than choosing it.
-private final class BackingStoreFixture {
+final class BackingStoreFixture {
   let sourceStorage = UnsafeMutablePointer<KoidSource>.allocate(capacity: 1)
   let objects = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 4)
   var initializedObjects = 0
@@ -166,6 +166,7 @@ private final class BackingStoreFixture {
   /// minted object identities, so job-object information resolution exercises
   /// the real indexed job-table edge.
   func withStore<T>(
+    entitlements: UInt64 = 0,
     _ body: (
       UnsafeMutablePointer<ProcessExecutionLifecycle>,
       UnsafeMutablePointer<ProcessExecutionLifecycle>,
@@ -184,7 +185,7 @@ private final class BackingStoreFixture {
               else { throw BackingStoreTestFailure.construction }
               guard var lifecycle = ProcessExecutionLifecycle(
                 threadStorage: threadBuffer,
-                launch: backingLaunch(),
+                launch: backingLaunch(entitlements: entitlements),
                 job: objects[0].koid,
                 processObjectKoid: processKoid,
                 jobs: jobs,
@@ -196,7 +197,7 @@ private final class BackingStoreFixture {
                 mainThreadRuntime: backingRuntime(id: threadKoid)),
                 var secondLifecycle = ProcessExecutionLifecycle(
                   threadStorage: secondThreadBuffer,
-                  launch: backingLaunch(),
+                  launch: backingLaunch(entitlements: entitlements),
                   job: objects[0].koid,
                   processObjectKoid: secondProcessKoid,
                   jobs: jobs,

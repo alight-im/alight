@@ -54,6 +54,37 @@ private func tempHome(_ name: String) -> URL {
   try FileManager.default.removeItem(at: home)
 }
 
+@Test func testSavingACredentialClearsRotationBackoff() throws {
+  let home = tempHome("config-refresh-backoff")
+  let file = home.appendingPathComponent("config.json")
+  try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+  try Data(
+    #"{"server":"http://server","token":"cairn_cli_old","tokenRefreshNotBefore":9999999999,"future":true}"#.utf8)
+    .write(to: file)
+
+  try ClientConfig(server: "http://server", token: "cairn_cli_new").save(homeDirectory: home)
+  let object = try #require(
+    JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+  #expect(object["tokenRefreshNotBefore"] == nil)
+  #expect(object["future"] as? Bool == true)
+  try FileManager.default.removeItem(at: home)
+}
+
+@Test func testSavingTheSameCredentialKeepsRotationBackoff() throws {
+  let home = tempHome("config-refresh-backoff-same")
+  let file = home.appendingPathComponent("config.json")
+  try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+  try Data(
+    #"{"server":"http://server","token":"cairn_cli_same","tokenRefreshNotBefore":123,"future":true}"#.utf8)
+    .write(to: file)
+
+  try ClientConfig(server: "http://server", token: "cairn_cli_same").save(homeDirectory: home)
+  let object = try #require(
+    JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+  #expect((object["tokenRefreshNotBefore"] as? NSNumber)?.doubleValue == 123)
+  try FileManager.default.removeItem(at: home)
+}
+
 @Test func testSavingAnUnchangedConfigDoesNotReplaceTheFile() throws {
   let home = tempHome("config-idempotent")
   let config = ClientConfig(server: "http://server", token: "same")

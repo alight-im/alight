@@ -300,7 +300,10 @@
       attributes.gid = raw.st_gid
       attributes.flags = raw.st_flags
       attributes.size = UInt64(raw.st_size)
-      attributes.allocSize = UInt64(raw.st_size)
+      // `st_blocks` counts 512-byte units. Logical size is not allocated
+      // size: reporting it as such makes sparse and dataless files look
+      // fully materialized to copying and preallocating clients.
+      attributes.allocSize = UInt64(max(0, Int64(raw.st_blocks))) * 512
       attributes.fileID = itemIdentifier(inode)
       attributes.parentID = inode == Backing.rootInode ? .parentOfRoot : itemIdentifier(parent)
       attributes.accessTime = raw.st_atimespec
@@ -321,6 +324,7 @@
         // Each listing is read whole and in name order, so an entry's index
         // is a stable cookie within one verifier.
         var rows: [(name: String, inode: UInt64, type: FSItem.ItemType)] = []
+        var identities: [DirectoryEntryIdentity] = []
         if wanted == nil {
           rows.append((".", inode, .directory))
           rows.append(("..", try await backing.parentInode(ofInode: inode), .directory))
@@ -340,10 +344,19 @@
             type = Self.itemType(mode: Self.fileType(of: full), at: full)
           }
           rows.append((entry.name, entry.inode, type))
+          identities.append(DirectoryEntryIdentity(name: entry.name, inode: entry.inode))
         }
-        let start = Int(cookie.rawValue)
-        guard start <= rows.count else {
-          throw fileSystemError(EINVAL, "stale folder listing")
+        let currentVerifier = FSDirectoryVerifier(rawValue: directoryEntriesVersion(identities))
+        // The invalid-cookie code is an errno-valued code in this operation's
+        // contract: the error travels to the kernel in the POSIX domain even
+        // though its number is FSKit's.
+        let invalidDirectoryCookie = Int32(FSError.Code.invalidDirectoryCookie.rawValue)
+        let continuing = cookie.rawValue != FSDirectoryCookieInitial.rawValue
+        if continuing && verifier.rawValue != currentVerifier.rawValue {
+          throw fileSystemError(invalidDirectoryCookie, "the folder changed while it was being read")
+        }
+        guard let start = Int(exactly: cookie.rawValue), start <= rows.count else {
+          throw fileSystemError(invalidDirectoryCookie, "stale folder listing")
         }
         for index in start ..< rows.count {
           let row = rows[index]
@@ -360,7 +373,7 @@
             nextCookie: FSDirectoryCookie(rawValue: UInt64(index + 1)), attributes: attributes)
           if !packed { break }
         }
-        return FSDirectoryVerifier(rawValue: 1)
+        return currentVerifier
       }
     }
 
