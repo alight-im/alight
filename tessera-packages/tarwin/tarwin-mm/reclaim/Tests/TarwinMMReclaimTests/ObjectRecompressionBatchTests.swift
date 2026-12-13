@@ -280,25 +280,49 @@ import Testing
                     primaryPointer.pointee.ageCompressedBlocks()
                     secondaryPointer.pointee.ageCompressedBlocks()
                   }
+                  // Both blocks are now in the coldest class. One additional
+                  // secondary epoch makes it strictly colder, so a one-block
+                  // batch must cross the population join rather than taking
+                  // the caller's primary producer first.
+                  secondaryPointer.pointee.ageCompressedBlocks()
 
                   var workspace = ZstdWorkspace()
-                  let report = executeObjectRecompressionBatch(
+                  let firstBatch = executeObjectRecompressionBatch(
                     space: space, pool: &primaryPointer.pointee,
                     coldThreshold: machineColdnessThresholds().coldest,
-                    blocks: recompressionExecutionLimit(), scratch: scratch,
+                    blocks: 1, scratch: scratch,
                     table: &table, workspace: &workspace, compressedPools: population)
 
-                  #expect(report.attempted == 2)
-                  #expect(report.recompressed == 2)
-                  #expect(report.failed == 0)
-                  #expect(report.exhaustedCandidates)
+                  #expect(firstBatch.attempted == 1)
+                  #expect(firstBatch.recompressed == 1)
+                  #expect(firstBatch.failed == 0)
+                  #expect(!firstBatch.exhaustedCandidates)
                   guard let firstReference = space.compressedReference(first, page: 0),
                     let secondReference = space.compressedReference(second, page: 0)
                   else { Issue.record("references"); return }
                   #expect(firstReference.segmentIdentity == 1701)
                   #expect(secondReference.segmentIdentity == 1702)
-                  let firstCodec = primaryPointer.pointee.codec(firstReference)
-                  let secondCodec = secondaryPointer.pointee.codec(secondReference)
+                  let firstCodecAfterOne = primaryPointer.pointee.codec(firstReference)
+                  let secondCodecAfterOne = secondaryPointer.pointee.codec(secondReference)
+                  #expect(firstCodecAfterOne == .lz4Reclaim)
+                  #expect(secondCodecAfterOne == .zstdLevel1Background)
+
+                  let secondBatch = executeObjectRecompressionBatch(
+                    space: space, pool: &primaryPointer.pointee,
+                    coldThreshold: machineColdnessThresholds().coldest,
+                    blocks: recompressionExecutionLimit(), scratch: scratch,
+                    table: &table, workspace: &workspace, compressedPools: population)
+                  #expect(secondBatch.attempted == 1)
+                  #expect(secondBatch.recompressed == 1)
+                  #expect(secondBatch.failed == 0)
+                  #expect(secondBatch.exhaustedCandidates)
+                  guard let firstFinalReference = space.compressedReference(first, page: 0),
+                    let secondFinalReference = space.compressedReference(second, page: 0)
+                  else { Issue.record("final references"); return }
+                  #expect(firstFinalReference.segmentIdentity == 1701)
+                  #expect(secondFinalReference.segmentIdentity == 1702)
+                  let firstCodec = primaryPointer.pointee.codec(firstFinalReference)
+                  let secondCodec = secondaryPointer.pointee.codec(secondFinalReference)
                   #expect(firstCodec == .zstdLevel1Background)
                   #expect(secondCodec == .zstdLevel1Background)
 

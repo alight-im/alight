@@ -146,7 +146,8 @@ public struct VGicv3ITSCommandQueue {
   >(
     its: inout VGicv3ITS, memory: inout Memory,
     lpiConfiguration: inout Configuration, retry: Bool = false,
-    invalidateDirect: (Int, UInt32, VGicv3LpiConfigurationByte) -> Bool
+    invalidateDirect: (Int, UInt32, VGicv3LpiConfigurationByte) -> Bool,
+    reconcile: (inout VGicv3ITS, VGicItsReconcileScope) -> Void
   ) {
     guard enabled, let queue = commandQueue() else { return }
     if stalled && !retry { return }
@@ -165,8 +166,21 @@ public struct VGicv3ITSCommandQueue {
         command: command, lpiConfiguration: &lpiConfiguration,
         invalidateDirect: invalidateDirect)
       else {
+        // MAPD is the one command whose failure can still mutate routing:
+        // replacement invalidates the device's old translation table before
+        // the replacement allocation that may fail. Reconciling the device
+        // scope here converges the physical mirror with that architectural
+        // invalidation; for every other shape-invalid or refused command the
+        // scope is a no-op because reconciliation is idempotent convergence
+        // rather than an event count.
+        if command[0] & 0xff == 0x08, let scope = VGicv3ITS.reconcileScope(of: command) {
+          reconcile(&its, scope)
+        }
         markStalled()
         return
+      }
+      if let scope = VGicv3ITS.reconcileScope(of: command) {
+        reconcile(&its, scope)
       }
       reader = reader + 1 == queue.entries ? 0 : reader + 1
       commandReader = UInt64(reader * 32)
@@ -184,13 +198,22 @@ public struct VGicv3ITSCommandQueue {
   /// that publishes its physical-table encoding as needed and completes the
   /// appropriate physical invalidation, or fails the command rather than
   /// letting hardware retain stale configuration.
+  /// `reconcile` is invoked on the machine's serialized lane immediately
+  /// after each executed command that changed interrupt routing, with the
+  /// exact scope that changed; the default means the machine has no direct
+  /// injection to keep coherent. Because the closure runs between the
+  /// virtual commit and the next command, it is the earliest point at which
+  /// physical mirroring can converge — a composition that defers it past
+  /// the queue write leaves hardware injecting translations the guest has
+  /// already destroyed for the whole delay.
   public mutating func writeRegister<
     Memory: VGicv3ITSCommandMemory, Configuration: VGicv3LpiConfigurationEnvironment
   >(
     offset: UInt64, width: Int, value: UInt64,
     its: inout VGicv3ITS, memory: inout Memory,
     lpiConfiguration: inout Configuration,
-    invalidateDirect: (Int, UInt32, VGicv3LpiConfigurationByte) -> Bool = { _, _, _ in true }
+    invalidateDirect: (Int, UInt32, VGicv3LpiConfigurationByte) -> Bool = { _, _, _ in true },
+    reconcile: (inout VGicv3ITS, VGicItsReconcileScope) -> Void = { _, _ in }
   ) -> Bool {
     if offset == Self.controlOffset, width == 4 {
       let enable = value & Self.controlEnabled != 0
@@ -200,7 +223,7 @@ public struct VGicv3ITSCommandQueue {
         if !wasEnabled {
           processCommands(
             its: &its, memory: &memory, lpiConfiguration: &lpiConfiguration,
-            invalidateDirect: invalidateDirect)
+            invalidateDirect: invalidateDirect, reconcile: reconcile)
         }
       } else {
         control &= ~Self.controlEnabled
@@ -235,7 +258,7 @@ public struct VGicv3ITSCommandQueue {
         commandWriter = value & Self.offsetMask
         processCommands(
           its: &its, memory: &memory, lpiConfiguration: &lpiConfiguration, retry: retry,
-          invalidateDirect: invalidateDirect)
+          invalidateDirect: invalidateDirect, reconcile: reconcile)
       }
       return true
     }

@@ -62,6 +62,27 @@ public struct VGicItsTranslation: Equatable {
   }
 }
 
+
+/// The routing scope one successfully executed virtual ITS command changed.
+/// Cache-synchronization commands (INV/INVALL), edge-triggering commands
+/// (CLEAR/INT) and SYNC never produce a scope: none of them changes which
+/// vCPU or vLPI a device/event routes to. Direct-injection reconciliation
+/// is keyed on this evidence because mirroring individual commands would
+/// duplicate work the idempotent reconciliation already covers.
+public enum VGicItsReconcileScope: Equatable {
+  /// MAPTI/MAPI installed or rewrote one translation, MOVI retargeted it,
+  /// or DISCARD removed it.
+  case key(device: UInt32, event: UInt32)
+  /// MAPD installed, replaced or removed a device's translation table,
+  /// invalidating every event translation the device previously had.
+  case device(UInt32)
+  /// MAPC mapped, retargeted or unmapped a collection. Every translation
+  /// naming it gained or lost its redistributor target with the operation.
+  case collection(UInt32)
+  /// MOVALL moved every translation targeting the source processor.
+  case retargeted(from: Int, to: Int)
+}
+
 /// One virtual ITS. Device tables are sized in powers of two, as ITT memory
 /// is, and allocations are naturally aligned in the translation pool. Every
 /// mutation first validates the complete input; command failure cannot remove
@@ -882,7 +903,29 @@ public struct VGicv3ITS {
     }
   }
 
+
+  /// The routing scope a successfully executed command changed, purely from
+  /// its wire operands. This classification is valid only after execution
+  /// success: a command the executor refused changed nothing regardless of
+  /// what its operands claim, and a shape-invalid command never executes.
+  /// Operand validity evidence deliberately stays in the executor rather
+  /// than being duplicated here.
+  public static func reconcileScope(of command: ItsCommand) -> VGicItsReconcileScope? {
+    let device = UInt32(command[0] >> 32)
+    let event = UInt32(command[1] & 0xffff_ffff)
+    switch command[0] & 0xff {
+    case 0x08: return .device(device)
+    case 0x09: return .collection(UInt32(command[2] & 0xffff))
+    case 0x0a, 0x0b, 0x01, 0x0f: return .key(device: device, event: event)
+    case 0x0e:
+      return .retargeted(
+        from: Int((command[2] >> 16) & 0xffff), to: Int((command[3] >> 16) & 0xffff))
+    default: return nil
+    }
+  }
+
   /// Numerically highest priority (lowest value) among this CPU's active
+
   /// LPIs, or 0xff when none exists. The fixed translation-pool bound keeps
   /// the scan independent of guest history.
   public func activePriority(cpu: Int) -> UInt8 {

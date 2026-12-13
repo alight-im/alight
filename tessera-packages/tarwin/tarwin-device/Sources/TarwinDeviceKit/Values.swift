@@ -15,12 +15,14 @@ public enum PropertyValue: Equatable, Sendable {
   indirect case dictionary([String: PropertyValue])
 
   /// Numeric view used by range and mask matching. Only the numeric scalar
-  /// kinds convert; a bool, string, bytes or compound value never does.
+  /// kinds convert; a bool, string, bytes or compound value never does. A
+  /// nonnegative floating-point value converts by truncation when it is
+  /// below 2^64; negative, non-finite and larger values have no numeric view.
   public var numeric: UInt64? {
     switch self {
     case .i64(let v): return v >= 0 ? UInt64(v) : nil
     case .u64(let v): return v
-    case .f64(let v): return v >= 0 && v <= Double(UInt64.max) ? UInt64(v) : nil
+    case .f64(let v): return v >= 0 && v < 0x1p64 ? UInt64(v) : nil
     default: return nil
     }
   }
