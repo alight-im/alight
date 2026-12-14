@@ -166,8 +166,7 @@ func runMachineCacheBench(_ arguments: ArraySlice<String>) async throws {
   for mount in 0 ..< options.mounts {
     let id = String(format: "%016x", mount + 1)
     // As long as the macOS App Group home's backing folders are.
-    let root =
-      "/Users/agent/Library/Group Containers/F3U5976KWH.com.sundaycloud.cairn/Library/Application Support/Cairn/workspaces/\(id).files"
+    let root = options.root.appendingPathComponent("Library/Group Containers/F3U5976KWH.com.sundaycloud.cairn/Library/Application Support/Cairn/workspaces/\(id).files").path
     let absolute = Dictionary(uniqueKeysWithValues: rows.values.map { row in
       var row = row
       row.path = root + "/" + row.path
@@ -211,6 +210,20 @@ func runMachineCacheBench(_ arguments: ArraySlice<String>) async throws {
   print("""
   {"case":"shared-store","mounts":\(options.mounts),"blobs":\(options.sharedBlobs),"blobBytes":\(options.blobBytes),"bytesOnDisk":\(storeBytes),"bytesIfPerMount":\(storeBytes * UInt64(options.mounts)),"downloads":\(downloads),"readMs":\(readMs),"ledgerBytes":\(shared.index.bytes())}
   """)
+
+  // FSKit's uncached read callback opens a locked reader for each page.
+  for size in [1 << 20, 48 << 20] {
+    let id = await server.put(Data(repeating: 42, count: size))
+    _ = try await shared.get(api: server, id: id)
+    let start = clock.now
+    var bytes = 0
+    for offset in stride(from: 0, to: size, by: 4096) {
+      let reader = try await shared.openForReading(api: server, id: id)
+      defer { reader.close() }
+      bytes += try reader.read(at: UInt64(offset), length: 4096).count
+    }
+    print("page reads \(bytes) bytes in \(milliseconds(start.duration(to: clock.now))) ms")
+  }
 
   // -- build output of idle workspaces --------------------------------------------------
   do {

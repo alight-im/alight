@@ -85,6 +85,31 @@ private actor MemoryBlobApi: WorkspaceApi {
 }
 
 struct ReadThroughTests {
+  @Test func pageReadsRevalidateReplacedAndRewrittenBlobs() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer {
+      do { try FileManager.default.removeItem(at: root) }
+      catch { Issue.record("cleanup: \(error)") }
+    }
+    let cache = BlobCache(directory: root)
+    let api = MemoryBlobApi()
+    let bytes = Data(repeating: 42, count: (1 << 20) + 13)
+    let id = await api.put(bytes)
+    let path = cache.path(of: id)
+    func lastPage() async throws -> Data {
+      let reader = try await cache.openForReading(api: api, id: id)
+      defer { reader.close() }
+      return try reader.read(at: 1 << 20, length: 4096)
+    }
+    for _ in 0..<4 { #expect(try await lastPage() == bytes.suffix(13)) }
+    #expect(await api.singleRequests == 1)
+    for options: Data.WritingOptions in [[], .atomic] {
+      try Data(repeating: 7, count: bytes.count).write(to: path, options: options)
+      #expect(try await lastPage() == bytes.suffix(13))
+    }
+    #expect(await api.singleRequests == 3)
+  }
+
   @Test func testPlaceholderReadsFromTheStoreAndStaysAPlaceholder() async throws {
     let scratch = FileManager.default.temporaryDirectory
       .appendingPathComponent("cairn-read-through-\(UUID().uuidString)", isDirectory: true)

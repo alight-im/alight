@@ -116,6 +116,35 @@ public actor BlobCache {
   /// Every id in one pack points at the pack's shared flight, so overlapping
   /// prefetches join it rather than packing the same immutable bytes again.
   private var inFlight: [String: BlobFlight] = [:]
+  // FSKit can ask for one page at a time without an open/close pair. Cache
+  // verification of the locked descriptor, never its bytes or an open handle.
+  // Direct mapping bounds memory independently of the size of the repository.
+  private struct VerifiedFile: Equatable {
+    let id: String
+    let device: UInt64
+    let inode: UInt64
+    let size: Int64
+    let changed: Int64
+    let nanos: Int64
+
+    init?(_ descriptor: Int32, id: String) {
+      var info = stat()
+      guard fstat(descriptor, &info) == 0, info.st_nlink > 0,
+            info.st_mode & S_IFMT == S_IFREG else { return nil }
+      self.id = id
+      device = UInt64(truncatingIfNeeded: info.st_dev)
+      inode = UInt64(info.st_ino)
+      size = Int64(info.st_size)
+      #if canImport(Darwin)
+        let change = info.st_ctimespec
+      #else
+        let change = info.st_ctim
+      #endif
+      changed = Int64(change.tv_sec)
+      nanos = Int64(change.tv_nsec)
+    }
+  }
+  private var verified: [Int: VerifiedFile] = [:]
   /// Bytes of pack answers in flight across every workspace this cache
   /// serves. The cache is shared daemon-wide, so this bound is machine-wide
   /// there rather than multiplied by however many folders hydrate at once;
@@ -455,28 +484,49 @@ public actor BlobCache {
   /// returned reader is closed, so no trim removes it meanwhile —
   /// downloading it first when it is not in the store.
   public func openForReading(api: any WorkspaceApi, id: String) async throws -> OpenBlob {
-    // A trim can remove the file between the download and the open; one
-    // more download settles it, since the trim cannot remove it once the
-    // lock is held.
+    guard isBlobId(id) else { throw ClientError("invalid blob id") }
+    let file = path(of: id)
+    if let reader = try openVerified(file, id: id) { return reader }
+    // Missing or damaged. Use the same single-flight repair as a whole
+    // file read, and tolerate eviction immediately after installation.
     for _ in 0 ..< 2 {
-      let file = try await file(api: api, id: id)
-      let descriptor = open(file.path(percentEncoded: false), O_RDONLY)
-      if descriptor < 0 {
-        if errno == ENOENT { continue }
-        throw posixFailure("open", path: file)
-      }
-      if flock(descriptor, LOCK_SH) != 0 {
-        let failure = posixFailure("lock", path: file)
-        close(descriptor)
-        throw failure
-      }
-      // Locked, but a trim that won the race may have unlinked it first.
-      if FileManager.default.fileExists(atPath: file.path(percentEncoded: false)) {
-        return OpenBlob(id: id, descriptor: descriptor)
-      }
-      close(descriptor)
+      _ = try await get(api: api, id: id)
+      if let reader = try openVerified(file, id: id) { return reader }
     }
     throw ClientError("blob \(id) was removed from the cache while it was being opened")
+  }
+
+  private func openVerified(_ file: URL, id: String) throws -> OpenBlob? {
+    let fd = open(file.path(percentEncoded: false), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else {
+      if errno == ENOENT { return nil }
+      throw posixFailure("open", path: file)
+    }
+    var transferred = false
+    defer { if !transferred { close(fd) } }
+    guard flock(fd, LOCK_SH) == 0 else { throw posixFailure("lock", path: file) }
+    Self.noteUse(file, index: index)
+    guard let stamp = VerifiedFile(fd, id: id) else { return nil }
+    let slot = id.hashValue & 4095
+    if verified[slot] != stamp {
+      let hash = BLAKE3()
+      var buffer = [UInt8](repeating: 0, count: min(256 << 10, Int(stamp.size)))
+      var offset: UInt64 = 0
+      while offset < UInt64(stamp.size) {
+        try Task.checkCancellation()
+        let count = try buffer.withUnsafeMutableBytes { raw in
+          let n = try preadFully(fd, into: raw, at: offset, describing: id)
+          hash.update(bytes: UnsafeRawBufferPointer(rebasing: raw[..<n]))
+          return n
+        }
+        guard count > 0 else { return nil }
+        offset += UInt64(count)
+      }
+      guard VerifiedFile(fd, id: id) == stamp, hexString(hash.finalizeData()) == id else { return nil }
+      verified[slot] = stamp
+    }
+    transferred = true
+    return OpenBlob(id: id, descriptor: fd)
   }
 
   /// Keeps bytes made here (a link's target) under their id, so an upload
