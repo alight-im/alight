@@ -2188,6 +2188,28 @@ func testParallelHashingKeepsEveryAdditionExact() async throws {
 
 
 
+#if os(macOS)
+@Test
+func testWatchedWorkspaceThroughSymlinkSeesPhysicalWrites() async throws {
+  let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let real = scratch.appendingPathComponent("real")
+  let alias = scratch.appendingPathComponent("alias")
+  try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: real)
+  let watch = try #require(WorkspaceDirectoryWatch(rootPath: alias.path(percentEncoded: false)))
+  try await watch.install()
+  for index in 0..<12 {
+    let name = "edit-\(index)"
+    try Data("changed".utf8).write(to: real.appendingPathComponent(name))
+    let events = await watch.drain()
+    try #require(!events.failed)
+    #expect(events.paths.contains(name) || events.scanEverything || events.overflowed)
+    await watch.clearScanned(scanGeneration: events.generation)
+  }
+}
+#endif
+
 @Test
 func testWatchedStatusDetectsExternalWriteCreateAndDelete() async throws {
   let scratch = FileManager.default.temporaryDirectory

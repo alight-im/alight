@@ -5,6 +5,13 @@ import Testing
 /// The `cli.rs` parse tests, ported one to one.
 @Suite("cli")
 struct CliTests {
+  @Test func syncRequiresAnUnambiguousPreference() throws {
+    let sync = try spec("sync")
+    #expect(try run(sync, ["--theirs"]).has("theirs"))
+    #expect(try run(sync, ["--theirs", "--json"]).has("json"))
+    #expect(throws: UsageError.self) { try Cli.parse(sync, ["--abort", "--theirs"]) }
+  }
+
   private func diffSpec() throws -> Cli.Spec {
     try #require(Cli.find("diff"))
   }

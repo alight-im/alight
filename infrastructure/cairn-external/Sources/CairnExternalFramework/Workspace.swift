@@ -306,6 +306,10 @@ public struct Conflict: Codable, Sendable, Equatable {
   /// Whether the sides were written beside the file as `path~ours` and
   /// `path~theirs`, because markers cannot show this conflict.
   public var sides: Bool?
+  /// Main's file type at sync time, so checkout can use cached bytes offline.
+  public var incomingLink: Bool?
+  /// Whether main's regular file is executable.
+  public var incomingExecutable: Bool?
 
   public init(
     kind: ConflictKind, base: String? = nil, ours: String? = nil, theirs: String? = nil,
@@ -2115,7 +2119,7 @@ public actor Workspace {
       guard let watch = await watchForScan(st) else {
         return try await scanFilesystem(st, only: only)
       }
-      let invalidation = await watch.drain()
+      let invalidation = await watch.drain(synchronize: scanObservation?.base == st.base)
       if invalidation.failed {
         directoryWatchFailed = true
         directoryWatch = nil
@@ -2171,7 +2175,7 @@ public actor Workspace {
       // Pull events emitted while the scan ran. They carry generations after
       // `scanGeneration`, so clearing below cannot mistake them for scanned
       // state; a queue overflow among them likewise survives for the next scan.
-      let afterScan = await watch.drain()
+      let afterScan = await watch.drain(synchronize: false)
       if afterScan.failed {
         directoryWatchFailed = true
         directoryWatch = nil
@@ -4075,15 +4079,28 @@ public actor Workspace {
   // -- sync --------------------------------------------------------------------------
 
   /// Rebases the workspace onto main.
-  public func sync() async throws -> JSONValue {
+  /// With takeTheirs, take main's whole file or deletion for unresolved
+  /// and newly conflicting paths. Clean merges and unrelated edits survive.
+  /// Progress reports phase changes and bounded batches of incoming files.
+  public func sync(
+    takeTheirs: Bool = false, progress: (@Sendable (String) async -> Void)? = nil
+  ) async throws -> JSONValue {
     try await acquireOperation()
     defer { releaseOperation() }
+    await progress?("checking pending operations")
     try SyncJournal.recover(state: state(), store: store)
     // A sync's conflict handling depends on whether the workspace is bound
     // to the request its push already wrote. Settle that write before the
     // rebase rewrites base and working-tree state.
     try await recoverInterruptedPush()
-    try await refuseUnresolved("sync")
+    var resolved: [String] = []
+    if takeTheirs {
+      if !(try await settleConflicts()).isEmpty {
+        resolved = try await takeSideLocked(only: [], theirs: true, remember: false)
+      }
+    } else {
+      try await refuseUnresolved("sync")
+    }
     let st = state()
     let main = try await api.main(repo: st.repo)
     guard main >= st.base else {
@@ -4117,12 +4134,15 @@ public actor Workspace {
         "from": .number(Double(st.base)),
         "to": .number(Double(main)),
         "updated": .number(Double(0)),
+        "resolved": .array(resolved.map(JSONValue.string)),
         "conflicts": .array([]),
       ])
     }
+    await progress?("scanning local edits at \(st.base)")
     let (local, _) = try await self.changes(st)
     let editBase =
       (landedAs.flatMap { $0 > st.base && $0 <= main ? $0 : nil }) ?? st.base
+    await progress?("reading main from \(st.base) to \(main)")
     let upstreamItems = try await changeRows(
       api: api, repo: st.repo, from: st.base, to: main, path: st.prefix)
     let upstream: JSONValue = .object(["items": .array(upstreamItems)])
@@ -4156,7 +4176,8 @@ public actor Workspace {
     do {
       result = try await applySync(
         st, main: main, editBase: editBase, closed: closed, local: local,
-        upstream: upstream, hydrate: hydrateSet, journal: &journal)
+        upstream: upstream, hydrate: hydrateSet, journal: &journal,
+        takeTheirs: takeTheirs, resolved: resolved, progress: progress)
     } catch {
       noteFailure("apply workspace sync", error)
       do {
@@ -4180,8 +4201,10 @@ public actor Workspace {
 
   private func applySync(
     _ st: WorkspaceState, main: UInt64, editBase: UInt64, closed: Bool, local: [String: Change],
-    upstream: JSONValue, hydrate: Set<String>, journal: inout SyncJournal
+    upstream: JSONValue, hydrate: Set<String>, journal: inout SyncJournal,
+    takeTheirs: Bool, resolved: [String], progress: (@Sendable (String) async -> Void)?
   ) async throws -> JSONValue {
+    var resolved = resolved
     var conflicts: [String: Conflict] = [:]
     // For each conflict, the blobs its markers show (main's first, ours
     // last) and whether a link is involved, for writing it out once the
@@ -4195,7 +4218,10 @@ public actor Workspace {
     // Paths whose local side, kept for `merge --abort`, is a link.
     var restoreLinks = Set<String>()
     let upstreamItems = upstream["items"]?.array ?? []
-    for change in upstreamItems {
+    for (index, change) in upstreamItems.enumerated() {
+      if index.isMultiple(of: 512) {
+        await progress?("applying \(index)/\(upstreamItems.count) incoming paths at \(main)")
+      }
       try Task.checkCancellation()
       guard let path = change["path"]?.string, !path.isEmpty else {
         throw ClientError("sync update for \(st.repo) at \(main) is missing a file path")
@@ -4204,7 +4230,7 @@ public actor Workspace {
       if !view.covers(path) { continue }
       updated += 1
       let mine = local[path]
-      if editBase != st.base {
+      if mine != nil, editBase != st.base {
         let landed = try await view.entry(api: api, at: editBase, path: path)
           .flatMap { $0.isDirectory ? nil : $0.id }
         let same: Bool
@@ -4246,13 +4272,18 @@ public actor Workspace {
           try FileStat.lookup(diskPath(st.filesRootURL, path))?.isSymbolicLink == true
       }
       switch (mine, after) {
-      case (.none, .some):
+      case (.none, .some(let incomingID)):
         let materialize = st.full || (st.projection == .folder && hydrate.contains(path))
         if materialize && !linkOnTheWay(st.filesRootURL, path) {
           try journal.createDirectory(parent(path))
         }
+        let incoming = change["size"]?.unsignedInteger.map { size in
+          ViewEntry(
+            name: String(path.split(separator: "/").last ?? ""), kind: change["link"]?.boolean == true ? "link" : "file",
+            id: incomingID, executable: change["executable"]?.boolean ?? false, size: size)
+        }
         try await place(
-          st, path: path, at: main, placed: &placed, materialize: materialize) { path in
+          st, path: path, at: main, placed: &placed, materialize: materialize, incoming: incoming) { path in
           try journal.recordFile(path)
         }
       case (.none, .none):
@@ -4279,6 +4310,8 @@ public actor Workspace {
           .flatMap { $0.isDirectory ? nil : $0.id }
         conflicts[path] = Conflict(
           kind: .deletedByUs, base: base, ours: nil, theirs: theirs)
+        conflicts[path]?.incomingLink = change["link"]?.boolean ?? false
+        conflicts[path]?.incomingExecutable = change["executable"]?.boolean ?? false
         shown[path] = (theirs, nil, change["link"]?.boolean == true)
         if let base {
           moveQuestions.append(
@@ -4288,11 +4321,13 @@ public actor Workspace {
         let ourBlob = ours.blob ?? ""
         let full = diskPath(st.filesRootURL, path)
         let ourSide = try await localSide(full)
-        _ = try await api.uploadMissing([(blobId: ourBlob, path: ourSide.upload)])
-        // Kept here too: a conflict writes this side into the files.
-        try await cache.store(ourSide.bytes)
-        restore[path] = ourBlob
-        if ourSide.isLink { restoreLinks.insert(path) }
+        // Only a merge left open for editing needs our side for abort.
+        if !takeTheirs {
+          _ = try await api.uploadMissing([(blobId: ourBlob, path: ourSide.upload)])
+          try await cache.store(ourSide.bytes)
+          restore[path] = ourBlob
+          if ourSide.isLink { restoreLinks.insert(path) }
+        }
         let baseEntry = try await view.entry(api: api, at: editBase, path: path)
           .flatMap { $0.isDirectory ? nil : $0 }
         let base = baseEntry?.id
@@ -4321,6 +4356,8 @@ public actor Workspace {
           let kind: ConflictKind = base == nil ? .bothAdded : .bothModified
           conflicts[path] = Conflict(
             kind: kind, base: base, ours: ourBlob, theirs: theirs)
+          conflicts[path]?.incomingLink = theirsIsLink
+          conflicts[path]?.incomingExecutable = change["executable"]?.boolean ?? false
           shown[path] = (theirs, ourBlob, !sameKinds || ourSide.isLink || theirsIsLink)
         }
       case (.some(.deleted), .none):
@@ -4329,18 +4366,20 @@ public actor Workspace {
         restore[path] = .some(nil)
       case (.some(let ours), .none):
         let ourBlob = ours.blob ?? ""
-        let full = diskPath(st.filesRootURL, path)
-        let ourSide = try await localSide(full)
-        _ = try await api.uploadMissing([(blobId: ourBlob, path: ourSide.upload)])
-        // Kept here too: a conflict writes this side into the files.
-        try await cache.store(ourSide.bytes)
-        restore[path] = ourBlob
-        if ourSide.isLink { restoreLinks.insert(path) }
+        // Move detection reads the local file directly. Only an interactive
+        // merge needs to keep a second copy for side files and abort.
+        if !takeTheirs {
+          let ourSide = try await localSide(diskPath(st.filesRootURL, path))
+          _ = try await api.uploadMissing([(blobId: ourBlob, path: ourSide.upload)])
+          try await cache.store(ourSide.bytes)
+          restore[path] = ourBlob
+          if ourSide.isLink { restoreLinks.insert(path) }
+        }
         let base = try await view.entry(api: api, at: editBase, path: path)
           .flatMap { $0.isDirectory ? nil : $0.id }
         conflicts[path] = Conflict(
           kind: .deletedByThem, base: base, ours: ourBlob, theirs: nil)
-        shown[path] = (nil, ourBlob, ourSide.isLink)
+        shown[path] = (nil, ourBlob, oursIsLinkOnDisk)
         if let base {
           // Main deleted what we changed: perhaps it moved the content.
           moveQuestions.append(
@@ -4348,6 +4387,7 @@ public actor Workspace {
         }
       }
     }
+    await progress?("resolving moves and conflicts at \(main)")
     // Paths deleted on one side and edited on the other: carry the edits
     // to where the content went, or point the conflict there.
     var moved: [JSONValue] = []
@@ -4382,6 +4422,16 @@ public actor Workspace {
     // resolved before on this machine is resolved the same way again.
     let labels = MergeLabels(main: "main (seq \(main))", base: "base", ours: "your change")
     for (path, conflict) in conflicts.sorted(by: { $0.key < $1.key }) {
+      if takeTheirs {
+        // Resolve after move detection but before writing markers or replaying
+        // remembered choices. The same journal covers every incoming write.
+        try journal.createDirectory(parent(path))
+        try journal.recordFile(path)
+        try await writeSide(st, path: path, conflict: conflict, theirs: true)
+        conflicts.removeValue(forKey: path)
+        resolved.append(path)
+        continue
+      }
       let sides = shown[path]
       let written = try await materializeConflict(
         st, path: path, conflict: conflict, first: sides?.first, last: sides?.last,
@@ -4429,6 +4479,7 @@ public actor Workspace {
       "from": .number(Double(st.base)),
       "to": .number(Double(main)),
       "updated": .number(Double(updated)),
+      "resolved": .array(resolved.map(JSONValue.string)),
       "conflicts": .array(listed.map { conflictEntryValue($0) }),
       "moved": .array(moved),
       "hydrate": .array(hydrate.sorted().filter { conflicts[$0] == nil }.map { .string($0) }),
@@ -4602,60 +4653,81 @@ public actor Workspace {
     defer { releaseOperation() }
     let st = state()
     let done = (st.merge?.conflicts.keys.sorted() ?? []).filter { within($0, only: only) }
-    for path in done {
+    return try await finishResolution(st, paths: done, remember: true)
+  }
+
+  private func finishResolution(_ st: WorkspaceState, paths: [String], remember: Bool) async throws -> [String] {
+    for path in paths {
       try removeSideFiles(st, path)
-      if let marked = st.merge?.conflicts[path]?.marked {
+      if remember, let marked = st.merge?.conflicts[path]?.marked {
         rememberResolution(marked: marked, resolved: diskPath(st.filesRootURL, path))
       }
     }
     try await update { state in
-      for path in done {
-        state.merge?.conflicts.removeValue(forKey: path)
-      }
-      if state.merge?.conflicts.isEmpty == true {
-        state.merge = nil
-      }
+      for path in paths { state.merge?.conflicts.removeValue(forKey: path) }
+      if state.merge?.conflicts.isEmpty == true { state.merge = nil }
     }
-    return done
+    return paths
   }
 
-  /// Makes the working file of each conflicted path at or under `only` one
-  /// side's version (removing it where that side has none), and resolves it.
+  /// Replace conflicted paths with a complete side under the workspace
+  /// operation lock. Keep the side files until the replacements succeed.
   public func takeSide(only: [String], theirs: Bool) async throws -> [String] {
+    try await acquireOperation()
+    defer { releaseOperation() }
+    return try await takeSideLocked(only: only, theirs: theirs, remember: true)
+  }
+
+  private func takeSideLocked(only: [String], theirs: Bool, remember: Bool) async throws -> [String] {
     let st = state()
-    let picked: [(String, String?)] = (st.merge?.conflicts ?? [:])
-      .filter { within($0.key, only: only) }
-      .sorted { $0.key < $1.key }
-      .map { ($0.key, theirs ? $0.value.theirs : $0.value.ours) }
-    if picked.isEmpty {
-      throw ClientError(
-        "no unresolved conflict at \(only.isEmpty ? "this workspace" : only.joined(separator: ", "))")
+    let picked = (st.merge?.conflicts ?? [:])
+      .filter { within($0.key, only: only) }.sorted { $0.key < $1.key }
+    guard !picked.isEmpty else {
+      throw ClientError("no unresolved conflict at \(only.isEmpty ? "this workspace" : only.joined(separator: ", "))")
     }
-    for (path, blob) in picked {
-      let full = diskPath(st.filesRootURL, path)
-      try removeSideFiles(st, path)
-      if let blob {
-        try await ensureDirectory(parent(path))
-        // Main's side is a link when main has one there; ours is a link
-        // when the sync kept one.
-        let isLink =
-          theirs
-          ? try await view.entry(api: api, at: st.base, path: path)?.isLink == true
-          : st.merge?.restoreLinks?.contains(path) == true
-        if isLink {
-          try writeLink(full, target: try await self.blob(blob))
-        } else {
-          try writeThrough(full, try await self.blob(blob))
-        }
-      } else if FileManager.default.fileExists(atPath: full.path(percentEncoded: false)) {
-        do {
-          try FileManager.default.removeItem(at: full)
-        } catch {
-          throw ClientError("remove \(full.path(percentEncoded: false))", underlying: error)
-        }
+    for (path, conflict) in picked {
+      try Task.checkCancellation()
+      try await writeSide(st, path: path, conflict: conflict, theirs: theirs)
+    }
+    return try await finishResolution(st, paths: picked.map(\.key), remember: remember)
+  }
+
+  private func writeSide(_ st: WorkspaceState, path: String, conflict: Conflict, theirs: Bool) async throws {
+    let full = diskPath(st.filesRootURL, path)
+    guard !linkOnTheWay(st.filesRootURL, path) else {
+      throw ClientError("cannot resolve \(path) through a symbolic link")
+    }
+    let current = try FileStat.lookup(full)
+    guard current?.isDirectory != true else { throw ClientError("cannot replace directory \(path)") }
+    guard let id = theirs ? conflict.theirs : conflict.ours else {
+      if current != nil { try FileManager.default.removeItem(at: full) }
+      return
+    }
+    let isLink: Bool
+    let executable: Bool
+    if theirs {
+      if let link = conflict.incomingLink, let mode = conflict.incomingExecutable {
+        isLink = link
+        executable = mode
+      } else {
+        let entry = try await view.entry(api: api, at: st.base, path: path)
+        isLink = entry?.isLink == true
+        executable = entry?.executable == true
       }
+    } else {
+      isLink = st.merge?.restoreLinks?.contains(path) == true
+      executable = current?.isExecutable == true
     }
-    return try await markResolved(only: picked.map(\.0))
+    let bytes = try await blob(id)
+    if try FileStat.lookup(full.deletingLastPathComponent()) == nil {
+      try await ensureDirectory(parent(path))
+    }
+    if isLink {
+      try writeLink(full, target: bytes)
+    } else {
+      try writeWhole(full, bytes, executable: executable)
+      seedFileHash(path: path, full: full, blob: id)
+    }
   }
 
   /// One side of a conflicted path: git's `:1:`, `:2:` and `:3:` stages.
@@ -4687,8 +4759,15 @@ public actor Workspace {
   /// turns a readable source back into zero bytes while it moves to main.
   private func place(
     _ st: WorkspaceState, path: String, at sequence: UInt64, placed: inout Set<String>,
-    materialize: Bool = false, beforeWrite: (String) throws -> Void = { _ in }
+    materialize: Bool = false, incoming: ViewEntry? = nil, beforeWrite: (String) throws -> Void = { _ in }
   ) async throws {
+    // A change row with complete metadata is already the new leaf entry.
+    // Only missing ancestors and incomplete rows need a directory listing.
+    func entryForPlacement(_ here: String) async throws -> ViewEntry? {
+      if here == path, let incoming { return try await withLinkTargets([incoming]).first }
+      guard let item = try await view.entry(api: api, at: sequence, path: here) else { return nil }
+      return try await withLinkTargets([item]).first
+    }
     // A folder replaced here by a link is a local change; writing under it
     // would write wherever the link points.
     if linkOnTheWay(st.filesRootURL, path) { return }
@@ -4714,11 +4793,7 @@ public actor Workspace {
       let last = index == parts.count
       if exists {
         if last {
-          guard
-            let entry = try await withLinkTargets(
-              [view.entry(api: api, at: sequence, path: path)].compactMap { $0 }
-            ).first
-          else {
+          guard let entry = try await entryForPlacement(path) else {
             throw ClientError("\(path) missing at \(sequence)")
           }
           try beforeWrite(here)
@@ -4740,11 +4815,7 @@ public actor Workspace {
       if !placed.insert(here).inserted {
         return
       }
-      guard
-        let entry = try await withLinkTargets(
-          [view.entry(api: api, at: sequence, path: here)].compactMap { $0 }
-        ).first
-      else {
+      guard let entry = try await entryForPlacement(here) else {
         throw ClientError("\(here) missing at \(sequence)")
       }
       try beforeWrite(here)

@@ -614,6 +614,7 @@ func usage() -> Never {
     snapshot-cache-scale  sixty-four distinct immutable answers against the daemon memory bound
     blob-concurrent       thirty-two readers fetching one uncached blob together
     sync-apply            apply and commit --files incoming files with the undo log enabled
+    sync-theirs           accept main for --files conflicting binary additions
     fetch-prefetch        packed cache prefetch of every file's blob
     fetch-prefetch-overlap  two overlapping prefetches share immutable pack downloads
     push-recovery         reconcile a lost creation answer past --files newer
@@ -954,6 +955,30 @@ do {
   let api = BenchApi(items: [])
   let workspace = makeWorkspace(root: root, home: home, api: api, id: "bench")
 
+  if options.cases.contains("sync-theirs") {
+    let remote = Data([0, 1]) + fileContents(index: 0, count: options.fileBytes)
+    let local = Data([0, 2]) + remote.dropFirst(2)
+    let blob = blobId(of: remote)
+    let files = (0..<options.files).map {
+      SnapshotFile(path: "asset-\($0)", blob: blob, executable: false, size: UInt64(remote.count))
+    }
+    let incoming = BenchApi(items: [], changes: files, newest: 2, blobs: [blob: remote])
+    for index in 0..<options.repeats {
+      let folder = options.root.appendingPathComponent("theirs-\(index)", isDirectory: true)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      for file in files { try local.write(to: folder.appendingPathComponent(file.path)) }
+      let workspace = makeWorkspace(root: folder, home: home, api: incoming, id: "theirs-\(index)")
+      let result = try await measure(
+        label: options.label, caseName: "sync-theirs", files: files.count,
+        fileBytes: remote.count, repeatIndex: index, changes: { $0["resolved"]?.array?.count ?? 0 }
+      ) {
+        try await workspace.sync(takeTheirs: true)
+      }
+      guard result["resolved"]?.array?.count == files.count, result["conflicts"]?.array?.isEmpty == true
+      else { throw ClientError("sync-theirs did not resolve every conflicting addition") }
+    }
+  }
+
   if options.cases.contains("sync-apply") {
     let payload = fileContents(index: 0, count: options.fileBytes)
     let blob = blobId(of: payload)
@@ -965,7 +990,7 @@ do {
     let syncApi = BenchApi(items: additions, changes: additions, newest: 2, blobs: [blob: payload])
     for repeatIndex in 0..<options.repeats {
       let syncRoot = options.root.appendingPathComponent("sync-\(repeatIndex)", isDirectory: true)
-      try FileManager.default.createDirectory(at: syncRoot, withIntermediateDirectories: false)
+      try FileManager.default.createDirectory(at: syncRoot, withIntermediateDirectories: true)
       let synced = makeWorkspace(root: syncRoot, home: home, api: syncApi, id: "apply-\(repeatIndex)")
       _ = try await measure(
         label: options.label, caseName: "sync-apply", files: options.files,

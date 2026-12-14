@@ -152,7 +152,8 @@ public enum Control {
   /// and a vanished volume is mounted again.
   /// 14: the daemon follows `config.json` (server and token) while it runs;
   /// `ping` reports its `server`, `binary` and `binaryModified`.
-  public static let `protocol`: UInt64 = 14
+  /// 15: sync accepts a whole-file preference and returns resolved paths.
+  public static let `protocol`: UInt64 = 15
 
   /// A path as one comparable string: absolute, no `\\?\`, lower case on
   /// Windows (where paths ignore case) — Rust `norm`.
@@ -429,17 +430,21 @@ public enum Control {
   }
 
   /// Calls the daemon, starting it first when none answers.
-  public static func call(_ command: String, _ body: JSONValue = .object([:])) async throws -> JSONValue {
+  /// For long syncs, report the daemon's current phase on the existing liveness probe.
+  public static func call(
+    _ command: String, _ body: JSONValue = .object([:]),
+    progress: (@Sendable (String) -> Void)? = nil
+  ) async throws -> JSONValue {
     let info = try await readyDaemon()
     do {
-      return try await tryCall(info, command, body)
+      return try await tryCall(info, command, body, progress: progress)
     } catch let error as URLError where retriesAfterDaemonDisconnect(command, error: error) {
       // A connection refused before the request arrived — or any idempotent
       // control read — can go to the fresh daemon. A lost push answer cannot:
       // the old daemon may already have committed the revision, and repeating
       // the whole command blindly was how one push became two revisions or
       // two requests.
-      return try await tryCall(try await readyDaemon(), command, body)
+      return try await tryCall(try await readyDaemon(), command, body, progress: progress)
     }
   }
 
@@ -483,7 +488,7 @@ public enum Control {
   /// verifies the process image before replacing it.
   private static func post(
     _ info: DaemonInfo, _ command: String, _ body: JSONValue,
-    watchdogAfter: TimeInterval, pingTimeout: TimeInterval
+    watchdogAfter: TimeInterval, pingTimeout: TimeInterval, progress: (@Sendable (String) -> Void)? = nil
   ) async throws -> ControlHTTPAnswer {
     enum Race {
       case answer(ControlHTTPAnswer)
@@ -527,9 +532,10 @@ public enum Control {
               return .stopped
             }
             do {
-              _ = try await tryCall(
-                info, "ping", .object([:]), watchdogAfter: watchdogAfter,
+              let ping = try await tryCall(
+                info, "ping", .object(["operation": body["operation"] ?? .null]), watchdogAfter: watchdogAfter,
                 pingTimeout: pingTimeout)
+              if let phase = ping["progress"]?.string { progress?(phase) }
             } catch {
               return .wedged
             }
@@ -563,10 +569,11 @@ public enum Control {
   /// same liveness behavior.
   static func tryCall(
     _ info: DaemonInfo, _ command: String, _ body: JSONValue,
-    watchdogAfter: TimeInterval = 10, pingTimeout: TimeInterval = 5
+    watchdogAfter: TimeInterval = 10, pingTimeout: TimeInterval = 5,
+    progress: (@Sendable (String) -> Void)? = nil
   ) async throws -> JSONValue {
     let answer = try await post(
-      info, command, body, watchdogAfter: watchdogAfter, pingTimeout: pingTimeout)
+      info, command, body, watchdogAfter: watchdogAfter, pingTimeout: pingTimeout, progress: progress)
     let value: JSONValue
     do {
       value = try JSONDecoder().decode(JSONValue.self, from: answer.data)
@@ -1290,6 +1297,11 @@ public actor Daemon {
   private let workspaceUpkeep: @Sendable (Workspace) async -> String?
   /// Set by `stop`: the daemon finishes what runs and takes nothing new.
   private var stopping = false
+  private var syncProgress: [String: String] = [:]
+
+  private func noteSync(_ operation: String, _ phase: String) {
+    syncProgress[operation] = phase
+  }
   /// Migration failures already logged for each retired-provider workspace,
   /// so one unresolved filename collision cannot turn the retry loop into
   /// the same log spam the domain cleanup backoff exists to stop.
@@ -2435,6 +2447,9 @@ public actor Daemon {
         "stopping": .bool(stopping),
       ]
       if let binary { answer["binary"] = .string(binary) }
+      if let operation = body["operation"]?.string, let phase = syncProgress[operation] {
+        answer["progress"] = .string(phase)
+      }
       if let binaryModified { answer["binaryModified"] = .number(binaryModified) }
       return .object(answer)
     case "stop":
@@ -2543,7 +2558,13 @@ public actor Daemon {
       return try await find(try here()).abortSync()
     case "sync":
       let mount = try await find(try here())
-      var result = try await mount.sync()
+      let operation = body["operation"]?.string ?? UUID().uuidString
+      syncProgress[operation] = "waiting for workspace"
+      defer { syncProgress[operation] = nil }
+      var result = try await mount.sync(takeTheirs: body["theirs"]?.boolean == true) { phase in
+        await self.noteSync(operation, phase)
+      }
+      syncProgress[operation] = "downloading changed files"
       let hydrate = result["hydrate"]?.array?.compactMap(\.string) ?? []
       try await hydrateAfterSync(mount, hydrate)
       // The command line reads them as `cairn fetch` does, which is what

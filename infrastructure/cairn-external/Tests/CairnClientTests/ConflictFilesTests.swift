@@ -25,6 +25,94 @@ struct ConflictFilesTests {
     FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent(path).path(percentEncoded: false))
   }
 
+  @Test func preferMainResolvesPendingAndNewConflictsWithoutDiscardingCleanEdits() async throws {
+    let first = ["pending": text(base), "new": text(base), "clean": text(base)]
+    var second = first
+    second["pending"] = text(mainText)
+    var third = second
+    third["new"] = text(mainText)
+    third["clean"] = text("remote\n2\n3\n")
+    let api = HistoryApi([1: first, 2: second, 3: third])
+    await api.setReportedMain(2)
+    let fixture = try makeWorkspace(api, base: 1, filled: [
+      "pending": text(mine), "new": text(mine), "clean": text("1\n2\nlocal\n"), "extra": text(mine),
+    ])
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    _ = try await fixture.workspace.sync()
+    #expect(fixture.workspace.conflicts(only: []).map(\.path) == ["pending"])
+    await api.setReportedMain(3)
+    let result = try await fixture.workspace.sync(takeTheirs: true)
+    #expect(Set(result["resolved"]?.array?.compactMap(\.string) ?? []) == ["pending", "new"])
+    for path in ["pending", "new"] {
+      #expect(try read(fixture.root.appendingPathComponent(path)) == mainText)
+    }
+    #expect(try read(fixture.root.appendingPathComponent("clean")) == "remote\n2\nlocal\n")
+    #expect(try read(fixture.root.appendingPathComponent("extra")) == mine)
+    let status = try await fixture.workspace.status()
+    #expect(status.base == 3 && status.conflicts.isEmpty)
+    #expect(Set(status.changes.map(\.path)) == ["clean", "extra"])
+  }
+
+  @Test func preferMainRestoresModesLinksAndDeletionsWithoutSideFiles() async throws {
+    let api = HistoryApi([
+      1: ["gone": text(base), "restored": text(base), "link": text(base)],
+      2: ["restored": FakeFile(bytes: Data(mainText.utf8), executable: true), "link": link("destination"),
+          "asset": FakeFile(bytes: Data([0, 7]))],
+    ])
+    let fixture = try makeWorkspace(api, base: 1, filled: [
+      "gone": text(mine), "link": text(mine), "asset": FakeFile(bytes: Data([0, 9])),
+    ])
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    _ = try await fixture.workspace.sync(takeTheirs: true)
+    let root = fixture.root
+    #expect(await api.offeredUploads.isEmpty)
+    #expect(!exists(fixture, "gone"))
+    #expect(try read(root.appendingPathComponent("restored")) == mainText)
+    #expect(try FileStat.lookup(root.appendingPathComponent("restored"))?.isExecutable == true)
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: root.appendingPathComponent("link").path) == "destination")
+    #expect(try Data(contentsOf: root.appendingPathComponent("asset")) == Data([0, 7]))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).allSatisfy { !$0.contains("~") })
+    #expect(fixture.workspace.conflicts(only: []).isEmpty)
+  }
+
+  @Test func preferMainAtCurrentBaseKeepsManualResolution() async throws {
+    let (_, fixture) = try await conflicted()
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    _ = try await fixture.workspace.sync()
+    let file = fixture.root.appendingPathComponent("a.txt")
+    try Data("chosen\n".utf8).write(to: file)
+    _ = try await fixture.workspace.sync(takeTheirs: true)
+    #expect(try read(file) == "chosen\n")
+    #expect(fixture.workspace.conflicts(only: []).isEmpty)
+  }
+
+  @Test func takingCachedMainDoesNotAskForItsDirectoryAgain() async throws {
+    let (api, fixture) = try await conflicted()
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    _ = try await fixture.workspace.sync()
+    let before = await api.treeReads
+    _ = try await fixture.workspace.takeSide(only: [], theirs: true)
+    #expect(await api.treeReads == before)
+    #expect(try read(fixture.root.appendingPathComponent("a.txt")) == mainText)
+  }
+
+  @Test func failedCheckoutPreservesBothSidesAndTheObstructingDirectory() async throws {
+    let api = HistoryApi([1: [:], 2: ["asset": FakeFile(bytes: Data([0, 1]))]])
+    let fixture = try makeWorkspace(api, base: 1, filled: ["asset": FakeFile(bytes: Data([0, 2]))])
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    _ = try await fixture.workspace.sync()
+    let file = fixture.root.appendingPathComponent("asset")
+    try FileManager.default.removeItem(at: file)
+    try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+    try Data("keep".utf8).write(to: file.appendingPathComponent("child"))
+    await #expect(throws: ClientError.self) {
+      _ = try await fixture.workspace.takeSide(only: [], theirs: true)
+    }
+    #expect(exists(fixture, "asset~ours") && exists(fixture, "asset~theirs"))
+    #expect(try read(file.appendingPathComponent("child")) == "keep")
+    #expect(fixture.workspace.conflicts(only: []).map(\.path) == ["asset"])
+  }
+
   @Test func aTextConflictHoldsTheMarkersAThreeWayMergeGives() async throws {
     let (_, fixture) = try await conflicted()
     defer { try? FileManager.default.removeItem(at: fixture.scratch) }

@@ -1,4 +1,4 @@
-//! Linux directory watches for status invalidation.
+//! Linux and macOS directory watches for status invalidation.
 //!
 //! inotify is treated as an invalidation journal, never as proof that the
 //! tree is clean: watch installation failure, a read failure, a queue
@@ -215,7 +215,7 @@ struct WorkspaceWatchInvalidation: Sendable {
 
     /// Events currently consumed. The journal itself remains in place until
     /// a successful scan calls `clearScanned`.
-    func drain() -> WorkspaceWatchInvalidation {
+    func drain(synchronize _: Bool = true) -> WorkspaceWatchInvalidation {
       if failed { return invalidation() }
       let byteCount = 256 * 1024
       let eventStride = MemoryLayout<inotify_event>.stride
@@ -353,8 +353,7 @@ struct WorkspaceWatchInvalidation: Sendable {
 
   /// The callback's event sink. FSEvents delivers on a dispatch queue rather
   /// than inside the actor, so the box is lock-protected shared state the
-  /// actor drains; a scan never trusts events still inside the delivery
-  /// pipeline because `drain` flushes the stream synchronously first.
+  /// actor drains. A marker on the same volume fences cached reads.
   private final class WorkspaceWatchEventBox: @unchecked Sendable {
     struct Event {
       var path: String
@@ -367,9 +366,22 @@ struct WorkspaceWatchInvalidation: Sendable {
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var pending: [Event] = []
+    private var marker: (path: String, ready: DispatchSemaphore)?
+
+    func expect(_ path: String) -> DispatchSemaphore {
+      let ready = DispatchSemaphore(value: 0)
+      lock.lock()
+      marker = (path, ready)
+      lock.unlock()
+      return ready
+    }
 
     func note(path: String, flags: FSEventStreamEventFlags) {
       lock.lock()
+      if let marker, marker.path == path {
+        self.marker = nil
+        marker.ready.signal()
+      }
       generation += 1
       pending.append(
         Event(
@@ -428,19 +440,30 @@ struct WorkspaceWatchInvalidation: Sendable {
     // access is actor-isolated. Stop/invalidate/release is thread-safe.
     nonisolated(unsafe) private var stream: FSEventStreamRef?
     private let box = WorkspaceWatchEventBox()
+    private let markerDirectory: String
     private var generation: UInt64 = 0
     private var dirty: [String: UInt64] = [:]
     private var overflowGeneration: UInt64?
     private var fullScanGeneration: UInt64?
     private var failed = false
 
-    /// Watches `rootPath` recursively. Symlinked directories are irrelevant
-    /// here: events report real writes wherever they happen, and the scanner
-    /// itself decides what the tree is through `lstat` as before.
+    /// FSEvents reports physical paths. Resolve the root once so opening a
+    /// workspace through an alias cannot silently discard every event.
     init?(rootPath: String) {
-      var rootPath = rootPath
-      while rootPath.count > 1 && rootPath.hasSuffix("/") { rootPath.removeLast() }
-      self.rootPath = rootPath
+      guard let physical = realpath(rootPath, nil) else { return nil }
+      defer { free(physical) }
+      self.rootPath = String(cString: physical)
+      guard let temporary = realpath(FileManager.default.temporaryDirectory.path(percentEncoded: false), nil)
+      else { return nil }
+      defer { free(temporary) }
+      markerDirectory = String(cString: temporary) + "/cairn-watch-\(UUID().uuidString)"
+      var rootInfo = stat()
+      var temporaryInfo = stat()
+      guard stat(physical, &rootInfo) == 0,
+        stat(temporary, &temporaryInfo) == 0,
+        rootInfo.st_dev == temporaryInfo.st_dev,
+        mkdir(markerDirectory, 0o700) == 0
+      else { return nil }
     }
 
     /// The retained box reference balancing `passRetained` at install time.
@@ -458,8 +481,8 @@ struct WorkspaceWatchInvalidation: Sendable {
           | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot)
       guard
         let stream = FSEventStreamCreate(
-          nil, workspaceWatchCallback, &context, [rootPath] as CFArray,
-          FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.2, flags)
+          nil, workspaceWatchCallback, &context, [rootPath, markerDirectory] as CFArray,
+          FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.01, flags)
       else {
         retained.release()
         throw ClientError("watch \(rootPath): the event stream cannot be created")
@@ -490,6 +513,7 @@ struct WorkspaceWatchInvalidation: Sendable {
         workspaceWatchQueue.sync {}
         retainedBox.release()
       }
+      _ = rmdir(markerDirectory)
     }
 
     /// Writes inside a build folder (`.build`, `DerivedData` and the other
@@ -519,14 +543,27 @@ struct WorkspaceWatchInvalidation: Sendable {
       }
     }
 
-    /// Events currently consumed. The stream is flushed synchronously first,
-    /// so a write whose syscall completed before the scan began cannot still
-    /// be sitting in the delivery pipeline when the generation is read.
-    /// The journal itself remains in place until a successful scan calls
-    /// `clearScanned`.
-    func drain() -> WorkspaceWatchInvalidation {
-      if failed { return invalidation() }
-      if let stream { FSEventStreamFlushSync(stream) }
+    /// FlushSync can finish before the service receives a recent write.
+    /// Observe a later event in this stream before reusing a cached scan.
+    /// Use a fresh name so coalescing cannot satisfy a later wait early.
+    private func synchronizeEvents() -> Bool {
+      let path = markerDirectory + "/" + UUID().uuidString
+      let ready = box.expect(path)
+      let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+      guard fd >= 0 else { return false }
+      close(fd)
+      defer { _ = unlink(path) }
+      guard ready.wait(timeout: .now() + .milliseconds(500)) == .success else { return false }
+      // Events in the same callback can follow the marker in the batch.
+      workspaceWatchQueue.sync {}
+      return true
+    }
+
+    func drain(synchronize: Bool = true) -> WorkspaceWatchInvalidation {
+      if failed || (synchronize && !synchronizeEvents()) {
+        failed = true
+        return invalidation()
+      }
       for event in box.drain() {
         if event.rootChanged {
           failed = true
@@ -537,7 +574,7 @@ struct WorkspaceWatchInvalidation: Sendable {
         if event.mustScanSubdirectories { fullScanGeneration = event.generation }
         var path = event.path
         while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
-        guard path.hasPrefix(rootPath) else { continue }
+        guard path == rootPath || path.hasPrefix(rootPath == "/" ? "/" : rootPath + "/") else { continue }
         var relative = String(path.dropFirst(rootPath.count))
         if relative.hasPrefix("/") { relative.removeFirst() }
         // A change to the watched root itself can mean anything below it;

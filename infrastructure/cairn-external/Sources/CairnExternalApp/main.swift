@@ -408,38 +408,54 @@ func run(_ raw: [String]) async throws {
     }
     return
   case "sync":
+    let json = arguments.has("json")
     if arguments.has("abort") {
       let result = try await Control.call(
         "sync",
         .object(["cwd": .string(try cwd()), "abort": .bool(true)]))
+      if json { return try printJson(result) }
       print(
         "sync aborted: back at sequence \(shown(result["to"])), \(shown(result["restored"])) files restored")
       return
     }
+    let start = ContinuousClock.now
     let result = try await Control.call(
-      "sync", .object(["cwd": .string(try cwd())]))
-    if result["from"] == result["to"] {
-      print("already at main (\(shown(result["to"])))")
-    } else {
-      print(
-        "synced from \(shown(result["from"])) to \(shown(result["to"])): \(shown(result["updated"])) files changed on main")
+      "sync", .object([
+        "cwd": .string(try cwd()), "theirs": .bool(arguments.has("theirs")), "operation": .string(UUID().uuidString),
+      ])) { phase in
+        stderr("cairn: \(phase) (\(start.duration(to: .now).components.seconds)s elapsed)\n")
+      }
+    if !json {
+      let resolved = strings(result["resolved"])
+      if !resolved.isEmpty {
+        print("accepted main for \(resolved.count) conflict(s)")
+        for path in resolved.prefix(20) { print("  \(path)") }
+        if resolved.count > 20 { print("  … and \(resolved.count - 20) more") }
+      }
+      if result["from"] == result["to"] {
+        print("already at main (\(shown(result["to"])))")
+      } else {
+        print(
+          "synced from \(shown(result["from"])) to \(shown(result["to"])): \(shown(result["updated"])) files changed on main")
+      }
     }
     let hydrateFiles = strings(result["hydrateFiles"])
     if !hydrateFiles.isEmpty {
       let alreadyHydrated = result["hydrated"]?.boolean ?? false
       let failed = alreadyHydrated ? [] : await fetch(hydrateFiles)
-      print("downloaded \(hydrateFiles.count - failed.count) new or changed files in fetched folders")
+      if !json { print("downloaded \(hydrateFiles.count - failed.count) new or changed files in fetched folders") }
       if let first = failed.first {
         stderr("cairn: \(failed.count) files failed to download, first: \(first)\n")
       }
     }
-    for move in result["moved"]?.array ?? [] {
+    if json { try printJson(result) }
+    for move in result["moved"]?.array ?? [] where !json {
       let destinations = (move["to"]?.array ?? []).compactMap(\.string)
       print(
         "moved: \(move["path"]?.string ?? "") -> \(destinations.joined(separator: ", ")) (your edits carried over)")
     }
     let conflicts = result["conflicts"]?.array ?? []
-    for conflict in conflicts {
+    for conflict in conflicts where !json {
       print(
         "CONFLICT (\(conflictLabel(conflict))): \(conflict["path"]?.string ?? ""): \(conflict["remains"]?.string ?? "")"
       )

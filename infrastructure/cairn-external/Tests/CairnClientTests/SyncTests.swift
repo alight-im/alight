@@ -27,6 +27,8 @@ actor HistoryApi: WorkspaceApi {
   var pushedBody: JSONValue?
   /// What `main` answers; nil means the latest sequence.
   var reportedMain: UInt64?
+  private(set) var treeReads: [UInt64] = []
+  private(set) var offeredUploads: [String] = []
 
   init(_ snapshots: [UInt64: [String: FakeFile]]) {
     self.snapshots = snapshots
@@ -61,6 +63,7 @@ actor HistoryApi: WorkspaceApi {
         "before": old.map { .string(blobId(of: $0.bytes)) } ?? .null,
         "after": new.map { .string(blobId(of: $0.bytes)) } ?? .null,
         "executable": .bool(new?.executable ?? false),
+        "size": new.map { .number(Double($0.bytes.count)) } ?? .null,
       ]
       if new?.link == true { fields["link"] = .bool(true) }
       return .object(fields)
@@ -97,6 +100,7 @@ actor HistoryApi: WorkspaceApi {
     }
     if path.contains("/tree?") {
       let at = UInt64(query(path, "at") ?? "") ?? latest
+      treeReads.append(at)
       let folder = query(path, "path") ?? ""
       let snapshot = snapshots[at] ?? [:]
       var names: [String: (kind: String, id: String)] = [:]
@@ -145,7 +149,10 @@ actor HistoryApi: WorkspaceApi {
     return bytes
   }
   func blobsPack(_ ids: [String]) async throws -> [Data]? { nil }
-  func uploadMissing(_ files: [(blobId: String, path: URL)]) async throws -> Int { 0 }
+  func uploadMissing(_ files: [(blobId: String, path: URL)]) async throws -> Int {
+    offeredUploads.append(contentsOf: files.map(\.blobId))
+    return 0
+  }
   func main(repo: String) async throws -> UInt64 { reportedMain ?? latest }
   func pushed() -> [JSONValue] { pushedOps }
 }
@@ -231,7 +238,8 @@ struct MoveAwareSyncTests {
   /// Main moves `Support/ToastCenter.swift` into another package (made
   /// public on the way) while the workspace edits it: the edits land in
   /// the new file and no conflict is left.
-  @Test func testEditsFollowAFileMovedIntoAnotherPackage() async throws {
+  @Test(arguments: [false, true])
+  func testEditsFollowAFileMovedIntoAnotherPackage(takeTheirs: Bool) async throws {
     let oldPath = "apps/app/Support/ToastCenter.swift"
     let newPath = "packages/ui/Sources/UI/Banners/ToastCenter.swift"
     let moved = toastBase
@@ -254,7 +262,8 @@ struct MoveAwareSyncTests {
       api, base: 1, filled: [oldPath: text(edited), "apps/app/Other.swift": text("let other = 1\n")])
     defer { try? FileManager.default.removeItem(at: fixture.scratch) }
 
-    let result = try await fixture.workspace.sync()
+    let result = try await fixture.workspace.sync(takeTheirs: takeTheirs)
+    if takeTheirs { #expect(await api.offeredUploads.isEmpty) }
     #expect((result["conflicts"]?.array ?? []).isEmpty)
     #expect(result["moved"]?.array?.first?["to"]?.array?.first?.string == newPath)
     let carried = try read(fixture.root.appendingPathComponent(newPath))

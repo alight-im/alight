@@ -229,6 +229,9 @@ public enum Cli {
     if let max = spec.max, args.positional.count > max {
       throw usageError(spec, "unexpected argument `\(args.positional[max])`")
     }
+    if spec.name == "sync", args.has("abort"), args.has("theirs") {
+      throw UsageError("sync --abort and --theirs select incompatible operations")
+    }
     return .run(args)
   }
 
@@ -488,7 +491,7 @@ public enum Cli {
         Flag(long: "name-status", help: "list changed files with M, A or D"),
       ]),
     Spec(
-      name: "sync", aliases: ["merge", "pull"], group: "Workspaces", usage: "[--abort]",
+      name: "sync", aliases: ["merge", "pull"], group: "Workspaces", usage: "[--abort | --theirs] [--json]",
       summary: "move the workspace to current main, keeping local edits",
       details: """
         Like `git pull`. A path that changed here and on main in a way that does not merge is a conflict, written into the
@@ -498,7 +501,11 @@ public enum Cli {
         `cairn push`; `cairn checkout --ours|--theirs` takes one side whole. `--abort` undoes the sync.
         """,
       min: 0, max: 0,
-      flags: [Flag(long: "abort", help: "return to how the workspace was before the sync that left conflicts")]),
+      flags: [
+        Flag(long: "abort", help: "return to how the workspace was before the sync that left conflicts"),
+        Flag(long: "theirs", help: "take main's entire file or deletion for existing and new conflicts, keeping clean merges"),
+        jsonFlag,
+      ]),
     Spec(
       name: "fetch", aliases: ["materialize"], group: "Workspaces", usage: "--all | [--] <path>...",
       summary: "download exact files or folders into the workspace",
