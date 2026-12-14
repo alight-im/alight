@@ -1474,6 +1474,25 @@ do {
       }
       let registrationAttempts = await registrations.attempts
       let mostActive = await registrations.mostActive
+      #if os(macOS)
+        let projection = FSKitProjection(store: store)
+        let backing = store.workspacesDirectory.appendingPathComponent("volume.files", isDirectory: true)
+        try FileManager.default.createDirectory(at: backing, withIntermediateDirectories: true)
+        try store.saveWorkspace(WorkspaceState(
+          id: "volume", repo: "bench", root: restoreRoots.appendingPathComponent("volume").path,
+          base: 1, files: backing.path, projection: .fskit))
+        _ = try await measure(
+          label: options.label, caseName: "fskit-resource-lookup", files: options.workspaces,
+          fileBytes: 0, repeatIndex: repeatIndex, changes: { $0 }
+        ) {
+          for _ in 0..<100 {
+            guard projection.workspace(forBackingFolder: backing)?.id == "volume" else {
+              throw ClientError("failed to find the volume owner")
+            }
+          }
+          return 100
+        }
+      #endif
       let queries = (0..<options.workspaces).map { index in
         restoreRoots.appendingPathComponent("w\(index)").path(percentEncoded: false)
       }

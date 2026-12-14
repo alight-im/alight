@@ -49,11 +49,7 @@
       }
       let folder = realPath(path.url)
       let store = LocalStore(home: ClientConfig.home())
-      guard
-        let state = store.loadWorkspaces().first(where: {
-          $0.files != nil && realPath($0.filesRootURL) == folder
-        })
-      else {
+      guard let state = FSKitProjection(store: store).workspace(forBackingFolder: path.url) else {
         throw fileSystemError(ENOENT, "no Cairn workspace keeps its files in \(folder)")
       }
       return state

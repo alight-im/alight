@@ -486,10 +486,15 @@ public struct Status: Codable, Sendable {
   /// What needs attention before the workspace drifts further: main far
   /// ahead, a sync that would conflict, changes unlanded for long.
   public var warnings: [String] = []
+  /// How this workspace is presented to local tools.
+  public var projection: WorkspaceProjection = .folder
+  /// For FSKit, whether the kernel shows this workspace's volume at its root.
+  public var mounted: Bool?
 
   private enum CodingKeys: String, CodingKey {
     case repo, root, prefix, base, main, changeset, parent, task, populated, full, downloading, changes, ignored, conflicts, warnings
     case mergingFrom = "merging_from"
+    case projection, mounted
   }
 }
 
@@ -1921,7 +1926,8 @@ public actor Workspace {
         } ?? [],
       mergingFrom: st.merge?.from,
       warnings: driftWarnings(
-        state: st, main: main, hasChanges: !changes.isEmpty, now: Date()))
+        state: st, main: main, hasChanges: !changes.isEmpty, now: Date()),
+      projection: st.projection)
   }
 
   /// Every file that differs from the base, by path; and files outside the

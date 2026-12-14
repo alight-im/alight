@@ -409,19 +409,11 @@ func run(_ raw: [String]) async throws {
     return
   case "sync":
     let json = arguments.has("json")
-    if arguments.has("abort") {
-      let result = try await Control.call(
-        "sync",
-        .object(["cwd": .string(try cwd()), "abort": .bool(true)]))
-      if json { return try printJson(result) }
-      print(
-        "sync aborted: back at sequence \(shown(result["to"])), \(shown(result["restored"])) files restored")
-      return
-    }
     let start = ContinuousClock.now
     let result = try await Control.call(
       "sync", .object([
         "cwd": .string(try cwd()), "theirs": .bool(arguments.has("theirs")), "operation": .string(UUID().uuidString),
+        "abort": .bool(arguments.has("abort")), "status": .bool(arguments.has("status")), "json": .bool(json),
       ])) { phase in
         stderr("cairn: \(phase) (\(start.duration(to: .now).components.seconds)s elapsed)\n")
       }
@@ -432,7 +424,9 @@ func run(_ raw: [String]) async throws {
         for path in resolved.prefix(20) { print("  \(path)") }
         if resolved.count > 20 { print("  … and \(resolved.count - 20) more") }
       }
-      if result["from"] == result["to"] {
+      if arguments.has("abort") {
+        print("sync aborted: back at sequence \(shown(result["to"])), \(shown(result["restored"])) files restored")
+      } else if result["from"] == result["to"] {
         print("already at main (\(shown(result["to"])))")
       } else {
         print(
@@ -449,6 +443,7 @@ func run(_ raw: [String]) async throws {
       }
     }
     if json { try printJson(result) }
+    else if let status = result["status"]?.string { print(status, terminator: "") }
     for move in result["moved"]?.array ?? [] where !json {
       let destinations = (move["to"]?.array ?? []).compactMap(\.string)
       print(

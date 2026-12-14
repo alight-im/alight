@@ -40,6 +40,7 @@ public enum StatusText {
     lines.append(
       "\(status.repo) at sequence \(status.base)"
         + mainNote
+        + (status.mounted == true ? ", FSKit mounted" : "")
         + (status.changeset.map { ", changeset request #\($0)" } ?? "")
         + (status.parent.map { " on #\($0)" } ?? ""))
     for warning in status.warnings {

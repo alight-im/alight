@@ -153,7 +153,8 @@ public enum Control {
   /// 14: the daemon follows `config.json` (server and token) while it runs;
   /// `ping` reports its `server`, `binary` and `binaryModified`.
   /// 15: sync accepts a whole-file preference and returns resolved paths.
-  public static let `protocol`: UInt64 = 15
+  /// 16: sync can include the resulting status and verifies FSKit mounts.
+  public static let `protocol`: UInt64 = 16
 
   /// A path as one comparable string: absolute, no `\\?\`, lower case on
   /// Windows (where paths ignore case) — Rust `norm`.
@@ -2422,6 +2423,19 @@ public actor Daemon {
     let mount = try await find(try here())
     let only = try await mount.pathspecs(cwd: try here(), strings(body["paths"]))
     var status = try await mount.status(only: only)
+    #if os(macOS)
+      if status.projection == .fskit {
+        let state = await mount.state()
+        if let entry = mountEntry(at: state.rootURL), let files = state.filesURL {
+          status.mounted = isCairnMount(type: entry.type, source: entry.source, backing: files)
+        } else {
+          status.mounted = false
+        }
+        if status.mounted != true {
+          status.warnings.append("FSKit is not showing this workspace at its root. Sync checks and restores a missing mount.")
+        }
+      }
+    #endif
     status.changes = status.changes.filter { within($0.path, only: only) }
     status.ignored = status.ignored.filter { within($0, only: only) }
     status.conflicts = status.conflicts.filter { within($0.path, only: only) }
@@ -2560,30 +2574,44 @@ public actor Daemon {
         // The command line asks for "up to date" to be a success, as `git push` does.
         return .object(["pushed": .bool(false), "base": .number(Double(error.base))])
       }
-    case "sync" where body["abort"]?.boolean == true:
-      return try await find(try here()).abortSync()
     case "sync":
-      let mount = try await find(try here())
       let operation = body["operation"]?.string ?? UUID().uuidString
       syncProgress[operation] = "waiting for workspace"
       defer { syncProgress[operation] = nil }
-      var result = try await mount.sync(takeTheirs: body["theirs"]?.boolean == true) { phase in
-        await self.noteSync(operation, phase)
+      let mount = try await find(try here())
+      #if os(macOS)
+        if await mount.state().projection == .fskit {
+          syncProgress[operation] = "verifying FSKit volume"
+          _ = try await FSKitProjection(store: store).connect(workspace: mount)
+        }
+      #endif
+      var result: JSONValue
+      if body["abort"]?.boolean == true {
+        result = try await mount.abortSync()
+      } else {
+        result = try await mount.sync(takeTheirs: body["theirs"]?.boolean == true) { phase in
+          await self.noteSync(operation, phase)
+        }
       }
       syncProgress[operation] = "downloading changed files"
-      let hydrate = result["hydrate"]?.array?.compactMap(\.string) ?? []
-      try await hydrateAfterSync(mount, hydrate)
-      // The command line reads them as `cairn fetch` does, which is what
-      // downloads a File Provider placeholder.
       let state = await mount.state()
-      let filesRoot = state.filesRootURL
       if case .object(var fields) = result {
-        fields["hydrateFiles"] = .array(
-          hydrate.map { .string(diskPath(filesRoot, $0).path(percentEncoded: false)) })
-        // Plain-folder sync wrote or hydrated those files in the daemon;
-        // reading every one back would double the I/O. Provider workspaces
-        // still need the reads: they are what asks the provider for bytes.
-        fields["hydrated"] = .bool(state.projection == .folder)
+        fields["projection"] = .string(state.projection.rawValue)
+        // Never send the CLI through the raw FSKit backing store. A read
+        // there bypasses the extension and can return placeholder zeros.
+        if state.projection == .folder, let paths = fields["hydrate"]?.array {
+          let hydrate = paths.compactMap(\.string)
+          try await hydrateAfterSync(mount, hydrate)
+          fields["hydrateFiles"] = .array(
+            hydrate.map { .string(diskPath(state.filesRootURL, $0).path(percentEncoded: false)) })
+          fields["hydrated"] = .bool(true)
+        }
+        if body["status"]?.boolean == true {
+          syncProgress[operation] = "checking resulting workspace"
+          let status = try await controlStatus(.object(["cwd": .string(state.root)]))
+          fields["status"] = body["json"]?.boolean == true
+            ? statusObject(status) : .string(StatusText.render(status))
+        }
         result = .object(fields)
       }
       return result
@@ -2746,7 +2774,7 @@ public actor Daemon {
         // The volume did not mount: the folder goes back where it was, so
         // the workspace is never left missing.
         do {
-          try await unmountVolume(at: root)
+          try await unmountVolume(at: root, backing: files)
         } catch {
           noteFailure("unmount \(root.path(percentEncoded: false))", error)
         }
@@ -2789,7 +2817,7 @@ public actor Daemon {
       removeLive(mount)
       let root = state.rootURL
       do {
-        try await unmountVolume(at: root)
+        try await unmountVolume(at: root, backing: files)
         // The mount point is an empty folder now; the files take its place.
         if rmdir(root.path(percentEncoded: false)) != 0 && errno != ENOENT {
           throw posixFailure("remove the mount point", path: root)
@@ -3431,6 +3459,8 @@ private func statusObject(_ status: Status) -> JSONValue {
   .object([
     "repo": .string(status.repo),
     "root": .string(status.root),
+    "projection": .string(status.projection.rawValue),
+    "mounted": status.mounted.map(JSONValue.bool) ?? .null,
     "prefix": .string(status.prefix),
     "base": .number(Double(status.base)),
     "main": status.main.map { .number(Double($0)) } ?? .null,

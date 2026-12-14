@@ -185,6 +185,26 @@ struct DaemonReconnectTests {
     try await daemon.handle("workspaces", .object([:])).array?.count ?? 0
   }
 
+  @Test func oneSyncReportsTheUpdatedBaseAndRemainingLocalFiles() async throws {
+    let (scratch, store, _, daemon) = try fixture(
+      "sync-status", workspaces: 1, api: HistoryApi([1: [:], 2: [:]]))
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let record = try #require(store.loadWorkspaces().first)
+    await daemon.restore()
+    let file = (try #require(store.loadWorkspaces().first)).filesRootURL.appendingPathComponent("edit")
+    try Data("local".utf8).write(to: file)
+    let result = try await daemon.handle("sync", .object([
+      "cwd": .string(record.root), "theirs": .bool(true), "status": .bool(true), "json": .bool(true),
+    ]))
+    let status = try #require(result["status"])
+    #expect(result["to"]?.unsignedInteger == 2)
+    #expect(status["base"] == result["to"])
+    #expect(status["main"] == status["base"])
+    #expect(status["changes"]?.array?.first?["path"]?.string == "edit")
+    #expect(status["conflicts"]?.array?.isEmpty == true)
+    #expect(status["projection"]?.string == record.projection.rawValue)
+  }
+
   @Test func firstCommandWaitsForTheRegistryAndLooksUpOnlyPathComponents() async throws {
     let (scratch, _, _, daemon) = try fixture("first-command", workspaces: 12)
     defer { try? FileManager.default.removeItem(at: scratch) }

@@ -351,7 +351,7 @@
         // contract: the error travels to the kernel in the POSIX domain even
         // though its number is FSKit's.
         let invalidDirectoryCookie = Int32(FSError.Code.invalidDirectoryCookie.rawValue)
-        let continuing = cookie.rawValue != FSDirectoryCookieInitial.rawValue
+        let continuing = cookie.rawValue != FSDirectoryCookie.initial.rawValue
         if continuing && verifier.rawValue != currentVerifier.rawValue {
           throw fileSystemError(invalidDirectoryCookie, "the folder changed while it was being read")
         }

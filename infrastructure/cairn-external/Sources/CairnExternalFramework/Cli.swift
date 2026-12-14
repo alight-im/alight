@@ -491,7 +491,7 @@ public enum Cli {
         Flag(long: "name-status", help: "list changed files with M, A or D"),
       ]),
     Spec(
-      name: "sync", aliases: ["merge", "pull"], group: "Workspaces", usage: "[--abort | --theirs] [--json]",
+      name: "sync", aliases: ["merge", "pull"], group: "Workspaces", usage: "[--abort | --theirs] [--status] [--json]",
       summary: "move the workspace to current main, keeping local edits",
       details: """
         Like `git pull`. A path that changed here and on main in a way that does not merge is a conflict, written into the
@@ -504,6 +504,7 @@ public enum Cli {
       flags: [
         Flag(long: "abort", help: "return to how the workspace was before the sync that left conflicts"),
         Flag(long: "theirs", help: "take main's entire file or deletion for existing and new conflicts, keeping clean merges"),
+        Flag(long: "status", help: "include the resulting workspace status, local changes and mount state"),
         jsonFlag,
       ]),
     Spec(

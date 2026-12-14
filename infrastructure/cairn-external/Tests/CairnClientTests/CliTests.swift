@@ -9,6 +9,7 @@ struct CliTests {
     let sync = try spec("sync")
     #expect(try run(sync, ["--theirs"]).has("theirs"))
     #expect(try run(sync, ["--theirs", "--json"]).has("json"))
+    #expect(try run(sync, ["--theirs", "--status", "--json"]).has("status"))
     #expect(throws: UsageError.self) { try Cli.parse(sync, ["--abort", "--theirs"]) }
   }
 

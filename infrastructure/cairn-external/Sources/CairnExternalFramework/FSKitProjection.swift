@@ -25,6 +25,29 @@ import Foundation
       shadow = BackingPlatform(store: store)
     }
 
+    /// Resolve an FSKit path resource to its recorded owner. The usual
+    /// backing name is the workspace ID. Verify the full physical location
+    /// as well so a similarly named folder cannot claim another mount.
+    public func workspace(forBackingFolder folder: URL) -> WorkspaceState? {
+      let resource = folder.resolvingSymlinksInPath().standardizedFileURL
+      let path = normalizedMountPath(resource.path(percentEncoded: false))
+      func owns(_ state: WorkspaceState) -> Bool {
+        guard state.projection == .fskit, state.pruned == nil, let files = state.filesURL else { return false }
+        return normalizedMountPath(files.resolvingSymlinksInPath().standardizedFileURL.path(percentEncoded: false)) == path
+      }
+      if resource.pathExtension == "files" {
+        let workspaceId = resource.deletingPathExtension().lastPathComponent
+        guard !workspaceId.isEmpty, let state = store.loadWorkspace(id: workspaceId),
+          state.id == workspaceId, owns(state)
+        else { return nil }
+        return state
+      }
+      // On another volume the backing lives beside the workspace and
+      // carries its folder name instead of the workspace ID.
+      guard resource.lastPathComponent.hasSuffix(".cairn-files") else { return nil }
+      return store.loadWorkspaces().first(where: owns)
+    }
+
     /// The backing folder, on the same volume as the workspace folder so a
     /// plain workspace converts by one rename: in the Cairn home when the
     /// home shares that volume, else hidden beside the workspace folder.
@@ -60,7 +83,7 @@ import Foundation
 
     /// Unmounts the volume, then moves what the overlay holds into `root`.
     public func unregister(root: URL, id workspaceId: String, files: URL?) async throws {
-      try await unmountVolume(at: root)
+      try await unmountVolume(at: root, backing: files)
       try releaseBacking(root: root, files: files)
     }
 
@@ -75,19 +98,15 @@ import Foundation
       guard let files = state.filesURL else {
         throw ClientError("this workspace has no backing folder; mount it again")
       }
-      if let mounted = mountEntry(at: state.rootURL),
-        !isCairnMount(type: mounted.type, source: mounted.source, backing: files)
-      {
-        FileHandle.standardError.write(Data(
-          "cairnd: replacing stale \(mounted.type) mount at \(state.root)\n".utf8))
-        try await unmountVolume(at: state.rootURL)
-        if mountEntry(at: state.rootURL) != nil {
-          throw ClientError(
-            "a foreign file system is still mounted at \(state.root) after unmounting it")
+      if let mounted = mountEntry(at: state.rootURL) {
+        guard isCairnMount(type: mounted.type, source: mounted.source, backing: files) else {
+          throw ClientError("another volume occupies \(state.root), leaving it mounted")
         }
-      }
-      if !isMountPoint(state.rootURL) {
+      } else {
         try FileManager.default.createDirectory(at: state.rootURL, withIntermediateDirectories: true)
+        guard try FileManager.default.contentsOfDirectory(atPath: state.root).isEmpty else {
+          throw ClientError("mounting at \(state.root) would hide local files")
+        }
         do {
           try await runTool(
             "/sbin/mount",
@@ -97,6 +116,9 @@ import Foundation
             "mount the Cairn file system at \(state.root) (is Cairn turned on in System Settings → General → Login Items & Extensions → File System Extensions?)",
             underlying: error)
         }
+        guard let mounted = mountEntry(at: state.rootURL),
+          isCairnMount(type: mounted.type, source: mounted.source, backing: files)
+        else { throw ClientError("the Cairn mount at \(state.root) could not be verified") }
       }
       return FSKitConnection(root: state.rootURL)
     }
@@ -143,8 +165,10 @@ import Foundation
   /// workspace would make the pass quadratic in the number of mounts.
   func kernelMountTable() -> [String: FSKitMountEntry] {
     var table: UnsafeMutablePointer<statfs>?
-    let count = getmntinfo(&table, MNT_NOWAIT)
+    // Reconnects run concurrently. getmntinfo reuses a single shared buffer.
+    let count = getmntinfo_r_np(&table, MNT_NOWAIT)
     guard count > 0, let table else { return [:] }
+    defer { free(table) }
     var entries: [String: FSKitMountEntry] = [:]
     for index in 0 ..< Int(count) {
       let mountedOn = withUnsafeBytes(of: table[index].f_mntonname) { bytes in
@@ -183,10 +207,19 @@ import Foundation
   /// registration and must never be reused for this one.
   func isCairnMount(type: String, source: String, backing: URL) -> Bool {
     guard type == fsKitShortName else { return false }
-    guard source.hasPrefix("/") else { return true }
-    let mountedSource = normalizedMountPath(
-      URL(fileURLWithPath: source, isDirectory: true)
-        .resolvingSymlinksInPath().path(percentEncoded: false))
+    let resource: URL
+    if source.hasPrefix("/") {
+      resource = URL(fileURLWithPath: source, isDirectory: true)
+    } else if source.lowercased().hasPrefix("file:") {
+      guard let url = URL(string: source), url.isFileURL,
+        ["", "localhost"].contains(url.host?.lowercased() ?? ""),
+        url.path(percentEncoded: false).hasPrefix("/")
+      else { return false }
+      resource = url
+    } else {
+      return !source.contains("://")
+    }
+    let mountedSource = normalizedMountPath(resource.resolvingSymlinksInPath().path(percentEncoded: false))
     let wantedSource = normalizedMountPath(
       backing.resolvingSymlinksInPath().path(percentEncoded: false))
     return mountedSource == wantedSource
@@ -200,11 +233,16 @@ import Foundation
 
   /// Unmounts the volume at `root` if one is mounted there; a volume whose
   /// file system no longer answers is unmounted by force.
-  func unmountVolume(at root: URL) async throws {
-    guard isMountPoint(root) else { return }
+  func unmountVolume(at root: URL, backing: URL?) async throws {
+    guard let mounted = mountEntry(at: root) else { return }
+    guard let backing, isCairnMount(type: mounted.type, source: mounted.source, backing: backing) else {
+      throw ClientError("refusing to unmount a different volume at \(root.path(percentEncoded: false))")
+    }
     do {
       try await runTool("/sbin/umount", [root.path(percentEncoded: false)])
     } catch {
+      guard let current = mountEntry(at: root) else { return }
+      guard current == mounted else { throw error }
       noteFailure("unmount \(root.path(percentEncoded: false)); forcing it", error)
       try await runTool("/sbin/umount", ["-f", root.path(percentEncoded: false)])
     }
