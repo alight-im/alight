@@ -23,9 +23,8 @@ enum KiosArchives {
   static let prebuiltFoundationICUArchiveName = "libFoundationICUPrebuilt.a"
 
   /// Modules whose objects make up the open-source Foundation slice, in the
-  /// harness's link order. The list deliberately includes both the module
-  /// names Swift Build uses and the target names the native build system uses
-  /// for Foundation's aliased swift-collections copy.
+  /// link order. Only Foundation's private collections belong here. The
+  /// application supplies any public collections modules it uses.
   static let foundationObjectModules = [
     "CoreFoundation",
     "KObjectiveC",
@@ -44,10 +43,6 @@ enum KiosArchives {
     "_FoundationRopeModule",
     "KCoreGraphics",
     "KIOSurface",
-    "DequeModule",
-    "OrderedCollections",
-    "InternalCollectionsUtilities",
-    "_RopeModule",
   ]
 
   /// Installs both aggregate archives in `moduleDirectory` from the objects

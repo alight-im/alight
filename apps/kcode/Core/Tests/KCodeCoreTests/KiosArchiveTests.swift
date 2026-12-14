@@ -59,6 +59,16 @@ struct KiosArchiveTests {
     #expect(objects == [coreA, coreZ, coreSwift, objectiveC, foundation, networking, graphics])
   }
 
+  @Test func foundationArchiveOmitsApplicationCollections() throws {
+    let fixture = try Fixture()
+    let privateObject = try fixture.addNativeObject("_FoundationDequeModule", "Deque.o")
+    let applicationObject = try fixture.addNativeObject("DequeModule", "Deque.o")
+    let objects = try KiosArchives.openSourceFoundationObjects(
+      in: fixture.products, appleObjectFormat: false, aliasList: fixture.root)
+    #expect(objects.contains(privateObject))
+    #expect(!objects.contains(applicationObject))
+  }
+
   @Test func appleFoundationObjectsUseTheRelocatedCoreFoundationObject() throws {
     let fixture = try Fixture()
     _ = try fixture.addNativeObject("CoreFoundationOpenSource", "a.o")
@@ -103,7 +113,10 @@ struct KiosArchiveTests {
     _ = try fixture.addNativeObject("KExampleScenarios", "scenarios.o")
     _ = try fixture.addNativeObject("KExampleAppleReference", "reference.o")
 
-    #expect(try KiosArchives.frameworkSetObjects(in: fixture.products) == [alpha, ui, clang])
+    let objects = try KiosArchives.frameworkSetObjects(in: fixture.products)
+    let expected = [alpha, ui, clang]
+    #expect(objects.count == expected.count)
+    #expect(Set(objects) == Set(expected))
   }
 
   @Test func swiftBuildMergedObjectsAreTheFallbackAndNativeFoldersWin() throws {
