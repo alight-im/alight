@@ -23,7 +23,7 @@ struct BuildOptions: ParsableArguments {
   @Option(name: .shortAndLong, help: "Debug or Release (default: Debug, or kcode.klist's Configuration).")
   var configuration: String?
 
-  @Option(help: "SwiftPM build system: native, swiftbuild or xcode (default: SwiftPM's default).")
+  @Option(help: "SwiftPM build system: native, swiftbuild or xcode. Prebuilt KiOS modules default to native.")
   var buildSystem: String?
 
   @Option(help: "Where to build for, e.g. 'platform=iOS Simulator,name=iPhone 17'. Default: the host.")

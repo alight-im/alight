@@ -8,7 +8,8 @@ public struct BuildRequest: Sendable {
   public var package: URL
   /// Debug or Release.
   public var configuration: BuildConfiguration
-  /// The SwiftPM build engine; nil uses SwiftPM's default.
+  /// The SwiftPM build engine. By default, prebuilt KiOS modules use the
+  /// native engine and other builds use SwiftPM's default.
   public var buildSystem: BuildSystem?
   /// The platform to build for; nil means the host.
   public var destination: Destination?

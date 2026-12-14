@@ -4,83 +4,68 @@ import Testing
 
 @Suite("SwiftPM build execution")
 struct SwiftPMDriverBuildExecutionTests {
-  @Test func noKiosBuildInvokesSwiftPMWithoutAManifestQuery() async throws {
-    let fixture = try Fixture()
+  @Test func noKiosBuildSkipsManifestResolution() async throws {
+    // An invalid manifest makes any unexpected dump-package query fail.
+    let fixture = try Fixture(manifest: "// swift-tools-version: 6.0\n")
     defer { fixture.remove() }
-
-    var request = BuildRequest(package: fixture.package)
-    request.toolchain = "pinned"
+    var request = fixture.request
     request.kiosAliasing = false
-    request.derivedData = fixture.scratch
-    try await SwiftPMDriver(store: fixture.toolchains, console: .quiet).build(request)
-
-    let invocations = try fixture.invocations()
-    #expect(invocations.count == 1)
-    #expect(invocations.first?.hasPrefix("build --package-path ") == true)
-    #expect(invocations.first?.contains("-enable-library-evolution") == false)
+    let command = try await fixture.driver.preparedBuildCommand(for: request)
+    #expect(command.arguments.first == "build")
+    #expect(!command.arguments.contains("-enable-library-evolution"))
   }
 
-  @Test func kiosBuildReadsTheManifestBeforeInvokingSwiftPM() async throws {
-    let fixture = try Fixture()
+  @Test func kiosBuildReadsFrameworkDependenciesFromSwiftPM() async throws {
+    let fixture = try Fixture(manifest: """
+      // swift-tools-version: 6.0
+      import PackageDescription
+      let package = Package(name: "Fixture", targets: [
+        .target(name: "Fixture", dependencies: ["KwiftUI"]),
+        .target(name: "KwiftUI"),
+      ])
+      """)
     defer { fixture.remove() }
-
-    var request = BuildRequest(package: fixture.package)
-    request.toolchain = "pinned"
+    var request = fixture.request
     request.kiosAliasing = true
-    request.derivedData = fixture.scratch
-    try await SwiftPMDriver(store: fixture.toolchains, console: .quiet).build(request)
-
-    let invocations = try fixture.invocations()
-    #expect(invocations.count == 2)
-    #expect(invocations.first?.hasPrefix("package dump-package ") == true)
-    #expect(invocations.last?.hasPrefix("build --package-path ") == true)
-    #expect(invocations.last?.contains("-Xswiftc -module-alias -Xswiftc SwiftUI=KwiftUI") == true)
-    #expect(invocations.last?.contains("-Xswiftc -enable-library-evolution") == true)
+    let command = try await fixture.driver.preparedBuildCommand(for: request)
+    #expect(command.arguments.contains("SwiftUI=KwiftUI"))
+    #expect(command.arguments.contains("-enable-library-evolution"))
   }
 
-  /// A package, toolchain and Swift executable double that records every
-  /// invocation while answering only the manifest query KCode is allowed to
-  /// make before a KiOS build.
+  @Test func prebuiltFrameworksKeepClientDependenciesNonresilient() throws {
+    let fixture = try Fixture(manifest: "// swift-tools-version: 6.0\n")
+    defer { fixture.remove() }
+    var request = fixture.request
+    request.kiosAliasing = true
+    let modules = KiosModuleSet(directories: [fixture.root], modules: ["KwiftUI"])
+    for command in [
+      try fixture.driver.buildCommand(for: request, kiosModules: modules),
+      try fixture.driver.runCommand(for: request, kiosModules: modules),
+      try fixture.driver.testCommand(for: request, kiosModules: modules),
+    ] {
+      #expect(command.arguments.contains("SwiftUI=KwiftUI"))
+      #expect(command.arguments.contains("native"))
+      #expect(command.environment["SWIFT_EXEC"] != nil)
+      #expect(!command.arguments.contains("-enable-library-evolution"))
+    }
+  }
+
   private struct Fixture {
     let root: URL
-    let package: URL
-    let scratch: URL
-    let toolchains: ToolchainStore
-    let log: URL
+    let driver: SwiftPMDriver
+    let request: BuildRequest
 
-    init() throws {
+    init(manifest: String) throws {
       root = FileManager.default.temporaryDirectory
-        .appending(path: "kcode-build-execution-\(UUID().uuidString)", directoryHint: .isDirectory)
-      package = root.appending(path: "Package", directoryHint: .isDirectory)
-      scratch = root.appending(path: "Scratch", directoryHint: .isDirectory)
-      log = root.appending(path: "invocations.txt")
-      try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
-      try Data("// swift-tools-version: 6.0\n".utf8)
-        .write(to: package.appending(path: "Package.swift"))
-
-      let toolchainRoot = root.appending(path: "toolchains", directoryHint: .isDirectory)
-      toolchains = ToolchainStore(directory: toolchainRoot, console: .quiet)
-      let toolchain = toolchainRoot.appending(path: "pinned.xctoolchain", directoryHint: .isDirectory)
-      let bin = toolchain.appending(path: "usr/bin", directoryHint: .isDirectory)
-      try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-      let swift = bin.appending(path: "swift")
-      try Data("""
-        #!/bin/sh
-        printf '%s\\n' "$*" >> '\(log.path)'
-        if [ "$1" = package ] && [ "$2" = dump-package ]; then
-          cat <<'MANIFEST'
-        {"name":"Fixture","products":[],"targets":[{"name":"Fixture","type":"regular","dependencies":[{"product":["KwiftUI"]}]}],"dependencies":[]}
-        MANIFEST
-        fi
-        exit 0
-        """.utf8).write(to: swift)
-      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: swift.path)
-    }
-
-    func invocations() throws -> [String] {
-      try String(contentsOf: log, encoding: .utf8)
-        .split(separator: "\n")
-        .map(String.init)
+        .appending(path: "kcode-build-\(UUID().uuidString)", directoryHint: .isDirectory)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      try Data(manifest.utf8).write(to: root.appending(path: "Package.swift"))
+      driver = SwiftPMDriver(
+        store: ToolchainStore(directory: root, console: .quiet),
+        sdkStore: SDKStore(directory: root, console: .quiet), console: .quiet)
+      var request = BuildRequest(package: root)
+      request.derivedData = root.appending(path: "Scratch", directoryHint: .isDirectory)
+      self.request = request
     }
 
     func remove() {

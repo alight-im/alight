@@ -432,10 +432,7 @@ public struct KiosTree: Sendable {
   /// `configuration`, `buildSystem`, `toolchain`, `jobs` and `extraSwiftFlags`
   /// (raw `swift build` arguments, such as `-Xswiftc -O`) apply to the
   /// whole graph. Packages named in
-  /// `excluding` stay out of it: one graph resolves every dependency once,
-  /// so two packages that pin a shared dependency to incompatible versions
-  /// (KFoundation's swift-foundation and KwiftData's kwift-db both reach
-  /// swift-collections) cannot build together.
+  /// `excluding` stay out of the selected roots.
   ///
   /// `destination` cross-builds the tree for one platform (Mac Catalyst
   /// for Harmony), using `toolchain` when one is given. A cross build's
@@ -576,6 +573,10 @@ public struct KiosTree: Sendable {
       driver.console("Building the Combine module gate before the framework set")
       try await driver.build(gate)
     }
+    // The previous bootstrap resolved the ICU checkout. Only C++ needs
+    // the binary data overlay, including later rebuilds of the same target.
+    let icuDataFlags = includesOpenSourceFoundation ? try ICUData.compilerFlags(scratch: scratch) : []
+    request.extraSwiftFlags += icuDataFlags
     if let bootstrap = Self.openSourceFoundationBootstrapRequest(for: request, packages: umbrella.packages) {
       driver.console("Building the open-source Foundation before the framework set")
       try await driver.build(bootstrap)
@@ -584,7 +585,7 @@ public struct KiosTree: Sendable {
       // so every transitive C module the replacement Foundation exposes is an
       // explicit Clang input, not an accidental target-order dependency.
       request.extraSwiftFlags = try foundationFlags(
-        includeICUMap: FileManager.default.fileExists(atPath: icuMap.path))
+        includeICUMap: FileManager.default.fileExists(atPath: icuMap.path)) + icuDataFlags
       if emitModuleOnly,
          !Self.forwardedSwiftCompilerArguments(request.extraSwiftFlags).contains("-no-verify-emitted-module-interface") {
         request.extraSwiftFlags += ["-Xswiftc", "-no-verify-emitted-module-interface"]
@@ -801,7 +802,7 @@ public struct KiosTree: Sendable {
     }
   }
 
-  /// Writes `<tree>/.kcode/sdk-umbrella/Package.swift`: one executable-free
+  /// Writes the SDK manifest under the tree’s derived-data directory: one executable-free
   /// package whose umbrella target depends on every library product of every
   /// framework package, plus the open-source-Foundation bootstrap target and
   /// any missing SwiftUI integration re-export targets. Answers its
@@ -833,7 +834,8 @@ public struct KiosTree: Sendable {
     } else {
       umbrellaName = "sdk-umbrella"
     }
-    let directory = url.appending(path: ".kcode/\(umbrellaName)", directoryHint: .isDirectory)
+    let directory = driver.derivedDataStore.directory(for: url)
+      .appending(path: umbrellaName, directoryHint: .isDirectory)
     let sources = directory.appending(path: "Sources/KiOSSDK", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
     var packageLines: [String] = []
@@ -845,7 +847,7 @@ public struct KiosTree: Sendable {
       let libraries = try await libraryProducts(of: package, using: driver, toolchain: toolchain)
       guard !libraries.isEmpty else { continue }
       let identity = package.lastPathComponent
-      packageLines.append("    .package(path: \"../../\(identity)\"),")
+      packageLines.append("    .package(path: \(String(reflecting: package.path))),")
       // A package only for some platforms (its kcode.klist `SDKPlatforms`)
       // joins the graph only there.
       let condition = try ProjectConfig.load(for: package)?.sdkPlatforms.map { platforms in
@@ -864,8 +866,10 @@ public struct KiosTree: Sendable {
       // Foundation imports defeat the bootstrap's purpose. XML and networking are part of
       // that platform surface: framework sources import FoundationXML or FoundationNetworking
       // without a SwiftPM manifest edge, so their modules must exist before the full graph starts.
-      packageLines.append("    .package(path: \"../../ThirdParty/swift-corefoundation\"),")
-      packageLines.append("    .package(path: \"../../ThirdParty/swift-corelibs-foundation\"),")
+      for name in ["swift-corefoundation", "swift-corelibs-foundation"] {
+        let path = url.appending(path: "ThirdParty/\(name)").path
+        packageLines.append("    .package(path: \(String(reflecting: path))),")
+      }
     }
 
     let integrationModules = Self.missingAppleSwiftUIIntegrationModules(productsByPackage: productsByPackage)
@@ -1116,6 +1120,7 @@ public struct KiosTree: Sendable {
     }
     guard including != nil else { return (roots, roots) }
 
+    let available = Dictionary(uniqueKeysWithValues: packages.map { ($0.lastPathComponent, $0) })
     var selected = Set(roots.map(\.lastPathComponent))
     var queue = roots
     var index = 0
@@ -1124,7 +1129,7 @@ public struct KiosTree: Sendable {
       index += 1
       for dependency in try await localKiosPackageNames(of: package, using: driver, toolchain: toolchain)
       where selected.insert(dependency).inserted {
-        if let dependencyPackage = packages.first(where: { $0.lastPathComponent == dependency }) {
+        if let dependencyPackage = available[dependency] {
           queue.append(dependencyPackage)
         }
       }
@@ -1135,12 +1140,13 @@ public struct KiosTree: Sendable {
   /// The cache key and directory package-manifest facts share. A manifest
   /// read is a queued SwiftPM invocation, so dependency and product facts
   /// are always written together: asking for one warms the other.
-  func manifestCache(for package: URL) throws -> (stamp: String, directory: URL) {
+  func manifestCache(for package: URL, using driver: SwiftPMDriver) throws -> (stamp: String, directory: URL) {
     let manifestFile = package.appending(path: "Package.swift")
     let attributes = try FileManager.default.attributesOfItem(atPath: manifestFile.path)
     let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
     let stamp = "\(attributes[.size] as? Int ?? 0) \(modified)"
-    return (stamp, url.appending(path: ".kcode/manifests", directoryHint: .isDirectory))
+    return (stamp, driver.derivedDataStore.directory(for: url)
+      .appending(path: "manifests", directoryHint: .isDirectory))
   }
 
   /// Newline-delimited facts whose first line is `stamp`, or nil when the
@@ -1158,15 +1164,16 @@ public struct KiosTree: Sendable {
   /// package dependencies inside this tree count; remote support
   /// dependencies are not KiOS framework packages.
   func localKiosPackageNames(in manifest: PackageManifest, for package: URL) -> [String] {
-    let packagesByPath = Dictionary(
-      packages.map { ($0.standardizedFileURL.path, $0.lastPathComponent) },
-      uniquingKeysWith: { first, _ in first })
+    let root = url.standardizedFileURL.path
     var dependencies: [String] = []
+    var seen = Set<String>()
     for dependency in manifest.dependencies ?? [] {
       for reference in dependency.fileSystem ?? [] {
         let dependencyURL = URL(fileURLWithPath: reference.path, relativeTo: package).standardizedFileURL
-        guard let name = packagesByPath[dependencyURL.path],
-              !dependencies.contains(name)
+        let name = dependencyURL.lastPathComponent
+        guard name.hasPrefix("K"), dependencyURL.deletingLastPathComponent().path == root,
+              seen.insert(name).inserted,
+              FileManager.default.fileExists(atPath: dependencyURL.appending(path: "Package.swift").path)
         else { continue }
         dependencies.append(name)
       }
@@ -1212,7 +1219,7 @@ public struct KiosTree: Sendable {
   func localKiosPackageNames(
     of package: URL, using driver: SwiftPMDriver, toolchain: String? = nil
   ) async throws -> [String] {
-    let cache = try manifestCache(for: package)
+    let cache = try manifestCache(for: package, using: driver)
     let facts = cache.directory.appending(path: "\(package.lastPathComponent).local-dependencies")
     if let cached = try cachedManifestFacts(in: facts, stamp: cache.stamp) { return cached }
 
@@ -1223,12 +1230,12 @@ public struct KiosTree: Sendable {
   }
 
   /// A package's library products (no executable or test targets), read
-  /// from its manifest once and then from `<tree>/.kcode/manifests/`, keyed
+  /// from its manifest once and then from the derived data cache, keyed
   /// by `Package.swift`'s size and modification time.
   func libraryProducts(
     of package: URL, using driver: SwiftPMDriver, toolchain: String? = nil
   ) async throws -> [String] {
-    let cache = try manifestCache(for: package)
+    let cache = try manifestCache(for: package, using: driver)
     let facts = cache.directory.appending(path: "\(package.lastPathComponent).products")
     if let cached = try cachedManifestFacts(in: facts, stamp: cache.stamp) { return cached }
 

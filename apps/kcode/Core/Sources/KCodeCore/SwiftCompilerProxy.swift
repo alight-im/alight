@@ -88,25 +88,15 @@ public enum SwiftCompilerProxy {
     } else {
       resolvedSwift = ExecutableLocator.find(swiftExecutable) ?? swiftExecutable
     }
-    if resolvedSwift.contains("/") || resolvedSwift.contains("\\") {
-      let sibling = URL(fileURLWithPath: resolvedSwift)
-        .deletingLastPathComponent()
-        .appending(path: compilerName)
-        .path
-      if FileManager.default.isExecutableFile(atPath: sibling) {
-        return sibling
-      }
+    // A launcher directory can contain both swift and swiftc (for example
+    // Swiftly). Calling the second launcher from inside the first recurses.
+    // Trust siblings only inside a toolchain's usr/bin directory.
+    let bin = URL(fileURLWithPath: resolvedSwift).deletingLastPathComponent()
+    let sibling = bin.appending(path: compilerName).path
+    if bin.lastPathComponent == "bin", bin.deletingLastPathComponent().lastPathComponent == "usr",
+       FileManager.default.isExecutableFile(atPath: sibling) {
+      return sibling
     }
-
-    #if os(macOS)
-    // Xcode's command-line `swift` may be reached through a launcher outside the toolchain (the
-    // `/usr/bin` xcrun shim or a wrapper around it). In that arrangement the compiler entry point
-    // with the same platform-environment behavior is the sibling xcrun shim, not the toolchain's
-    // bare `swiftc` executable: the shim supplies the default SDK context Xcode expects.
-    if FileManager.default.isExecutableFile(atPath: "/usr/bin/swiftc") {
-      return "/usr/bin/swiftc"
-    }
-    #endif
 
     let command = Command(executable: resolvedSwift, arguments: ["-print-target-info"])
     let process = try ProcessRunner.makeProcess(command)
@@ -220,15 +210,32 @@ public enum SwiftCompilerProxy {
     moduleDirectories: [URL]
   ) -> [String] {
     let carriesKiosModuleSet = !moduleDirectories.isEmpty
+    // Native SwiftPM puts host tools in *-tool.build directories, including
+    // dependencies shared with the destination. They run on the build machine
+    // even when the application is also a macOS executable.
+    if carriesKiosModuleSet, arguments.indices.dropLast().contains(where: { index in
+      ["-output-file-map", "-emit-module-path", "-o"].contains(arguments[index])
+        && arguments[index + 1].split(whereSeparator: { $0 == "/" || $0 == "\\" })
+          .contains(where: { $0.hasSuffix("-tool.build") || $0 == "Modules-tool" })
+    }) {
+      return strippingTargetOnlyArguments(arguments, moduleDirectories: moduleDirectories)
+    }
     guard let targetTriple, !targetTriple.isEmpty else {
-      // A host build has no second target environment to separate: the
-      // destination and any host tools are the same platform, so every
-      // compile keeps the module surface and receives only the per-module
-      // dependency behavior.
-      if carriesKiosModuleSet {
-        return applyingDependencyModuleTransforms(arguments)
+      guard carriesKiosModuleSet else { return arguments }
+      // Dependency manifests often specify older deployment floors than
+      // the SDK. Raise only macOS targets below the module set's floor.
+      var host = arguments
+      for index in host.indices.dropLast() where host[index] == "-target" {
+        let triple = host[index + 1]
+        guard let separator = triple.range(of: "-apple-macos") else { continue }
+        let version = triple[separator.upperBound...].drop(while: { $0 == "x" })
+        let floor = Platform.macOS.defaultOSVersion
+        if version.allSatisfy({ $0.isNumber || $0 == "." }),
+           String(version).compare(floor, options: .numeric) == .orderedAscending {
+          host[index + 1] = String(triple[..<separator.lowerBound]) + "-apple-macosx" + floor
+        }
       }
-      return arguments
+      return applyingDependencyModuleTransforms(host)
     }
     var transformed = arguments
     for index in transformed.indices.dropLast()
@@ -288,10 +295,6 @@ public enum SwiftCompilerProxy {
   /// - `Atomics` compiles outside Foundation's compatibility surface, so the
   ///   imports that make the open-source Foundation look like Apple's one
   ///   module must not be forced into it.
-  /// - `HarmonyApp` has transitional files that import KCoreGraphics,
-  ///   KCoreImage and KImageIO by their real module names. A module cannot
-  ///   also be named directly while it is the target of an alias, so those
-  ///   three aliases stay in force for every other module only.
   /// - `Crypto` must never see `CryptoKit=Crypto`: inside swift-crypto that
   ///   alias makes the module import itself.
   /// - SwiftTLS, X509, SwiftNetwork and NIOQUIC use CoreFoundation
@@ -302,11 +305,10 @@ public enum SwiftCompilerProxy {
   static func applyingDependencyModuleTransforms(_ arguments: [String]) -> [String] {
     guard let moduleName = moduleName(in: arguments) else { return arguments }
     let transformsAtomics = moduleName == "Atomics"
-    let transformsHarmonyApp = moduleName == "HarmonyApp"
     let transformsCrypto = moduleName == "Crypto"
     let implicitImports = dependencyImplicitImports(for: moduleName)
 
-    guard transformsAtomics || transformsHarmonyApp || transformsCrypto || !implicitImports.isEmpty
+    guard transformsAtomics || transformsCrypto || !implicitImports.isEmpty
     else { return arguments }
 
     var output: [String] = []
@@ -323,10 +325,6 @@ public enum SwiftCompilerProxy {
         index += 4
       } else if transformsAtomics,
                 argument == "-import-module", implicitlyImportedFoundationModule(next) {
-        index += 2
-      } else if transformsHarmonyApp,
-                argument == "-module-alias",
-                next == "CoreGraphics=KCoreGraphics" || next == "CoreImage=KCoreImage" || next == "ImageIO=KImageIO" {
         index += 2
       } else if transformsCrypto,
                 argument == "-module-alias", next == "CryptoKit=Crypto" {
@@ -483,10 +481,10 @@ public enum SwiftCompilerProxy {
       } else if argument == "-Xcc", let next, next.hasPrefix("-I"), next != "-I",
                 insideModuleSet(String(next.dropFirst(2))) {
         index += 2
-      } else if argument == "-Xcc", next == "-I", next2 == "-Xcc",
+      } else if argument == "-Xcc", (next == "-I" || next == "-idirafter"), next2 == "-Xcc",
                 let next3, insideModuleSet(next3) {
         index += 4
-      } else if argument == "-Xcc", next == "-I", let next2, insideModuleSet(next2) {
+      } else if argument == "-Xcc", (next == "-I" || next == "-idirafter"), let next2, insideModuleSet(next2) {
         index += 3
       } else if argument == "-Xcc", let next, next.hasPrefix("-fmodule-map-file="),
                 insideModuleSet(String(next.dropFirst("-fmodule-map-file=".count))) {

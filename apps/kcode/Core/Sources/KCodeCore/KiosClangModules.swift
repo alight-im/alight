@@ -259,7 +259,10 @@ enum KiosClangModules {
     try flags(for: modules(in: moduleDirectories))
   }
 
-  /// SwiftPM arguments for an exact Clang-module set.
+  /// Pass the module set to Swift's Clang importer only. A global
+  /// SwiftPM -Xcc also reaches the C targets themselves, where Clang
+  /// demotes a target's own -I path if it reappears as -idirafter.
+  /// This can bind the implementation to the platform's header.
   ///
   /// Include directories stay after the SDK include path. Some replacement modules mirror system include
   /// namespaces (Kos carries `os/*.h`); an ordinary `-I` would let those headers satisfy system headers such as
@@ -269,15 +272,16 @@ enum KiosClangModules {
     var flags: [String] = []
     for module in modules {
       flags += [
-        "-Xcc", "-fmodule-map-file=\(module.moduleMap.path)",
-        "-Xcc", "-idirafter", "-Xcc", module.includeDirectory.path,
+        "-Xswiftc", "-Xcc", "-Xswiftc", "-fmodule-map-file=\(module.moduleMap.path)",
+        "-Xswiftc", "-Xcc", "-Xswiftc", "-idirafter",
+        "-Xswiftc", "-Xcc", "-Xswiftc", module.includeDirectory.path,
       ]
     }
     return flags
   }
 
-  /// A Swift module-search root in which every entry is a symlink named after
-  /// one top-level Clang module and pointing at that module's include tree.
+  /// A Swift module-search root with an entry for each top-level Clang
+  /// module, including those whose maps SwiftPM writes outside the headers.
   ///
   /// Library-evolution interface verification reparses the textual interface in
   /// a new frontend invocation. That invocation preserves Swift `-I` search
@@ -300,9 +304,18 @@ enum KiosClangModules {
     var linked: Set<String> = []
     for module in modules {
       for name in topLevelModuleNames(in: module.moduleMap) where linked.insert(name).inserted {
-        try FileManager.default.createSymbolicLink(
-          at: root.appending(path: name, directoryHint: .isDirectory),
-          withDestinationURL: module.includeDirectory)
+        let lookup = root.appending(path: name, directoryHint: .isDirectory)
+        let publicMap = module.includeDirectory.appending(path: "module.modulemap")
+        if publicMap.standardizedFileURL == module.moduleMap.standardizedFileURL {
+          // Checked-in maps contain paths relative to their include tree.
+          try FileManager.default.createSymbolicLink(at: lookup, withDestinationURL: module.includeDirectory)
+        } else {
+          // SwiftPM generates maps with absolute header paths in its build
+          // directory. The source include directory has no map to discover.
+          try FileManager.default.createDirectory(at: lookup, withIntermediateDirectories: false)
+          try FileManager.default.createSymbolicLink(
+            at: lookup.appending(path: "module.modulemap"), withDestinationURL: module.moduleMap)
+        }
       }
     }
     guard !linked.isEmpty else { return [] }

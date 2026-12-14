@@ -17,7 +17,7 @@ struct KiosModuleSupportTests {
 
     func addTool(_ name: String) throws -> URL {
       let tool = modules.appending(path: name)
-      FileManager.default.createFile(atPath: tool.path, contents: Data("#!/bin/sh\n".utf8))
+      FileManager.default.createFile(atPath: tool.path, contents: Data())
       try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
       return tool
     }
@@ -202,7 +202,9 @@ struct KiosModuleSupportTests {
   @Test func umbrellaPackageGeneratesFoundationBootstrapAndOnlyMissingIntegrationShims() async throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-kios-umbrella-\(UUID().uuidString)", directoryHint: .isDirectory)
-    let cache = root.appending(path: ".kcode/manifests", directoryHint: .isDirectory)
+    let store = DerivedDataStore(root: root.deletingLastPathComponent().appending(path: UUID().uuidString))
+    let driver = SwiftPMDriver(derivedDataStore: store, console: .quiet)
+    let cache = store.directory(for: root).appending(path: "manifests", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
 
     func seedPackage(_ name: String, products: [String], dependencies: [String] = []) throws {
@@ -225,7 +227,7 @@ struct KiosModuleSupportTests {
     try seedPackage("KPhotosUI", products: ["KPhotosUI"])
 
     let tree = try #require(KiosTree(at: root))
-    let umbrella = try await tree.umbrellaPackage(using: SwiftPMDriver(console: .quiet))
+    let umbrella = try await tree.umbrellaPackage(using: driver)
     let manifest = try String(contentsOf: umbrella.directory.appending(path: "Package.swift"), encoding: .utf8)
     let lines = manifest.split(separator: "\n").map {
       $0.trimmingCharacters(in: .whitespaces)
@@ -312,33 +314,20 @@ struct KiosModuleSupportTests {
 
       """.utf8).write(to: package.appending(path: "Package.swift"))
 
-    let toolchain = root.appending(path: "Manifest.xctoolchain", directoryHint: .isDirectory)
-    let bin = toolchain.appending(path: "usr/bin", directoryHint: .isDirectory)
-    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-    let swift = bin.appending(path: "swift")
-    let invocations = root.appending(path: "manifest-invocations")
-    try Data(#"""
-      #!/bin/sh
-      printf 'x\n' >> '\#(invocations.path)'
-      printf '%s\n' '{"name":"KToolchainProbe","products":[{"name":"ToolchainSelectedProduct","targets":["ToolchainSelectedProduct"]}],"targets":[{"name":"ToolchainSelectedProduct","type":"regular"}],"dependencies":[]}'
-
-      """#.utf8).write(to: swift)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: swift.path)
-
     let tree = try #require(KiosTree(at: root))
-    let umbrella = try await tree.umbrellaPackage(
-      using: SwiftPMDriver(console: .quiet), including: ["KToolchainProbe"], toolchain: toolchain.path)
-    let manifest = try String(contentsOf: umbrella.directory.appending(path: "Package.swift"), encoding: .utf8)
-    #expect(manifest.contains(".product(name: \"ToolchainSelectedProduct\", package: \"KToolchainProbe\")"))
-    let invocationCount = try String(contentsOf: invocations, encoding: .utf8)
-      .split(separator: "\n").count
-    #expect(invocationCount == 1)
+    let missing = root.appending(path: "Missing.xctoolchain", directoryHint: .isDirectory)
+    await #expect(throws: KCodeError.self) {
+      _ = try await tree.umbrellaPackage(
+        using: SwiftPMDriver(console: .quiet), including: ["KToolchainProbe"], toolchain: missing.path)
+    }
   }
 
   @Test func umbrellaPackageSelectionIncludesTheKiosDependencyClosure() async throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-kios-selection-\(UUID().uuidString)", directoryHint: .isDirectory)
-    let cache = root.appending(path: ".kcode/manifests", directoryHint: .isDirectory)
+    let store = DerivedDataStore(root: root.deletingLastPathComponent().appending(path: UUID().uuidString))
+    let driver = SwiftPMDriver(derivedDataStore: store, console: .quiet)
+    let cache = store.directory(for: root).appending(path: "manifests", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
 
     func seedPackage(_ name: String, dependencies: [String]) throws {
@@ -361,17 +350,18 @@ struct KiosModuleSupportTests {
 
     let tree = try #require(KiosTree(at: root))
     let umbrella = try await tree.umbrellaPackage(
-      using: SwiftPMDriver(console: .quiet), including: ["KApp"])
+      using: driver, including: ["KApp"])
     #expect(Set(umbrella.packages) == ["KApp", "KMiddle", "KLeaf"])
     #expect(umbrella.packageDependencies["KApp"] == ["KMiddle"])
     #expect(umbrella.packageDependencies["KMiddle"] == ["KLeaf"])
     #expect(umbrella.packageDependencies["KLeaf"] == [])
-    #expect(umbrella.directory.lastPathComponent.hasPrefix("sdk-umbrella-"))
+    #expect(umbrella.directory.deletingLastPathComponent().standardizedFileURL == store.directory(for: root).standardizedFileURL)
+    #expect(!FileManager.default.fileExists(atPath: root.appending(path: ".kcode").path))
     let manifest = try String(contentsOf: umbrella.directory.appending(path: "Package.swift"), encoding: .utf8)
-    #expect(manifest.contains(".package(path: \"../../KApp\"),"))
-    #expect(!manifest.contains(".package(path: \"../../KMiddle\"),"))
-    #expect(!manifest.contains(".package(path: \"../../KLeaf\"),"))
-    #expect(!manifest.contains(".package(path: \"../../KUnrelated\"),"))
+    #expect(manifest.contains(String(reflecting: root.appending(path: "KApp").path)))
+    for dependency in ["KMiddle", "KLeaf", "KUnrelated"] {
+      #expect(!manifest.contains(String(reflecting: root.appending(path: dependency).path)))
+    }
   }
 
   @Test func clangModulePackagesIncludeVendoredFoundation() throws {

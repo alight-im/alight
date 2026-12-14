@@ -4,6 +4,42 @@ import Testing
 
 @Suite("KiOS Clang modules")
 struct KiosClangModulesTests {
+  @Test func moduleSearchPathsReachOnlyTheSwiftImporter() {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "KosC/include")
+    let module = KiosClangModule(
+      name: "KosC", includeDirectory: directory, moduleMap: directory.appending(path: "module.modulemap"))
+    let flags = KiosClangModules.flags(for: [module])
+    let forwarded = flags.indices.dropLast().filter { flags[$0] == "-Xswiftc" }.map { flags[$0 + 1] }
+    #expect(forwarded.contains("-idirafter"))
+    #expect(forwarded.contains(directory.path))
+    for index in flags.indices where flags[index] == "-Xcc" {
+      #expect(index > 0 && flags[index - 1] == "-Xswiftc")
+    }
+  }
+
+  @Test func interfaceVerificationFindsGeneratedAndRelativeMaps() throws {
+    let fixture = try Fixture()
+    let headers = fixture.package.appending(path: "Sources/CGenerated/include", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: headers, withIntermediateDirectories: true)
+    let header = headers.appending(path: "CGenerated.h")
+    try Data("void probe(void);\n".utf8).write(to: header)
+    let generated = fixture.root.appending(path: "CGenerated.modulemap")
+    try Data("module CGenerated { umbrella header \"\(header.path)\" export * }\n".utf8)
+      .write(to: generated)
+    let local = try fixture.addIncludeTree("CLocal")
+    let modules = [
+      KiosClangModule(name: "CGenerated", includeDirectory: headers, moduleMap: generated),
+      KiosClangModule(name: "CLocal", includeDirectory: local, moduleMap: local.appending(path: "module.modulemap")),
+    ]
+    let flags = try KiosClangModules.interfaceSearchFlags(for: modules, scratchDirectory: fixture.root)
+    let root = URL(fileURLWithPath: try #require(flags.last))
+    for module in modules {
+      let lookup = root.appending(path: "\(module.name)/module.modulemap")
+      #expect(try Data(contentsOf: lookup) == Data(contentsOf: module.moduleMap))
+    }
+    #expect(!FileManager.default.fileExists(atPath: headers.appending(path: "module.modulemap").path))
+  }
+
   /// A throwaway tree with one framework package.
   struct Fixture {
     let root: URL
@@ -87,7 +123,8 @@ struct KiosClangModulesTests {
       for: BuildRequest(package: fixture.package),
       kiosModules: KiosModuleSet(directories: [modules], modules: []))
     #expect(command.arguments.contains("-fmodule-map-file=\(copiedMap.path)"))
-    #expect(command.arguments.contains("-I\(copiedInclude.path)"))
+    #expect(command.arguments.contains(copiedInclude.path))
+    #expect(!command.arguments.contains("-I\(copiedInclude.path)"))
     let testCommand = try driver.testCommand(
       for: BuildRequest(package: fixture.package),
       kiosModules: KiosModuleSet(directories: [modules], modules: []))
@@ -116,7 +153,8 @@ struct KiosClangModulesTests {
       for: BuildRequest(package: fixture.package),
       kiosModules: KiosModuleSet(directories: [modules], modules: []))
     #expect(command.arguments.contains("-fmodule-map-file=\(copiedMap.path)"))
-    #expect(command.arguments.contains("-I\(copiedInclude.path)"))
+    #expect(command.arguments.contains(copiedInclude.path))
+    #expect(!command.arguments.contains("-I\(copiedInclude.path)"))
   }
 
   @Test func nativeBuildsGeneratedTargetMapIsStagedWithoutCheckoutPaths() throws {
@@ -239,7 +277,8 @@ struct KiosClangModulesTests {
       for: BuildRequest(package: fixture.package),
       kiosModules: KiosModuleSet(directories: [modules], modules: []))
     #expect(command.arguments.contains("-fmodule-map-file=\(copiedMap.path)"))
-    #expect(command.arguments.contains("-I\(copiedInclude.path)"))
+    #expect(command.arguments.contains(copiedInclude.path))
+    #expect(!command.arguments.contains("-I\(copiedInclude.path)"))
   }
 
   @Test func sqliteShimUsesThePlatformHeaderAndIsPassedToClang() throws {
@@ -258,7 +297,8 @@ struct KiosClangModulesTests {
       for: BuildRequest(package: fixture.package),
       kiosModules: KiosModuleSet(directories: [modules], modules: []))
     #expect(command.arguments.contains("-fmodule-map-file=\(copiedMap.path)"))
-    #expect(command.arguments.contains("-I\(copiedInclude.path)"))
+    #expect(command.arguments.contains(copiedInclude.path))
+    #expect(!command.arguments.contains("-I\(copiedInclude.path)"))
   }
 
   @Test func generatedUmbrellaDirectoryIsStagedRelativeToTheCopiedHeaders() throws {

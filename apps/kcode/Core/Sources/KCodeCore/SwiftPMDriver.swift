@@ -532,20 +532,15 @@ public struct SwiftPMDriver: Sendable {
     let frameworkModules = Set(FrameworkAliases.all.map(\.kiosModule))
     let replacementModules = frameworkModules.union(["Foundation", "FoundationNetworking", "FoundationXML"])
     var flags = kiosModules.modules.isDisjoint(with: replacementModules) ? [] : ["-Xswiftc", "-DKIOS"]
-    // A package build that carries a KiOS framework compiles that framework in the same SwiftPM
-    // graph. It must therefore carry the framework ABI mode even when the framework-set SDK build
-    // is not the entry point.
-    flags += frameworkModules.isDisjoint(with: kiosModules.modules)
-      ? []
-      : [
-        "-Xswiftc", "-enable-library-evolution",
-        // Apple's integration modules are cross-import overlays (for example
-        // `_AppIntents_SwiftUI` when AppIntents and SwiftUI are both loaded).
-        // That module-shape rule is not specific to iOS-family destinations:
-        // native macOS apps such as Food Truck resolve the same overlay when
-        // compiling against the KiOS replacement modules.
-        "-Xswiftc", "-Xfrontend", "-Xswiftc", "-enable-cross-import-overlays",
-      ]
+    if !frameworkModules.isDisjoint(with: kiosModules.modules) {
+      // Cross-import overlays apply on the host and cross destinations alike.
+      flags += ["-Xswiftc", "-Xfrontend", "-Xswiftc", "-enable-cross-import-overlays"]
+      // Prebuilt frameworks already carry their ABI. Applying resilience
+      // to the client's entire graph breaks non-resilient dependencies.
+      if kiosModules.directories.isEmpty {
+        flags += ["-Xswiftc", "-enable-library-evolution"]
+      }
+    }
     flags += macroPluginFlags(kiosModules.macroPlugins)
     flags += openSourceFoundationFlags(modules: kiosModules.modules, destination: destination)
     for archive in kiosModules.linkerArchives {
@@ -554,6 +549,16 @@ public struct SwiftPMDriver: Sendable {
     flags += openSourceFoundationLinkFlags(
       modules: kiosModules.modules, destination: destination, environment: environment)
     return flags
+  }
+
+  // Swift Build's integrated driver bypasses SWIFT_EXEC. A module-set
+  // build needs the proxy for per-target deployment and tool isolation.
+  private static func selectingBuildSystem(_ request: BuildRequest, directories: [URL]) -> BuildRequest {
+    var request = request
+    if request.kiosAliasing, !directories.isEmpty, request.buildSystem == nil {
+      request.buildSystem = .native
+    }
+    return request
   }
 
   /// SwiftPM's job-count flags for a request. A non-positive count is
@@ -577,6 +582,7 @@ public struct SwiftPMDriver: Sendable {
     for request: BuildRequest,
     kiosModules: KiosModuleSet = .none
   ) throws -> Command {
+    let request = Self.selectingBuildSystem(request, directories: kiosModules.directories)
     var arguments = ["build", "--package-path", request.package.path,
                      "-c", request.configuration.swiftPMValue]
     if let buildSystem = request.buildSystem {
@@ -668,6 +674,7 @@ public struct SwiftPMDriver: Sendable {
     skip: String? = nil,
     kiosModules: KiosModuleSet = .none
   ) throws -> Command {
+    let request = Self.selectingBuildSystem(request, directories: kiosModules.directories)
     var arguments = ["test", "--package-path", request.package.path,
                      "-c", request.configuration.swiftPMValue]
     if let buildSystem = request.buildSystem {
@@ -821,6 +828,7 @@ public struct SwiftPMDriver: Sendable {
     arguments programArguments: [String] = [],
     kiosModules: KiosModuleSet = .none
   ) throws -> Command {
+    let request = Self.selectingBuildSystem(request, directories: kiosModules.directories)
     var arguments = ["run", "--package-path", request.package.path,
                      "-c", request.configuration.swiftPMValue]
     if let buildSystem = request.buildSystem {
@@ -974,6 +982,8 @@ public struct SwiftPMDriver: Sendable {
   /// A cross build's products live under its triple, so the destination's
   /// flags are part of the question.
   public func binPath(for request: BuildRequest) async throws -> URL {
+    let request = try Self.selectingBuildSystem(
+      request, directories: request.kiosAliasing ? kiosModuleDirectories(for: request) : [])
     var arguments = [
       "build", "--show-bin-path", "-c", request.configuration.swiftPMValue,
       "--package-path", request.package.path,
@@ -1458,22 +1468,27 @@ public struct SwiftPMDriver: Sendable {
   /// answer, so it does not pay for a package-manifest query before invoking
   /// SwiftPM.
   public func build(_ request: BuildRequest) async throws {
+    let command = try await preparedBuildCommand(for: request)
+    console(command.display)
+    let status = try await ProcessRunner.run(command) { console($0) }
+    guard status == 0 else {
+      throw KCodeError.commandFailed(command: command.display, status: status)
+    }
+  }
+
+  func preparedBuildCommand(for request: BuildRequest) async throws -> Command {
     try Self.requirePackage(at: request.package)
     let kiosModules: KiosModuleSet
     if request.kiosAliasing {
       let manifest = try await manifest(for: request.package, using: request)
       kiosModules = try await resolvableKiosModules(for: request, manifest: manifest)
       try invalidateKiosLinkedExecutables(
-        for: request, manifest: manifest, linkerArchives: kiosModules.linkerArchives)
+        for: Self.selectingBuildSystem(request, directories: kiosModules.directories),
+        manifest: manifest, linkerArchives: kiosModules.linkerArchives)
     } else {
       kiosModules = .none
     }
-    let command = try buildCommand(for: request, kiosModules: kiosModules)
-    console(command.display)
-    let status = try await ProcessRunner.run(command) { console($0) }
-    guard status == 0 else {
-      throw KCodeError.commandFailed(command: command.display, status: status)
-    }
+    return try buildCommand(for: request, kiosModules: kiosModules)
   }
 
   /// Products directories to inspect after a test build, with SwiftPM's own

@@ -4,6 +4,27 @@ import Testing
 
 @Suite("Swift compiler proxy")
 struct SwiftCompilerProxyTests {
+  #if !os(Windows)
+  @Test func launcherUsesTheCompilerIdentifiedByItsRuntime() throws {
+    let launcher = FileManager.default.temporaryDirectory
+      .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    let swift = launcher.appending(path: "swift")
+    let sibling = launcher.appending(path: "swiftc")
+    let installed = try #require(ExecutableLocator.find("swift"))
+    try FileManager.default.createDirectory(at: launcher, withIntermediateDirectories: true)
+    defer {
+      do { try FileManager.default.removeItem(at: launcher) }
+      catch { Issue.record("Could not remove launcher fixture \(error)") }
+    }
+    for link in [swift, sibling] {
+      try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: installed)
+    }
+    let compiler = try SwiftCompilerProxy.swiftCompiler(forSwift: swift.path)
+    #expect(compiler != sibling.path)
+    #expect(FileManager.default.isExecutableFile(atPath: compiler))
+  }
+  #endif
+
   /// A toolchain-shaped directory whose compiler exists beside `swift`, so
   /// proxy command construction never has to interrogate the machine's real
   /// toolchain. The test only needs the path resolution, not a compiler run.
@@ -16,7 +37,7 @@ struct SwiftCompilerProxyTests {
     try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
     for name in ["swift", "swiftc"] {
       let executable = bin.appending(path: name)
-      try Data("#!/bin/sh\nexit 1\n".utf8).write(to: executable)
+      try Data().write(to: executable)
       try FileManager.default.setAttributes(
         [.posixPermissions: 0o755], ofItemAtPath: executable.path)
     }
@@ -78,6 +99,7 @@ struct SwiftCompilerProxyTests {
         "-Xfrontend", "-import-module", "-Xfrontend", "Darwin",
         "-module-alias", "SwiftUI=KwiftUI",
         "-Xcc", "-I\(modules.path)/ClangModules/CK/include",
+        "-Xcc", "-idirafter", "-Xcc", "\(modules.path)/ClangModules/CK/include",
         "-Xcc", "-DKIOS_OPEN_SOURCE_FOUNDATION",
         "-Xcc", "-fmodule-map-file=\(modules.path)/ClangModules/CK/include/module.modulemap",
         "-Xlinker", "-L", "-Xlinker", modules.path,
@@ -101,6 +123,8 @@ struct SwiftCompilerProxyTests {
     #expect(!transformed.contains("\(modules.path)/libKiosFrameworkSet.a"))
     #expect(!transformed.contains("-fmodule-map-file=\(modules.path)/ClangModules/CK/include/module.modulemap"))
     #expect(!transformed.contains("-I\(modules.path)/ClangModules/CK/include"))
+    #expect(!transformed.contains("-idirafter"))
+    #expect(!transformed.contains("\(modules.path)/ClangModules/CK/include"))
     #expect(!transformed.contains("-L"))
     #expect(transformed.contains("-lc++"))
     #expect(!transformed.contains("-typecheck"))
@@ -149,7 +173,7 @@ struct SwiftCompilerProxyTests {
     #expect(transformed.contains("SwiftUI=KwiftUI"))
   }
 
-  @Test func harmonyAppKeepsOtherAliasesWhileDirectKGeometryModulesStayNamed() {
+  @Test func applicationKeepsGeometryAndUIAliases() {
     let transformed = SwiftCompilerProxy.transformArguments(
       [
         "-module-name", "HarmonyApp",
@@ -163,9 +187,9 @@ struct SwiftCompilerProxyTests {
       targetTriple: "arm64-apple-ios27.0-macabi",
       moduleDirectories: [targetModuleDirectory()])
 
-    #expect(!transformed.contains("CoreGraphics=KCoreGraphics"))
-    #expect(!transformed.contains("CoreImage=KCoreImage"))
-    #expect(!transformed.contains("ImageIO=KImageIO"))
+    #expect(transformed.contains("CoreGraphics=KCoreGraphics"))
+    #expect(transformed.contains("CoreImage=KCoreImage"))
+    #expect(transformed.contains("ImageIO=KImageIO"))
     #expect(transformed.contains("SwiftUI=KwiftUI"))
     #expect(transformed.contains("UIKit=KUIKit"))
   }
@@ -305,6 +329,25 @@ struct SwiftCompilerProxyTests {
     #expect(!transformed.contains("Security"))
   }
 
+  @Test func hostSDKRaisesOlderTargetsWithoutRewritingToolsOrNewerClients() {
+    let directory = targetModuleDirectory()
+    let alias = ["-module-alias", "SwiftUI=KwiftUI"]
+    let flags = ["-target", "arm64-apple-macos15.0", "-I", directory.path] + alias
+    let client = SwiftCompilerProxy.transformArguments(
+      flags, targetTriple: nil, moduleDirectories: [directory])
+    #expect(client.contains("arm64-apple-macosx" + Platform.macOS.defaultOSVersion))
+    #expect(client.contains("SwiftUI=KwiftUI"))
+    let newer = ["-target", "x86_64-apple-macosx99.0"] + alias
+    #expect(SwiftCompilerProxy.transformArguments(
+      newer, targetTriple: nil, moduleDirectories: [directory]) == newer)
+    let tool = SwiftCompilerProxy.transformArguments(
+      flags + ["-output-file-map", "debug/Parser-tool.build/output-file-map.json"],
+      targetTriple: nil, moduleDirectories: [directory])
+    #expect(tool.contains(flags[1]))
+    #expect(!tool.contains("SwiftUI=KwiftUI"))
+    #expect(!tool.contains(directory.path))
+  }
+
   @Test func tripleShapesIgnoreOperatingSystemVersionsButNotArchitectures() {
     #expect(SwiftCompilerProxy.sameTripleShape(
       "arm64-apple-ios12.0-macabi", "arm64-apple-ios27.0-macabi"))
@@ -366,6 +409,9 @@ struct SwiftCompilerProxyTests {
       kiosModules: KiosModuleSet(directories: [modules], modules: ["KwiftUI"]))
     #expect(host.environment["SWIFT_EXEC"]?.isEmpty == false)
     #expect(host.environment[SwiftCompilerProxy.targetTripleVariable] == "")
+    #expect(host.arguments.contains("SwiftUI=KwiftUI"))
+    #expect(host.arguments.contains(BuildSystem.native.rawValue))
+    #expect(!host.arguments.contains("-enable-library-evolution"))
 
     var crossWithoutModules = BuildRequest(package: FileManager.default.temporaryDirectory)
     crossWithoutModules.destination = Destination(platform: .macCatalyst)
