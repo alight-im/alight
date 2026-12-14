@@ -93,6 +93,7 @@
 
     func reclaimItem(_ item: FSItem) async throws {
       if let inode = await items.reclaim(item) {
+        await backing.finishCreation(inode)
         await backing.releaseOrphan(inode)
       }
     }
@@ -135,7 +136,8 @@
         let path: String
         switch type {
         case .file:
-          path = try await backing.create(parent, name: try text(of: name), mode: mode, exclusive: true, truncate: false)
+          path = try await backing.create(parent, name: try text(of: name), mode: mode, exclusive: true,
+                                          truncate: false, keepCreationOpen: true)
         case .directory:
           path = try await backing.mkdir(parent, name: try text(of: name), mode: mode)
         case .fifo:
@@ -550,7 +552,10 @@
       FSOpenItemResult(grantedCoherency: .noCache)
     }
 
-    func close(_ item: FSItem, context: FSContext) async {}
+    func close(_ item: FSItem, context: FSContext) async {
+      do { await backing.finishCreation(try await items.inode(of: item)) }
+      catch { Logger().debug("FSKit already reclaimed the closing item: \(error)") }
+    }
 
     func upgrade(
       _ item: FSItem, cacheMode: FSVolume.DataCacheMode, context: FSContext

@@ -1499,6 +1499,29 @@ private actor OpenBlobTable {
   }
 }
 
+/// A cross-volume move can create the destination with mode 000, write
+/// through that open and set the final permissions only after the copy.
+/// Preserve that descriptor without ever widening permissions on disk.
+private actor CreationDescriptors {
+  private var handles: [UInt64: FileHandle] = [:]
+
+  func keep(_ descriptor: Int32, for inode: UInt64) {
+    handles[inode] = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+  }
+
+  func duplicate(_ inode: UInt64, path: String) -> Int32? {
+    guard let handle = handles[inode] else { return nil }
+    let fd = handle.fileDescriptor
+    var file = stat(), named = stat()
+    guard fstat(fd, &file) == 0, lstat(path, &named) == 0,
+          file.st_dev == named.st_dev, file.st_ino == named.st_ino else { return nil }
+    let copy = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+    return copy < 0 ? nil : copy
+  }
+
+  func finish(_ inode: UInt64) { handles[inode] = nil }
+}
+
 /// One serialization slot per stripe (`backing.rs`'s `locks`): `fill` and
 /// `hydrate` serialize their on-disk mutation on it. The network operation
 /// that precedes the mutation is deliberately outside the lock: a download
@@ -1701,6 +1724,7 @@ public struct Backing: Sendable {
   private let listings = ListingFetches()
   /// Blobs held open for placeholders an `open` read from.
   private let openBlobs = OpenBlobTable()
+  private let createdFiles = CreationDescriptors()
   /// Every open and kernel reference a front end reported, for
   /// removed-while-used files.
   private let inodeUses = InodeUseTable()
@@ -2182,7 +2206,7 @@ public struct Backing: Sendable {
     let location = try await location(ofInode: inode)
     try await hydrate(inode: inode, at: location)
     let full = location.full.path(percentEncoded: false)
-    let descriptor = posixOpen(full, O_WRONLY)
+    let descriptor = try await writableDescriptor(inode, path: full)
     guard descriptor >= 0 else {
       throw FileSystemFailure.current("open", path: full)
     }
@@ -2216,7 +2240,7 @@ public struct Backing: Sendable {
       } else {
         try await hydrate(inode: inode, at: location)
       }
-      let descriptor = posixOpen(full.path(percentEncoded: false), O_WRONLY)
+      let descriptor = try await writableDescriptor(inode, path: full.path(percentEncoded: false))
       guard descriptor >= 0 else {
         throw FileSystemFailure.current("open", path: full.path(percentEncoded: false))
       }
@@ -2245,24 +2269,44 @@ public struct Backing: Sendable {
     }
   }
 
-  /// A new file; `exclusive` fails when one is there — `backing.rs`'s
-  /// `create`.
+  /// Create a file. An exclusive caller can retain its creating open for
+  /// restrictive modes until `finishCreation(_:)` ends its write access.
   public func create(
-    _ parentInode: UInt64, name: String, mode: UInt32, exclusive: Bool, truncate: Bool
+    _ parentInode: UInt64, name: String, mode: UInt32, exclusive: Bool, truncate: Bool,
+    keepCreationOpen: Bool = false
   ) async throws -> String {
     let path = try await child(parentInode, name: name)
     let full = fullPath(path)
     let flags = O_WRONLY | O_CREAT | (exclusive ? O_EXCL : 0) | (truncate ? O_TRUNC : 0)
-    let descriptor = posixOpen(full.path(percentEncoded: false), flags, 0o666)
+    let descriptor = posixOpen(full.path(percentEncoded: false), flags | O_CLOEXEC, mode_t(mode & 0o7777))
     guard descriptor >= 0 else {
       throw FileSystemFailure.current("create", path: full.path(percentEncoded: false))
     }
-    let result = fchmod(descriptor, mode_t(mode & 0o7777))
-    close(descriptor)
-    if result != 0 {
-      throw FileSystemFailure.current("set mode of", path: full.path(percentEncoded: false))
+    guard fchmod(descriptor, mode_t(mode & 0o7777)) == 0 else {
+      let error = FileSystemFailure.current("set mode of", path: full.path(percentEncoded: false))
+      close(descriptor)
+      throw error
+    }
+    if keepCreationOpen, exclusive, mode & 0o200 == 0 {
+      await createdFiles.keep(descriptor, for: await inode(for: path))
+    } else {
+      close(descriptor)
     }
     return path
+  }
+
+  /// End the original creating open. A later open must obey the file's mode.
+  public func finishCreation(_ inode: UInt64) async {
+    await createdFiles.finish(inode)
+  }
+
+  private func writableDescriptor(_ inode: UInt64, path: String, flags: Int32 = O_WRONLY) async throws -> Int32 {
+    let descriptor = posixOpen(path, flags | O_CLOEXEC)
+    if descriptor >= 0 { return descriptor }
+    let denied = errno == EACCES
+    let error = FileSystemFailure.current("open", path: path)
+    if denied, let held = await createdFiles.duplicate(inode, path: path) { return held }
+    throw error
   }
 
   /// `backing.rs`'s `mkdir`.
@@ -2584,7 +2628,7 @@ public struct Backing: Sendable {
     let location = try await location(ofInode: inode)
     try await hydrate(inode: inode, at: location)
     let full = location.full.path(percentEncoded: false)
-    let descriptor = posixOpen(full, O_RDWR)
+    let descriptor = try await writableDescriptor(inode, path: full, flags: O_RDWR)
     guard descriptor >= 0 else {
       throw FileSystemFailure.current("open", path: full)
     }

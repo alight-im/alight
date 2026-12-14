@@ -124,6 +124,25 @@ private func code(of body: () async throws -> Void) async -> Int32? {
 
 @Suite("build file operations")
 struct BuildFileOperationsTests {
+  @Test func aRestrictiveCreationModeDoesNotRevokeTheCreatingWrite() async throws {
+    let fixture = try BackingFixture()
+    defer { fixture.remove() }
+    let backing = fixture.backing
+    let path = try await backing.create(Backing.rootInode, name: "moving", mode: 0,
+                                        exclusive: true, truncate: false, keepCreationOpen: true)
+    let inode = await backing.inode(for: path)
+    try await backing.write(inode, offset: 0, data: Data("contents".utf8))
+    try await backing.set(inode, size: 7, mode: nil, accessed: nil, modified: nil)
+    await backing.finishCreation(inode)
+    if getuid() != 0 {
+      await #expect(throws: FileSystemFailure.self) {
+        try await backing.write(inode, offset: 0, data: Data("x".utf8))
+      }
+    }
+    try await backing.set(inode, size: nil, mode: 0o600, accessed: nil, modified: nil)
+    #expect(try await fixture.contents(of: inode) == "content")
+  }
+
   // MARK: removed while open
 
   /// FSKit: `removeItem` takes the name only; the item reads, writes and
