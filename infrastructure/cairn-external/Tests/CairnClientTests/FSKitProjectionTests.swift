@@ -6,9 +6,47 @@ import Testing
 @testable import CairnExternalFramework
 
 #if os(macOS)
+  import Darwin
 
   @Suite("FSKit mount recovery")
   struct FSKitProjectionTests {
+    /// Run against a disposable mounted workspace with the signed extension.
+    /// A single resident symlink used to interrupt refresh with EINVAL.
+    @available(macOS 27.0, *)
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CAIRN_TEST_FSKIT_ROOT"] != nil))
+    func refreshWithResidentSymbolicLinks() throws {
+      let path = try #require(ProcessInfo.processInfo.environment["CAIRN_TEST_FSKIT_ROOT"])
+      let physical = try #require(realpath(path, nil))
+      defer { free(physical) }
+      let root = URL(fileURLWithPath: String(cString: physical), isDirectory: true)
+      try #require(mountEntry(at: root)?.type == fsKitShortName)
+      let folder = root.appendingPathComponent("refresh-\(UUID().uuidString)", isDirectory: true)
+      let files = FileManager.default
+      try files.createDirectory(at: folder, withIntermediateDirectories: false)
+      defer { try? files.removeItem(at: folder) }
+      let target = folder.appendingPathComponent("target")
+      let content = Data("live".utf8)
+      try content.write(to: target)
+      let handle = try FileHandle(forReadingFrom: target)
+      defer { try? handle.close() }
+      let links = 1_000
+      for i in 0..<links {
+        let link = folder.appendingPathComponent("link-\(i)")
+        let destination = i.isMultiple(of: 2) ? "target" : "missing"
+        try files.createSymbolicLink(atPath: link.path, withDestinationPath: destination)
+        try #require(try files.destinationOfSymbolicLink(atPath: link.path) == destination)
+      }
+      var reply: UInt8 = 0
+      let elapsed = try ContinuousClock().measure {
+        let count = getxattr(root.path, FSKitProjection.refreshAttribute, &reply, 1, 0, 0)
+        if count < 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try #require(count == 1 && reply == 1)
+      }
+      print("FSKit cache refresh with \(links) symbolic links took \(elapsed)")
+      #expect(try handle.readToEnd() == content)
+      #expect(try Data(contentsOf: folder.appendingPathComponent("link-0")) == content)
+    }
+
     private func backingFolder(_ name: String) throws -> URL {
       let folder = FileManager.default.temporaryDirectory
         .appendingPathComponent("cairn-fskit-\(name)-\(UUID().uuidString)", isDirectory: true)

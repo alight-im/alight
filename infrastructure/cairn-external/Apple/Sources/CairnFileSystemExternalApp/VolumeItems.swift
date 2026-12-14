@@ -9,24 +9,27 @@
 
   @available(macOS 26.0, *)
   actor VolumeItems {
-    private var byInode: [UInt64: FSItem] = [:]
+    private var byInode: [UInt64: (item: FSItem, cacheable: Bool)] = [:]
     private var inodes: [ObjectIdentifier: UInt64] = [:]
 
-    /// Only items the kernel still holds can have cached attributes.
-    func residentInodes() -> [UInt64] { Array(byInode.keys) }
+    /// FSKit accepts data cache operations on files and directories only.
+    /// Capture the type at lookup so refresh needs no additional disk reads.
+    func cacheableInodes() -> [UInt64] {
+      byInode.compactMap { inode, entry in entry.cacheable ? inode : nil }
+    }
 
     func residentItem(_ inode: UInt64) throws -> FSItem {
-      guard let item = byInode[inode] else {
+      guard let item = byInode[inode]?.item else {
         throw fileSystemError(ESTALE, "the item was reclaimed during invalidation")
       }
       return item
     }
 
     /// The item for `inode`, made the first time it is asked for.
-    func item(for inode: UInt64) -> FSItem {
-      if let item = byInode[inode] { return item }
+    func item(for inode: UInt64, cacheable: Bool) -> FSItem {
+      if let item = byInode[inode]?.item { return item }
       let item = FSItem()
-      byInode[inode] = item
+      byInode[inode] = (item, cacheable)
       inodes[ObjectIdentifier(item)] = inode
       return item
     }

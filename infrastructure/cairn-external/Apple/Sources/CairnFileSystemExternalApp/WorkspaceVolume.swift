@@ -86,7 +86,7 @@
     func activate(options: FSTaskOptions) async throws -> FSItem {
       // Nothing from an earlier mount can still use a removed file.
       try backing.clearOrphans()
-      return await items.item(for: Backing.rootInode)
+      return await items.item(for: Backing.rootInode, cacheable: true)
     }
 
     func deactivate(options: FSDeactivateOptions = []) async throws {}
@@ -117,10 +117,11 @@
       try await translatingErrors("lookupItem") {
         let parent = try await items.inode(of: directory)
         let path = try await backing.child(parent, name: try text(of: name))
-        guard try FileStat.lookup(backing.fullPath(path)) != nil else {
+        guard let stat = try FileStat.lookup(backing.fullPath(path)) else {
           throw fileSystemError(ENOENT, "no \(path) in this workspace")
         }
-        return (await items.item(for: await backing.inode(for: path)), name)
+        return (await items.item(
+          for: await backing.inode(for: path), cacheable: stat.isFile || stat.isDirectory), name)
       }
     }
 
@@ -144,7 +145,8 @@
         default:
           throw fileSystemError(ENOTSUP, "Cairn keeps files, folders, links, pipes and sockets")
         }
-        return (await items.item(for: await backing.inode(for: path)), name)
+        return (await items.item(
+          for: await backing.inode(for: path), cacheable: type == .file || type == .directory), name)
       }
     }
 
@@ -156,7 +158,7 @@
         let parent = try await items.inode(of: directory)
         let path = try await backing.symlink(
           parent, name: try text(of: name), target: try text(of: contents))
-        return (await items.item(for: await backing.inode(for: path)), name)
+        return (await items.item(for: await backing.inode(for: path), cacheable: false), name)
       }
     }
 
@@ -426,7 +428,8 @@
         // Release the item actor before the kernel calls back into FSKit.
         // The root is serving this request. Invalidating it from within its
         // own callback conflicts with that operation.
-        for inode in await items.residentInodes() where inode != Backing.rootInode {
+        var firstFailure: Error?
+        for inode in await items.cacheableInodes() where inode != Backing.rootInode {
           let resident: FSItem
           do { resident = try await items.residentItem(inode) }
           catch let error as NSError where error.code == ESTALE { continue }
@@ -435,9 +438,11 @@
           ) {
             let error = failure as NSError
             if error.domain == NSPOSIXErrorDomain, error.code == ESTALE || error.code == ENOENT { continue }
-            throw failure
+            // A failure on one vnode must not strand unrelated cached files.
+            if firstFailure == nil { firstFailure = failure }
           }
         }
+        if let firstFailure { throw firstFailure }
         return Data([1])
       }
       return try await translatingErrors("xattr") {
