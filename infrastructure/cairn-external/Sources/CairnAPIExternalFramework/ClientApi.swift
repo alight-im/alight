@@ -34,7 +34,7 @@ public protocol ClientTransport: Sendable {
 /// moving gets up to an hour. The shorter idle bound is also the connect
 /// bound `URLSession` exposes: a blackholed server must fail into failover
 /// and backoff in seconds, not after minutes.
-private final class HeaderPreservingRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class RedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
   func urlSession(
     _ session: URLSession,
     task: URLSessionTask,
@@ -42,12 +42,9 @@ private final class HeaderPreservingRedirectDelegate: NSObject, URLSessionTaskDe
     newRequest request: URLRequest,
     completionHandler: @escaping (URLRequest?) -> Void
   ) {
-    var redirected = request
-    for (name, value) in task.originalRequest?.allHTTPHeaderFields ?? [:]
-    where redirected.value(forHTTPHeaderField: name) == nil {
-      redirected.setValue(value, forHTTPHeaderField: name)
-    }
-    completionHandler(redirected)
+    // Foundation can strip Authorization even after a delegate restores it.
+    // Issue a fresh request after validating the destination instead.
+    completionHandler(nil)
   }
 }
 
@@ -72,16 +69,42 @@ public struct URLSessionTransport: ClientTransport {
     #endif
     session = URLSession(
       configuration: configuration,
-      delegate: HeaderPreservingRedirectDelegate(),
+      delegate: RedirectDelegate(),
       delegateQueue: nil)
   }
 
+  /// Follow Cairn's immutable blob and tree redirects without sending
+  /// credentials or request bodies to another origin.
   public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-    let (data, response) = try await session.data(for: request)
-    guard let httpResponse = response as? HTTPURLResponse else {
-      throw ClientError("the response is not HTTP")
+    var current = request
+    for _ in 0...5 {
+      let (data, response) = try await session.data(for: current)
+      guard let http = response as? HTTPURLResponse else {
+        throw ClientError("the response is not HTTP")
+      }
+      guard let next = try Self.redirect(current, response: http) else { return (data, http) }
+      current = next
     }
-    return (data, httpResponse)
+    throw ClientError("too many Cairn redirects")
+  }
+
+  static func redirect(_ request: URLRequest, response: HTTPURLResponse) throws -> URLRequest? {
+    guard [301, 302, 303, 307, 308].contains(response.statusCode) else { return nil }
+    guard let origin = request.url, let location = response.value(forHTTPHeaderField: "Location"),
+      let target = URL(string: location, relativeTo: origin)?.absoluteURL,
+      target.scheme?.lowercased() == origin.scheme?.lowercased(),
+      target.host?.lowercased() == origin.host?.lowercased(),
+      target.port == origin.port, target.user == nil, target.password == nil
+    else { throw ClientError("refusing a redirect outside the Cairn server") }
+    var next = request
+    next.url = target
+    if response.statusCode == 303 || ([301, 302].contains(response.statusCode) && request.httpMethod == "POST") {
+      next.httpMethod = request.httpMethod == "HEAD" ? "HEAD" : "GET"
+      next.httpBody = nil
+      next.setValue(nil, forHTTPHeaderField: "Content-Length")
+      next.setValue(nil, forHTTPHeaderField: "Content-Type")
+    }
+    return next
   }
 }
 

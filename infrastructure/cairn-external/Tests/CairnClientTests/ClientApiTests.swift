@@ -9,6 +9,24 @@ import Testing
 @testable import CairnAPIExternalFramework
 @testable import CairnExternalFramework
 
+@Test func immutableRedirectKeepsAuthenticationWithinTheServer() throws {
+  let url = try #require(URL(string: "https://example.test/api/vcs/repos/repo/file?path=a"))
+  var request = URLRequest(url: url)
+  request.setValue("Bearer test", forHTTPHeaderField: "Authorization")
+  func redirect(_ location: String) throws -> URLRequest? {
+    let response = try #require(HTTPURLResponse(
+      url: url, statusCode: 307, httpVersion: nil, headerFields: ["Location": location]))
+    return try URLSessionTransport.redirect(request, response: response)
+  }
+  let destination = try redirect("/api/vcs/blobs/id")
+  let follow = try #require(destination)
+  #expect(follow.url?.path == "/api/vcs/blobs/id")
+  #expect(follow.value(forHTTPHeaderField: "Authorization") == request.value(forHTTPHeaderField: "Authorization"))
+  for other in ["//elsewhere.test/blob", "http://example.test/blob", "https://example.test:8443/blob"] {
+    #expect(throws: ClientError.self) { try redirect(other) }
+  }
+}
+
 /// Answers `ClientApi` requests without a server: each `Step` is one
 /// round-trip, and every request is recorded for pinning.
 private actor FakeTransport: ClientTransport {
