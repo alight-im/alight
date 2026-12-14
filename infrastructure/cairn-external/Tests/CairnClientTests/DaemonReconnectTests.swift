@@ -185,6 +185,21 @@ struct DaemonReconnectTests {
     try await daemon.handle("workspaces", .object([:])).array?.count ?? 0
   }
 
+  @Test func firstCommandWaitsForTheRegistryAndLooksUpOnlyPathComponents() async throws {
+    let (scratch, _, _, daemon) = try fixture("first-command", workspaces: 12)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let target = scratch.appendingPathComponent("w11")
+    let folder = target.appendingPathComponent("folder")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    let root = target.path(percentEncoded: false)
+    await daemon.startRestore()
+    let mount = try await daemon.find(folder.path(percentEncoded: false))
+    #expect(mount.workspaceId == "w11")
+    await #expect(throws: ClientError.self) { _ = try await daemon.find(root + "-sibling") }
+    _ = try await daemon.handle("unmount", .object(["root": .string(root)]))
+    await #expect(throws: ClientError.self) { _ = try await daemon.find(root) }
+  }
+
   /// A transient projection failure no longer strands the workspace until
   /// somebody mounts it again by hand. Restore finishes, the independent
   /// retry runs, and the workspace joins the daemon's live list.

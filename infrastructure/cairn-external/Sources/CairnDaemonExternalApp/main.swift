@@ -68,9 +68,7 @@ do {
 // Listen first: reconnecting every workspace can take a while, and a
 // `cairn` waiting on a daemon that is not answering yet would hang.
 // Commands for a workspace still reconnecting wait for it in `find`.
-Task {
-  await daemon.restore()
-}
+await daemon.startRestore()
 do {
   try await daemon.serve()
 } catch {

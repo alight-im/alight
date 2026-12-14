@@ -1474,6 +1474,16 @@ do {
       }
       let registrationAttempts = await registrations.attempts
       let mostActive = await registrations.mostActive
+      let queries = (0..<options.workspaces).map { index in
+        restoreRoots.appendingPathComponent("w\(index)").path(percentEncoded: false)
+      }
+      _ = try await measure(
+        label: options.label, caseName: "daemon-workspace-lookup", files: queries.count,
+        fileBytes: 0, repeatIndex: repeatIndex, changes: { $0 }
+      ) {
+        for path in queries { _ = try await daemon.find(path) }
+        return queries.count
+      }
       print(
         "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"daemon-restore-concurrency\",\"workspaces\":\(options.workspaces),\"repeat\":\(repeatIndex),\"registrations\":\(registrationAttempts),\"maxConcurrentRegistrations\":\(mostActive)}"
       )

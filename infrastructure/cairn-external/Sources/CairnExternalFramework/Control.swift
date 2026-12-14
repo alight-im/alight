@@ -1263,7 +1263,10 @@ public actor Daemon {
   private let binaryModified: Double?
   private let cache: BlobCache
   private let store: LocalStore
-  private var live: [Workspace] = []
+  private var liveByRoot: [String: Workspace] = [:]
+  private var rootByID: [String: String] = [:]
+  private var live: Dictionary<String, Workspace>.Values { liveByRoot.values }
+  private var loadingRoots = false
   /// Open FUSE sessions by workspace id. They must outlive `connect`:
   /// releasing one unmounts the projection.
   private var connections: [String: any ProjectionConnection] = [:]
@@ -1433,9 +1436,17 @@ public actor Daemon {
     self.workspaceUpkeep = workspaceUpkeep
   }
 
+  /// Mark the registry as loading before opening the control socket.
+  /// Commands arriving while records decode wait for a definitive lookup.
+  package func startRestore() {
+    loadingRoots = true
+    Task { await self.restore() }
+  }
+
   /// Reconnects every workspace mounted before.
   public func restore() async {
     restoring = true
+    loadingRoots = true
     // Workspace records at fleet scale hold large populated and fetched sets;
     // decoding them on the daemon actor would starve even `ping` for the whole
     // restore. Load them on the filesystem worker. Both root spellings are
@@ -1445,6 +1456,7 @@ public actor Daemon {
     pendingRoots = Set(states.filter { $0.pruned == nil }.flatMap { state in
       [state.root, state.requestedRoot].compactMap { $0 }.map { Control.norm($0) }
     })
+    loadingRoots = false
     await leaveFileProvider(states)
     // Moving workspaces out of File Provider rewrites both root fields, so
     // the pre-migration list is stale then. That migration is rare; reload
@@ -1940,7 +1952,7 @@ public actor Daemon {
       throw ClientError(
         "\(state.root) is still waiting for its File Provider data to move out")
     }
-    if let existing = live.first(where: { $0.workspaceId == state.id }) {
+    if let existing = liveWorkspace(id: state.id) {
       return existing
     }
     // A duplicate reconnect is not a failure storm: registration of the
@@ -1948,12 +1960,12 @@ public actor Daemon {
     // or two overlapping restore passes. Wait off the actor until that
     // attempt either enters `live` or releases its connect ownership.
     while connectingIds.contains(state.id) {
-      if let existing = live.first(where: { $0.workspaceId == state.id }) {
+      if let existing = liveWorkspace(id: state.id) {
         return existing
       }
       try await Task.sleep(nanoseconds: 100_000_000)
     }
-    if let existing = live.first(where: { $0.workspaceId == state.id }) {
+    if let existing = liveWorkspace(id: state.id) {
       return existing
     }
     connectingIds.insert(state.id)
@@ -1998,7 +2010,7 @@ public actor Daemon {
     // A full plain-folder workspace downloads every file in the background;
     // others start nothing.
     await mount.startBackgroundDownload()
-    if let existing = live.first(where: { $0.workspaceId == state.id }) {
+    if let existing = liveWorkspace(id: state.id) {
       // Two connects can race while their platform registrations are in
       // flight (a retry and an explicit mount, or a retry whose unmount did
       // not wait for it). Only the first may enter the machine's registry;
@@ -2016,51 +2028,51 @@ public actor Daemon {
       await abandonConnect(state, platform: platform, mount: mount)
       throw ClientError("\(state.root) was unmounted while it was reconnecting")
     }
-    live.append(mount)
+    let root = Control.norm(state.root)
+    if liveByRoot[root] != nil {
+      await mount.retire()
+      throw ClientError("a workspace is already connected at \(state.root)")
+    }
+    liveByRoot[root] = mount
+    rootByID[state.id] = root
     return mount
   }
 
-  /// The workspace containing `cwd`. Right after the daemon starts, the
-  /// workspaces mounted before are still reconnecting; when `cwd` is in
-  /// one not live yet, it is waited for rather than reported missing. Any
-  /// other folder is answered at once. Kept `nonisolated` so waiting
-  /// requests do not serialize on the actor.
-  nonisolated func find(_ cwd: String) async throws -> Workspace {
+  private func liveWorkspace(id: String) -> Workspace? {
+    rootByID[id].flatMap { liveByRoot[$0] }
+  }
+
+  private func removeLive(_ mount: Workspace) {
+    guard let root = rootByID[mount.workspaceId], liveByRoot[root] === mount else { return }
+    liveByRoot[root] = nil
+    rootByID[mount.workspaceId] = nil
+  }
+
+  /// Locate the most specific containing workspace without joining unrelated
+  /// workspace actors. Check readiness in the same actor turn as the lookup,
+  /// so a reconnect cannot finish between a miss and the decision to wait.
+  package func find(_ cwd: String) async throws -> Workspace {
     let deadline = ContinuousClock.now + .seconds(120)
+    let here = Control.norm(cwd)
     while true {
-      do {
-        let mount = try await findLive(cwd)
-        // A command for a workspace is a use of it.
+      if let mount = containingWorkspace(here) {
         mount.noteUse()
         return mount
-      } catch {
-        if await !stillReconnecting(cwd) || ContinuousClock.now > deadline {
-          throw error
-        }
-        try await Task.sleep(nanoseconds: 100_000_000)
       }
+      guard loadingRoots || pendingRoots.contains(where: { here == $0 || here.hasPrefix($0 + "\\") }),
+        ContinuousClock.now < deadline
+      else { throw ClientError("\(cwd) is not inside a Cairn workspace (see `cairn workspaces`)") }
+      try await Task.sleep(nanoseconds: 100_000_000)
     }
   }
 
-  /// Whether `cwd` is inside a workspace that is still reconnecting.
-  private func stillReconnecting(_ cwd: String) -> Bool {
-    let here = Control.norm(cwd)
-    return pendingRoots.contains { root in here == root || here.hasPrefix(root + "\\") }
-  }
-
-  private func findLive(_ cwd: String) async throws -> Workspace {
-    let here = Control.norm(cwd)
-    var best: (length: Int, mount: Workspace)? = nil
-    for mount in live {
-      let root = Control.norm(await mount.root().path(percentEncoded: false))
-      if here == root || here.hasPrefix(root + "\\"), root.count > (best?.length ?? -1) {
-        best = (root.count, mount)
-      }
+  private func containingWorkspace(_ normalized: String) -> Workspace? {
+    var path = normalized[...]
+    while true {
+      if let mount = liveByRoot[String(path)] { return mount }
+      guard let separator = path.lastIndex(of: "\\") else { return nil }
+      path = path[..<separator]
     }
-    guard let best else {
-      throw ClientError("\(cwd) is not inside a Cairn workspace (see `cairn workspaces`)")
-    }
-    return best.mount
   }
 
   private func mountWorkspace(_ body: JSONValue) async throws -> JSONValue {
@@ -2244,7 +2256,7 @@ public actor Daemon {
     // here, and `connect` revalidates its record before entering `live` so
     // an in-flight registration cannot resurrect it.
     let mount: Workspace
-    if let liveMount = try? await findLive(cwd) {
+    if let liveMount = containingWorkspace(Control.norm(cwd)) {
       mount = liveMount
     } else {
       guard let state = storedWorkspace(containing: cwd) else {
@@ -2332,13 +2344,7 @@ public actor Daemon {
     // leaves nothing of Cairn's behind but the folder itself.
     store.removeDerivedState(id: state.id, includingLock: true)
     WorkspaceActivity(store: store).forget(id: state.id)
-    var kept: [Workspace] = []
-    for entry in live {
-      if await entry.state().id != state.id {
-        kept.append(entry)
-      }
-    }
-    live = kept
+    removeLive(mount)
     return .object(["root": .string(state.root), "repo": .string(state.repo)])
   }
 
@@ -2733,11 +2739,7 @@ public actor Daemon {
       state.requestedRoot = state.root
       state.projection = .fskit
       try store.saveWorkspace(state)
-      var kept: [Workspace] = []
-      for entry in live where entry !== mount {
-        kept.append(entry)
-      }
-      live = kept
+      removeLive(mount)
       do {
         _ = try await connect(state)
       } catch {
@@ -2755,7 +2757,7 @@ public actor Daemon {
             underlying: error)
         }
         try store.saveWorkspace(plain)
-        live.removeAll { $0 === mount }
+        removeLive(mount)
         _ = try await connect(plain)
         throw ClientError("the Cairn file system did not mount; the workspace stays a plain folder", underlying: error)
       }
@@ -2784,11 +2786,7 @@ public actor Daemon {
         throw ClientError("a push, sync or fetch is running in this workspace; convert it once that is done")
       }
       await mount.retire()
-      var kept: [Workspace] = []
-      for entry in live where entry !== mount {
-        kept.append(entry)
-      }
-      live = kept
+      removeLive(mount)
       let root = state.rootURL
       do {
         try await unmountVolume(at: root)
@@ -3036,7 +3034,7 @@ public actor Daemon {
     while !stopping, !upkeepQueue.isEmpty {
       let mount = upkeepQueue.removeFirst()
       upkeepQueued.remove(mount.workspaceId)
-      guard live.contains(where: { $0 === mount }) else { continue }
+      guard liveWorkspace(id: mount.workspaceId) === mount else { continue }
       upkeepInFlight.insert(mount.workspaceId)
       return mount
     }
@@ -3414,11 +3412,7 @@ public actor Daemon {
     record.populated = []
     record.fetched = []
     try store.saveWorkspace(record)
-    var kept: [Workspace] = []
-    for entry in live where await entry.state().id != state.id {
-      kept.append(entry)
-    }
-    live = kept
+    removeLive(mount)
     return freed
   }
 
