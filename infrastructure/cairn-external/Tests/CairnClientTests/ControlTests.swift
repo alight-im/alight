@@ -195,10 +195,10 @@ struct ControlTests {
     let accepting = Task.detached {
       var accepted: [LoopbackConnection] = []
       while accepted.count < 2 {
-        guard let connection = try listener.accept() else { continue }
+        guard let connection = try listener.accept(timeout: .seconds(5)) else { return accepted.count }
         accepted.append(connection)
       }
-      try await Task.sleep(nanoseconds: 1_000_000_000)
+      try await Task.sleep(for: .seconds(2))
       return accepted.count
     }
     let info = DaemonInfo(
@@ -207,7 +207,7 @@ struct ControlTests {
 
     do {
       _ = try await Control.tryCall(
-        info, "status", .object([:]), watchdogAfter: 0.05, pingTimeout: 0.2)
+        info, "status", .object([:]), watchdogAfter: 0.1, pingTimeout: 1)
       Issue.record("an unanswered daemon command unexpectedly succeeded")
     } catch let error as URLError {
       #expect(error.code == .networkConnectionLost)

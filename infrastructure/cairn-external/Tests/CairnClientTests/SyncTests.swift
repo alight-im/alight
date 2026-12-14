@@ -30,8 +30,11 @@ actor HistoryApi: WorkspaceApi {
   private(set) var treeReads: [UInt64] = []
   private(set) var offeredUploads: [String] = []
 
-  init(_ snapshots: [UInt64: [String: FakeFile]]) {
+  let directoryIDs: [UInt64: [String: String]]
+
+  init(_ snapshots: [UInt64: [String: FakeFile]], directoryIDs: [UInt64: [String: String]] = [:]) {
     self.snapshots = snapshots
+    self.directoryIDs = directoryIDs
   }
 
   var latest: UInt64 { snapshots.keys.max() ?? 0 }
@@ -117,7 +120,8 @@ actor HistoryApi: WorkspaceApi {
         let file = snapshot[key]!
         names[String(parts[0])] =
           parts.count > 1
-          ? ("dir", "") : (file.link ? "link" : "file", blobId(of: file.bytes))
+          ? ("dir", directoryIDs[at]?[String(parts[0])] ?? "")
+          : (file.link ? "link" : "file", blobId(of: file.bytes))
       }
       if names.isEmpty && !folder.isEmpty {
         throw ClientError("folder not found", httpStatus: 404)
@@ -348,6 +352,61 @@ struct MoveAwareSyncTests {
 
 @Suite("sync downloads into fetched folders")
 struct SyncHydrationTests {
+  @Test func syncAdvancesUnopenedTreesWithoutCreatingPhantomChanges() async throws {
+    let before = String(repeating: "a", count: 64)
+    let after = String(repeating: "b", count: 64)
+    let api = HistoryApi([
+      1: ["src/sub/file": text("old"), "gone/file": text("old")],
+      2: ["src/sub/file": text("new"), "src/added": text("new")],
+    ], directoryIDs: [1: ["src": before, "gone": before], 2: ["src": after]])
+    let fixture = try makeWorkspace(api, base: 1, filled: [:])
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    let source = fixture.root.appendingPathComponent("src")
+    let gone = fixture.root.appendingPathComponent("gone")
+    for folder in [source, gone] {
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+      try setXattr(folder, BackingAttributes.unfilled, Data(before.utf8))
+    }
+    _ = try await fixture.workspace.sync()
+    #expect(try await fixture.workspace.status().changes.isEmpty)
+    #expect(getXattr(source, BackingAttributes.unfilled) == Data(after.utf8))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: source.path).isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: gone.path))
+  }
+
+  @Test func interruptedTreeAdvanceRestoresThePreviousMarker() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = LocalStore(home: root.appendingPathComponent("home"))
+    let state = WorkspaceState(id: "test", repo: "repo", root: root.path, base: 1)
+    let child = root.appendingPathComponent("child")
+    try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+    try setXattr(child, BackingAttributes.unfilled, Data("previous".utf8))
+    var journal = try SyncJournal(state: state, store: store)
+    try journal.advanceTree("child", from: "previous", to: "changed")
+    try SyncJournal.recover(state: state, store: store)
+    #expect(getXattr(child, BackingAttributes.unfilled) == Data("previous".utf8))
+  }
+
+  @Test func abortReturnsAnUnopenedDirectoryToItsOriginalTree() async throws {
+    let before = String(repeating: "a", count: 64)
+    let after = String(repeating: "b", count: 64)
+    let api = HistoryApi([
+      1: ["src/file": text("old"), "edited": text("base\n")],
+      2: ["src/file": text("new"), "edited": text("main\n")],
+    ], directoryIDs: [1: ["src": before], 2: ["src": after]])
+    let fixture = try makeWorkspace(api, base: 1, filled: ["edited": text("mine\n")])
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    let source = fixture.root.appendingPathComponent("src")
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+    try setXattr(source, BackingAttributes.unfilled, Data(before.utf8))
+    _ = try await fixture.workspace.sync()
+    _ = try await fixture.workspace.abortSync()
+    #expect(getXattr(source, BackingAttributes.unfilled) == Data(before.utf8))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: source.path).isEmpty)
+    #expect(try await fixture.workspace.status().changes.map(\.path) == ["edited"])
+  }
+
   @Test func testNewAndChangedFilesInFetchedFoldersAreDownloaded() async throws {
     let api = HistoryApi([
       1: ["lib/a.swift": text("a1\n"), "other/x.swift": text("x\n")],

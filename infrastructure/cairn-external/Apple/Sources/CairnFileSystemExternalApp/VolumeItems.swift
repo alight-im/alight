@@ -12,6 +12,16 @@
     private var byInode: [UInt64: FSItem] = [:]
     private var inodes: [ObjectIdentifier: UInt64] = [:]
 
+    /// Only items the kernel still holds can have cached attributes.
+    func residentInodes() -> [UInt64] { Array(byInode.keys) }
+
+    func residentItem(_ inode: UInt64) throws -> FSItem {
+      guard let item = byInode[inode] else {
+        throw fileSystemError(ESTALE, "the item was reclaimed during invalidation")
+      }
+      return item
+    }
+
     /// The item for `inode`, made the first time it is asked for.
     func item(for inode: UInt64) -> FSItem {
       if let item = byInode[inode] { return item }

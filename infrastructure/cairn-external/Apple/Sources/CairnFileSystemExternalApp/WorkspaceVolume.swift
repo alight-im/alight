@@ -419,7 +419,28 @@
     /// Kept on the backing folder's files, natively: without this the
     /// kernel stores them in AppleDouble `._` files beside each one.
     func xattr(named name: FSFileName, of item: FSItem) async throws -> Data {
-      try await translatingErrors("xattr") {
+      if #available(macOS 27.0, *), try text(of: name) == FSKitProjection.refreshAttribute,
+        try await items.inode(of: item) == Backing.rootInode
+      {
+        // The daemon has committed backing changes outside this volume.
+        // Release the item actor before the kernel calls back into FSKit.
+        // The root is serving this request. Invalidating it from within its
+        // own callback conflicts with that operation.
+        for inode in await items.residentInodes() where inode != Backing.rootInode {
+          let resident: FSItem
+          do { resident = try await items.residentItem(inode) }
+          catch let error as NSError where error.code == ESTALE { continue }
+          if let failure = setCacheState(
+            for: resident, cacheMode: .none, coherencyType: .noCache, action: .pushInvalidate
+          ) {
+            let error = failure as NSError
+            if error.domain == NSPOSIXErrorDomain, error.code == ESTALE || error.code == ENOENT { continue }
+            throw failure
+          }
+        }
+        return Data([1])
+      }
+      return try await translatingErrors("xattr") {
         try await backing.extendedAttribute(
           named: try text(of: name), ofInode: try await items.inode(of: item))
       }
@@ -509,6 +530,27 @@
       throw error
     } catch {
       throw fileSystemError(posixErrorCode(of: error), "\(error)")
+    }
+  }
+#endif
+
+#if canImport(FSKit)
+  /// Bytes already live in Cairn's content cache. A second writable copy
+  /// in the kernel would race a sync that replaces the backing file.
+  @available(macOS 27.0, *)
+  extension WorkspaceVolume: FSVolume.DataCacheHandler {
+    func open(
+      _ item: FSItem, modes: FSVolume.OpenModes, cacheMode: FSVolume.DataCacheMode, context: FSContext
+    ) async throws -> FSOpenItemResult {
+      FSOpenItemResult(grantedCoherency: .noCache)
+    }
+
+    func close(_ item: FSItem, context: FSContext) async {}
+
+    func upgrade(
+      _ item: FSItem, cacheMode: FSVolume.DataCacheMode, context: FSContext
+    ) async throws -> FSUpgradeItemResult {
+      FSUpgradeItemResult(grantedCoherency: .noCache)
     }
   }
 #endif

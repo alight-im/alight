@@ -18,7 +18,7 @@ struct SyncJournal: Sendable {
 
   private struct Record: Codable {
     enum Before: String, Codable {
-      case absent, file, emptyDirectory
+      case absent, file, emptyDirectory, treeMarker
     }
 
     var path: String
@@ -82,6 +82,11 @@ struct SyncJournal: Sendable {
           let full = try checkedPath(record.path, in: state.filesRootURL)
           let backup = url.deletingPathExtension().appendingPathExtension("backup")
           switch record.before {
+          case .treeMarker:
+            guard let previous = record.placeholder, try FileStat.lookup(full)?.isDirectory == true else {
+              throw ClientError("cannot restore tree marker at \(record.path)")
+            }
+            try setXattr(full, BackingAttributes.unfilled, Data(previous.utf8))
           case .emptyDirectory:
             if try FileStat.lookup(full) == nil {
               try manager.copyItem(at: backup, to: full)
@@ -135,6 +140,17 @@ struct SyncJournal: Sendable {
 
   mutating func recordDirectoryRemoval(_ path: String) throws {
     try record(path, before: .emptyDirectory, copy: Self.checkedPath(path, in: root))
+  }
+
+  /// A lazy directory changes tree identity without reading any descendants.
+  mutating func advanceTree(_ path: String, from previous: String, to incoming: String) throws {
+    let full = try Self.checkedPath(path, in: root)
+    guard try FileStat.lookup(full)?.isDirectory == true,
+      getXattr(full, BackingAttributes.unfilled) == Data(previous.utf8),
+      listDirectory(full)?.isEmpty == true
+    else { throw ClientError("workspace folder changed during sync at \(path)") }
+    try record(path, before: .treeMarker, placeholder: previous)
+    try setXattr(full, BackingAttributes.unfilled, Data(incoming.utf8))
   }
 
   /// Creates only missing ancestors. Projection placeholders already on

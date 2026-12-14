@@ -4221,6 +4221,9 @@ public actor Workspace {
     var updated = 0
     var placed = Set<String>()
     var moveQuestions: [MoveQuestion] = []
+    // Memoize the first unfilled ancestor once per changed directory.
+    // Descendants of such a folder are represented by its tree ID alone.
+    var lazyDirectories: [String: Bool] = [:]
     // Paths whose local side, kept for `merge --abort`, is a link.
     var restoreLinks = Set<String>()
     let upstreamItems = upstream["items"]?.array ?? []
@@ -4236,6 +4239,12 @@ public actor Workspace {
       if !view.covers(path) { continue }
       updated += 1
       let mine = local[path]
+      if mine == nil, !st.full, !hydrate.contains(path), !st.populated.contains(parent(path)),
+        try await advanceLazyDirectory(
+          parent(path), state: st, to: main, checked: &lazyDirectories, journal: &journal)
+      {
+        continue
+      }
       if mine != nil, editBase != st.base {
         let landed = try await view.entry(api: api, at: editBase, path: path)
           .flatMap { $0.isDirectory ? nil : $0.id }
@@ -4492,6 +4501,47 @@ public actor Workspace {
     ])
   }
 
+  /// Keep an unopened subtree lazy while moving its marker to the new base.
+  /// A copied marker can represent a local edit. Only advance a marker
+  /// matching the previous tree at this path, and never cross a local link.
+  private func advanceLazyDirectory(
+    _ directory: String, state: WorkspaceState, to main: UInt64,
+    checked: inout [String: Bool], journal: inout SyncJournal
+  ) async throws -> Bool {
+    if let answer = checked[directory] { return answer }
+    var current = directory
+    var chain: [String] = []
+    while !current.isEmpty, !state.populated.contains(current), checked[current] == nil {
+      chain.append(current)
+      current = parent(current)
+    }
+    var covered = checked[current] == true
+    for path in chain.reversed() {
+      defer { checked[path] = covered }
+      if covered { continue }
+      let full = diskPath(state.filesRootURL, path)
+      guard !linkOnTheWay(state.filesRootURL, path),
+        try FileStat.lookup(full)?.isDirectory == true,
+        let marker = Self.unfilledTreeId(full), listDirectory(full)?.isEmpty == true,
+        let previous = try await view.entry(api: api, at: state.base, path: path),
+        previous.isDirectory, previous.id == marker
+      else { continue }
+      let incoming = try await view.entry(api: api, at: main, path: path)
+      if let incoming, incoming.isDirectory {
+        if incoming.id != marker {
+          try journal.advanceTree(path, from: marker, to: incoming.id)
+        }
+      } else {
+        try journal.recordDirectoryRemoval(path)
+        guard rmdir(full.path(percentEncoded: false)) == 0 else {
+          throw posixFailure("remove vacant placeholder directory", path: full)
+        }
+      }
+      covered = true
+    }
+    return covered
+  }
+
   /// Folders among `folders` that are populated and hold only downloaded
   /// files: someone fetched them, so what main adds there must be on disk
   /// too, not a placeholder a build cannot see.
@@ -4561,6 +4611,7 @@ public actor Workspace {
     try await acquireOperation()
     defer { releaseOperation() }
     let st = state()
+    try SyncJournal.recover(state: st, store: store)
     guard let merge = st.merge else {
       throw ClientError("no sync is waiting on conflicts; there is nothing to abort")
     }
@@ -4581,6 +4632,12 @@ public actor Workspace {
     // sync wrote them: an abort leaves no placeholder where a file was.
     let downloaded = st.full ? Set<String>() : downloadedFolders(st, among: Set(touched.map(parent)))
     var placed = Set<String>()
+    var lazyDirectories: [String: Bool] = [:]
+    var journal = try SyncJournal(state: st, store: store)
+    defer {
+      do { try SyncJournal.recover(state: state(), store: store) }
+      catch { noteFailure("recover unopened directories after abort", error) }
+    }
     var restored = 0
     for path in touched {
       if path.isEmpty || !view.covers(path) { continue }
@@ -4603,6 +4660,12 @@ public actor Workspace {
           }
         }
       case .none:
+        if !st.full, !st.populated.contains(parent(path)),
+          try await advanceLazyDirectory(
+            parent(path), state: st, to: merge.from, checked: &lazyDirectories, journal: &journal)
+        {
+          continue
+        }
         if let entry = try await view.entry(api: api, at: merge.from, path: path),
           !entry.isDirectory
         {
@@ -4695,7 +4758,9 @@ public actor Workspace {
       try Task.checkCancellation()
       try await writeSide(st, path: path, conflict: conflict, theirs: theirs)
     }
-    return try await finishResolution(st, paths: picked.map(\.key), remember: remember)
+    let done = try await finishResolution(st, paths: picked.map(\.key), remember: remember)
+    if st.projection == .fskit { await platform.changed(workspace: self) }
+    return done
   }
 
   private func writeSide(_ st: WorkspaceState, path: String, conflict: Conflict, theirs: Bool) async throws {

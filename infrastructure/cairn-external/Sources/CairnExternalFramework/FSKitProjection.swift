@@ -123,7 +123,27 @@ import Foundation
       return FSKitConnection(root: state.rootURL)
     }
 
-    public func changed(workspace: Workspace) async {}
+    /// Reading this virtual root attribute waits for the mounted extension
+    /// to drop stale file sizes, directory names and data after a commit.
+    public static let refreshAttribute = "user.cairn.refresh"
+
+    public func changed(workspace: Workspace) async {
+      guard #available(macOS 27.0, *) else { return }
+      let state = await workspace.state()
+      guard let mounted = mountEntry(at: state.rootURL), let files = state.filesURL,
+        isCairnMount(type: mounted.type, source: mounted.source, backing: files)
+      else { return }
+      do {
+        try await withinBoundedWait(.seconds(10), timeout: ClientError("FSKit cache refresh timed out")) {
+          var reply: UInt8 = 0
+          guard getxattr(state.root, Self.refreshAttribute, &reply, 1, 0, 0) == 1, reply == 1 else {
+            throw posixFailure("refresh", path: state.rootURL)
+          }
+        }
+      } catch {
+        noteFailure("refresh FSKit \(state.root)", error)
+      }
+    }
 
     public func createPlaceholders(in directory: URL, entries: [ViewEntry]) async throws {
       try await shadow.createPlaceholders(in: directory, entries: entries)
