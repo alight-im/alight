@@ -11,7 +11,7 @@ Alight is a monorepo. Its Tessera OS package directories under
 `tessera-packages/` (including the `tessera` system integration directory)
 each own a `RELEASE.md`, but share a single
 `tessera-packages/RELEASE_TEMPLATE.md` and the single
-`tools/start_release_week.py` rotation script. Do not copy the template or script
+`tools/release-week` Swift package. Do not copy the template or tool
 into individual Tessera packages.
 
 Existing release-tracked projects in `apps/`, `kira-packages/`, `languages/`
@@ -772,26 +772,26 @@ action, never part of documentation rollover.
 Release weeks run **Monday–Sunday, Europe/Paris**. The heading uses the
 `YY.month.week-of-month` convention, with weeks capped at 4.
 
-1. Preview the rollover from the monorepo root:
+1. Preview the rollover from the monorepo root with the `release-week` executable built from `tools/release-week`.
 
    ```bash
-   python3 tools/start_release_week.py
+   release-week
    ```
 
 2. When ready, create the new weekly Markdown drafts:
 
    ```bash
-   python3 tools/start_release_week.py --apply
+   release-week --apply
    ```
 
 3. Replace template comments with completed work and remove empty sections.
    Check the notes, independently of CI manifest versions:
 
    ```bash
-   python3 tools/start_release_week.py --check
+   release-week --check
    ```
 
-Use `--date 2026-11-09` to preview the following week. The script leaves
+Use `--date 2026-11-09` to preview the following week. The tool leaves
 already-current `RELEASE.md` files unchanged and refuses to write anything
 when template checks fail. It never resets Cairn, touches source files,
 updates package manifests, or publishes a release.
