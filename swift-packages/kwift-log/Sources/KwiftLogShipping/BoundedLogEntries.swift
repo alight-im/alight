@@ -1,114 +1,106 @@
 import Foundation
 
-/// The bounded, ordered entry buffer behind ``HTTPLogShipper``.
-///
-/// Entries live here, not in an unbounded asynchronous stream, while the
-/// shipper waits for the service. Writes are synchronous and lock-protected
-/// because a logging backend cannot suspend. Once the buffer is full the
-/// oldest entry is dropped before the new one is admitted. The head offset
-/// and periodic compaction keep both appending and dropping amortized O(1)
-/// while capping the array at twice the entry limit.
+/// A synchronous logging backend cannot suspend. The lock protects only
+/// the ring and its counters. Retired slots release their strings at once,
+/// including during a prolonged outage with no reader.
 final class BoundedLogEntries: @unchecked Sendable {
   private let lock = NSLock()
-  private var stored: [String] = []
+  private var stored: [String?]
   private var head = 0
+  private var count = 0
+  private var bytes = 0
   private var finished = false
   private var dropped = 0
+  private let byteLimit: Int
+  private let entryLimit: Int
 
-  /// The most entries the buffer holds.
-  let limit: Int
-
-  init(limit: Int) {
-    precondition(limit > 0, "a log shipping buffer must hold at least one entry")
-    self.limit = limit
+  init(limit: Int, byteLimit: Int = 2 << 20, entryLimit: Int = 4 << 10) {
+    precondition(limit > 0 && byteLimit > 0 && entryLimit > 0)
+    stored = Array(repeating: nil, count: limit)
+    self.byteLimit = byteLimit
+    self.entryLimit = min(entryLimit, byteLimit)
   }
 
-  /// Entries currently waiting, including ones whose first send failed.
-  var count: Int {
-    lock.lock()
-    defer { lock.unlock() }
-    return stored.count - head
-  }
-
-  /// Entries dropped because the buffer was full, since startup.
+  /// Entries evicted by either the byte or the count bound.
   var droppedCount: Int {
     lock.lock()
     defer { lock.unlock() }
     return dropped
   }
 
-  /// Appends `entry`. When full, the oldest waiting entry is dropped first.
-  /// Returns false only after the shipper has finished accepting entries.
+  /// Keep the beginning of an oversized event, ending at a scalar boundary.
+  /// The original stays available on the process's standard error.
+  private func bounded(_ entry: String) -> String {
+    guard entry.utf8.count > entryLimit else { return entry }
+    let marker = entryLimit >= 3 ? "…" : ""
+    var result = ""
+    var remaining = entryLimit - marker.utf8.count
+    for scalar in entry.unicodeScalars {
+      remaining -= scalar.utf8.count
+      if remaining < 0 { break }
+      result.unicodeScalars.append(scalar)
+    }
+    return result + marker
+  }
+
   @discardableResult
   func append(_ entry: String) -> Bool {
+    let line = bounded(entry)
+    let size = line.utf8.count
     lock.lock()
     defer { lock.unlock() }
     guard !finished else { return false }
-    if stored.count - head >= limit {
-      head += 1
+    while count == stored.count || size > byteLimit - bytes {
+      removeFirst()
       dropped += 1
-      compactLocked()
     }
-    stored.append(entry)
+    stored[(head + count) % stored.count] = line
+    count += 1
+    bytes += size
     return true
   }
 
-  /// Takes up to `limit` oldest entries in send order for one network
-  /// attempt. They leave the buffer while in flight so a full buffer cannot
-  /// drop them underneath the attempt; a failed attempt puts them back with
-  /// ``requeueFront(_:)``.
-  func takeFirst(limit: Int) -> [String] {
+  private func removeFirst() {
+    bytes -= stored[head]?.utf8.count ?? 0
+    stored[head] = nil
+    head = (head + 1) % stored.count
+    count -= 1
+  }
+
+  /// Upper bound for one JSON string, including quotes and a separator.
+  /// Measure only as a line leaves the buffer. Most entries during a
+  /// sustained outage will be evicted without any encoding work.
+  private static func encodedSize(_ line: String) -> Int {
+    line.utf8.reduce(3) { size, byte in
+      switch byte {
+      case 0...31: size + 6
+      case 34, 47, 92: size + 2
+      default: size + 1
+      }
+    }
+  }
+
+  /// The caller reserves space for the envelope and retains the encoded
+  /// batch separately until accepted or retired.
+  func takeFirst(limit: Int, encodedByteLimit: Int = .max) -> [String] {
     lock.lock()
     defer { lock.unlock() }
-    let count = min(limit, stored.count - head)
-    guard count > 0 else { return [] }
-    let batch = Array(stored[head..<(head + count)])
-    head += count
-    compactLocked()
+    var remaining = encodedByteLimit
+    var batch: [String] = []
+    while batch.count < limit, let line = stored[head] {
+      let cost = Self.encodedSize(line)
+      guard cost <= remaining else { break }
+      remaining -= cost
+      batch.append(line)
+      removeFirst()
+    }
     return batch
   }
 
-  /// Puts a failed batch back ahead of every entry admitted while it was in
-  /// flight. The batch is older than those entries, so excess capacity is
-  /// reclaimed from the newest end and the retry never reorders or drops its
-  /// own entries.
-  func requeueFront(_ batch: [String]) {
-    guard !batch.isEmpty else { return }
-    lock.lock()
-    defer { lock.unlock() }
-    if head >= limit { compactLocked() }
-    if batch.count <= head {
-      let start = head - batch.count
-      stored.replaceSubrange(start..<head, with: batch)
-      head = start
-    } else {
-      stored.insert(contentsOf: batch, at: head)
-    }
-    while stored.count - head > limit {
-      stored.removeLast()
-      dropped += 1
-    }
-  }
-
-  /// Stops accepting new entries. Entries already buffered remain readable so
-  /// a shutdown flush can send them.
+  /// Stops accepting new entries but leaves the queue readable.
   func finish() {
     lock.lock()
     finished = true
     lock.unlock()
-  }
-
-  /// Compacts only after copying past the live entries would matter. During
-  /// a full-buffer outage this keeps the backing array bounded even though
-  /// removal happens at the head; an empty buffer is reset at once so taking
-  /// an acknowledged batch stays O(1) in the common case.
-  private func compactLocked() {
-    if head == stored.count {
-      stored.removeAll(keepingCapacity: true)
-      head = 0
-    } else if head >= limit {
-      stored.removeFirst(head)
-      head = 0
-    }
   }
 }
