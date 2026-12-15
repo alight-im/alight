@@ -7,6 +7,7 @@ let package = Package(
   products: [
     .library(name: "CairnAPIExternalFramework", targets: ["CairnAPIExternalFramework"]),
     .library(name: "CairnExternalFramework", targets: ["CairnExternalFramework"]),
+    .library(name: "CairnCommandExternalFramework", targets: ["CairnCommandExternalFramework"]),
     .library(name: "CairnClient", targets: ["CairnClient"]),
     .library(name: "CairnMerge", targets: ["CairnMerge"]),
     .library(name: "CairnCompression", targets: ["CairnCompression"]),
@@ -73,7 +74,8 @@ let package = Package(
       name: "CairnMobileExternalApp",
       dependencies: ["CairnMobileExternalFramework", "CairnMobileExternalUI"]
     ),
-    .executableTarget(name: "CairnExternalApp", dependencies: ["CairnExternalFramework"]),
+    .target(name: "CairnCommandExternalFramework", dependencies: ["CairnExternalFramework"]),
+    .executableTarget(name: "CairnExternalApp", dependencies: ["CairnCommandExternalFramework"]),
     .executableTarget(name: "CairnDaemonExternalApp", dependencies: ["CairnExternalFramework"]),
     .executableTarget(
       name: "cairn-bench",

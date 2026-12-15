@@ -240,6 +240,30 @@ public struct ClientConfig: Codable, Sendable, Equatable {
     try writeUnlocked(homeDirectory: homeDirectory)
   }
 
+  /// Serializes a device exchange with CLI renewals. A concurrent change
+  /// of server or account takes precedence over an in-flight sign-in.
+  public static func authorizeDevice(
+    homeDirectory: URL = ClientConfig.home(),
+    exchange: @Sendable () async throws -> ClientConfig
+  ) async throws {
+    try await withCliCredentialMintLock(homeDirectory: homeDirectory) {
+      func current() throws -> ClientConfig? {
+        do { return try read(homeDirectory: homeDirectory, environment: [:]) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+      }
+      let original = try current()
+      let answer = try await exchange()
+      try Task.checkCancellation()
+      guard answer.token.hasPrefix("cairn_cli_"), !answer.server.isEmpty,
+            let expiry = answer.tokenExpiresAt, expiry > Date().timeIntervalSince1970,
+            let lock = try ConfigFileLock.acquire(homeDirectory: homeDirectory, blocking: true)
+      else { throw ClientError("cannot store the device sign-in") }
+      defer { lock.unlock() }
+      guard try current() == original else { throw ClientError("the saved account changed during sign-in") }
+      try answer.writeUnlocked(homeDirectory: homeDirectory)
+    }
+  }
+
   /// How long one credential mint waits for another. Unlike a config write,
   /// the critical section can include one network exchange, so the wait is
   /// longer than that exchange rather than the small file-write bound. Waiting

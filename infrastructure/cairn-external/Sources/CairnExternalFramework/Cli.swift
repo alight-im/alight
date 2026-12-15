@@ -762,18 +762,19 @@ public enum Cli {
     // -- accounts, servers, agents -------------------------------------------------------
     Spec(
       name: "login", group: "Accounts and servers",
-      usage: "--browser [<server>] | --alight [<server>] | <server>[,<server>...] <token>",
+      usage: "--browser [<server>] | --alight [--account ID] [<server>] | <server>[,<server>...] <token>",
       summary: "sign in to a server",
       details: """
         Never prompts. With a token it checks it and saves it; an Alight API key (alk_…) with Cairn scopes
         works as a token. --browser opens the website and waits up to ten minutes for a person to approve;
-        --alight does the same, signing in with Alight Account first. Do not use either from an unattended
-        agent. The CAIRN_SERVER and CAIRN_TOKEN environment variables override what is saved.
+        --alight uses the device account in the Alight distribution. The standalone client opens
+        the website. The CAIRN_SERVER and CAIRN_TOKEN environment variables override what is saved.
         """,
       min: 0, max: 2,
       flags: [
         Flag(long: "browser", help: "authorize from the Cairn website"),
-        Flag(long: "alight", help: "authorize from the Cairn website, signed in with Alight Account"),
+        Flag(long: "alight", help: "sign in with Alight Account"),
+        Flag(long: "account", value: "ID", help: "use this exact Alight device account"),
       ]),
     Spec(
       name: "account", group: "Accounts and servers", usage: "add <name> [--role member|agent]",

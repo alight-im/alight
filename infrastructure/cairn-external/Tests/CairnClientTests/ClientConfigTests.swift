@@ -26,6 +26,29 @@ private func tempHome(_ name: String) -> URL {
   try FileManager.default.removeItem(at: root)
 }
 
+@Test func deviceAuthorizationPreservesAConcurrentLogin() async throws {
+  let home = tempHome("device-account")
+  let initial = ClientConfig(server: "https://one.test", token: "cairn_cli_" + UUID().uuidString,
+    tokenExpiresAt: Date().timeIntervalSince1970 + 300)
+  let replacement = ClientConfig(server: "https://two.test", token: UUID().uuidString)
+  try await ClientConfig.authorizeDevice(homeDirectory: home) { initial }
+  #expect(try ClientConfig.read(homeDirectory: home, environment: [:]) == initial)
+  await #expect(throws: ClientError.self) {
+    try await ClientConfig.authorizeDevice(homeDirectory: home) {
+      try replacement.save(homeDirectory: home)
+      return initial
+    }
+  }
+  #expect(try ClientConfig.read(homeDirectory: home, environment: [:]) == replacement)
+  await #expect(throws: ClientError.self) {
+    try await ClientConfig.authorizeDevice(homeDirectory: home) {
+      ClientConfig(server: initial.server, token: initial.token, tokenExpiresAt: 0)
+    }
+  }
+  #expect(try ClientConfig.read(homeDirectory: home, environment: [:]) == replacement)
+  try FileManager.default.removeItem(at: home)
+}
+
 @Test func testConfigRoundTripsThroughTheHome() throws {
   let home = tempHome("roundtrip")
   let config = ClientConfig(server: "http://server:9000", token: "sekrit")
