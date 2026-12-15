@@ -4,6 +4,24 @@ import Testing
 
 @Suite("Compiler planning benchmarks")
 struct CompilerPlanningBenchmarks {
+  @Test func reuseGeneratedManifestAtScale() throws {
+    let output = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer {
+      do { try FileManager.default.removeItem(at: output) }
+      catch { Issue.record("Could not remove generated manifest \(error)") }
+    }
+    let manifest = (0..<10_000).map { ".package(path: \"../Library\($0)\")" }.joined(separator: ",\n")
+    try KiosTree.writeBuildInput(manifest, to: output)
+    let stamp = Date(timeIntervalSince1970: 3600)
+    try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: output.path)
+    let elapsed = try ContinuousClock().measure {
+      for _ in 0..<100 { try KiosTree.writeBuildInput(manifest, to: output) }
+    }
+    let attributes = try FileManager.default.attributesOfItem(atPath: output.path)
+    #expect(attributes[.modificationDate] as? Date == stamp)
+    print("Reused generated manifests in \(elapsed)")
+  }
+
   @Test func resolveDeclaredPackagesAtScale() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: UUID().uuidString, directoryHint: .isDirectory)

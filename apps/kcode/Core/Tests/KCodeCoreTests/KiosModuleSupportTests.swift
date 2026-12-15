@@ -359,6 +359,23 @@ struct KiosModuleSupportTests {
     #expect(!FileManager.default.fileExists(atPath: root.appending(path: ".kcode").path))
     let manifest = try String(contentsOf: umbrella.directory.appending(path: "Package.swift"), encoding: .utf8)
     #expect(manifest.contains(String(reflecting: root.appending(path: "KApp").path)))
+    let manifestURL = umbrella.directory.appending(path: "Package.swift")
+    let sourceURL = umbrella.directory.appending(path: "Sources/KiOSSDK/KiOSSDK.swift")
+    let stamp = Date(timeIntervalSince1970: 3600)
+    for input in [manifestURL, sourceURL] {
+      try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: input.path)
+    }
+    _ = try await tree.umbrellaPackage(using: driver, including: ["KApp"])
+    for input in [manifestURL, sourceURL] {
+      let attributes = try FileManager.default.attributesOfItem(atPath: input.path)
+      #expect(attributes[.modificationDate] as? Date == stamp)
+    }
+    let sources = root.appending(path: "KLeaf/Sources/KLeaf", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+    try Data().write(to: sources.appending(path: "Leaf.swift"))
+    _ = try await tree.umbrellaPackage(using: driver, including: ["KApp"])
+    #expect(try String(contentsOf: manifestURL, encoding: .utf8) != manifest)
+
     for dependency in ["KMiddle", "KLeaf", "KUnrelated"] {
       #expect(!manifest.contains(String(reflecting: root.appending(path: dependency).path)))
     }

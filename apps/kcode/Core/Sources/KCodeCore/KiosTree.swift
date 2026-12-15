@@ -802,6 +802,14 @@ public struct KiosTree: Sendable {
     }
   }
 
+  /// Preserve SwiftPM's incremental plan when a generated input is byte-for-byte unchanged.
+  static func writeBuildInput(_ text: String, to destination: URL) throws {
+    let bytes = Data(text.utf8)
+    if FileManager.default.fileExists(atPath: destination.path),
+       try Data(contentsOf: destination) == bytes { return }
+    try bytes.write(to: destination, options: .atomic)
+  }
+
   /// Writes the SDK manifest under the tree’s derived-data directory: one executable-free
   /// package whose umbrella target depends on every library product of every
   /// framework package, plus the open-source-Foundation bootstrap target and
@@ -961,14 +969,14 @@ public struct KiosTree: Sendable {
       )
 
       """
-    try Data(manifest.utf8).write(to: directory.appending(path: "Package.swift"))
-    try Data("// Generated: the umbrella's only source; the SDK is its dependencies.\n".utf8)
-      .write(to: sources.appending(path: "KiOSSDK.swift"))
+    try Self.writeBuildInput(manifest, to: directory.appending(path: "Package.swift"))
+    try Self.writeBuildInput("// Generated: the umbrella's only source; the SDK is its dependencies.\n",
+      to: sources.appending(path: "KiOSSDK.swift"))
     let combineGateSources = directory.appending(
       path: "Sources/\(Self.combineGateModule)", directoryHint: .isDirectory)
     if names.contains("KFoundation") || names.contains("KCombine") {
       try FileManager.default.createDirectory(at: combineGateSources, withIntermediateDirectories: true)
-      try Data("""
+      try Self.writeBuildInput("""
         // Generated: a compile-time module boundary for platform overlays that
         // import Combine while KCombine itself is compiled. Applications use the
         // complete KCombine implementation through the framework alias.
@@ -1013,7 +1021,7 @@ public struct KiosTree: Sendable {
           func decode<T: Decodable>(_ type: T.Type, from: Input) throws -> T
         }
 
-        """.utf8).write(to: combineGateSources.appending(path: "CombineGate.swift"))
+        """, to: combineGateSources.appending(path: "CombineGate.swift"))
     } else if FileManager.default.fileExists(atPath: combineGateSources.path) {
       try FileManager.default.removeItem(at: combineGateSources)
     }
@@ -1023,17 +1031,17 @@ public struct KiosTree: Sendable {
       path: "Sources/\(Self.openSourceFoundationBootstrapTarget)", directoryHint: .isDirectory)
     if names.contains("KFoundation") {
       try FileManager.default.createDirectory(at: coreFoundationBootstrapSources, withIntermediateDirectories: true)
-      try Data("""
+      try Self.writeBuildInput("""
         // Generated: building this target first makes the vendored CoreFoundation
         // Swift module available before KCoreGraphics and Foundation compile.
 
-        """.utf8).write(to: coreFoundationBootstrapSources.appending(path: "Bootstrap.swift"))
+        """, to: coreFoundationBootstrapSources.appending(path: "Bootstrap.swift"))
       try FileManager.default.createDirectory(at: bootstrapSources, withIntermediateDirectories: true)
-      try Data("""
+      try Self.writeBuildInput("""
         // Generated: building this target first makes the vendored Foundation
         // module available before framework siblings compile their Foundation imports.
 
-        """.utf8).write(to: bootstrapSources.appending(path: "Bootstrap.swift"))
+        """, to: bootstrapSources.appending(path: "Bootstrap.swift"))
     } else {
       if FileManager.default.fileExists(atPath: coreFoundationBootstrapSources.path) {
         try FileManager.default.removeItem(at: coreFoundationBootstrapSources)
@@ -1047,12 +1055,12 @@ public struct KiosTree: Sendable {
         path: "Sources/\(integration.module)", directoryHint: .isDirectory)
       if integrationModules.contains(integration) {
         try FileManager.default.createDirectory(at: integrationSources, withIntermediateDirectories: true)
-        try Data("""
+        try Self.writeBuildInput("""
           // Generated: Apple ships this SwiftUI integration as a separate module,
           // while KiOS keeps its API in the framework module re-exported here.
           @_exported import \(integration.frameworkProduct)
 
-          """.utf8).write(to: integrationSources.appending(path: "Exports.swift"))
+          """, to: integrationSources.appending(path: "Exports.swift"))
       } else if FileManager.default.fileExists(atPath: integrationSources.path) {
         // A framework that grows this product itself replaces the generated
         // target; remove the stale generated source so the umbrella directory
