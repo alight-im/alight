@@ -474,7 +474,7 @@ public struct SwiftPMDriver: Sendable {
   ) throws -> Command {
     let targetTriple = request.destination?.targetTriple
     let carriesTargetModules = request.kiosAliasing && !kiosModules.directories.isEmpty
-    guard carriesTargetModules || (targetTriple != nil && request.buildSystem == .native)
+    guard carriesTargetModules || request.incrementalSourceLimit != nil || (targetTriple != nil && request.buildSystem == .native)
     else { return command }
 
     let swift = try swiftExecutable(for: request)
@@ -518,6 +518,9 @@ public struct SwiftPMDriver: Sendable {
         realCompiler: realCompiler,
         proxyExecutable: effectiveProxy),
       uniquingKeysWith: { _, new in new })
+    if let limit = request.incrementalSourceLimit {
+      command.environment[SwiftCompilerProxy.incrementalLimitVariable] = String(limit)
+    }
     return command
   }
 

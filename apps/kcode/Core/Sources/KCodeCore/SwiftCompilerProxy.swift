@@ -23,6 +23,38 @@ public enum SwiftCompilerProxy {
   /// The number of indexed target module-directory variables.
   public static let moduleDirectoryCountVariable = "KCODE_SWIFTC_MODULE_DIR_COUNT"
 
+  static let incrementalLimitVariable = "KCODE_SWIFTC_INCREMENTAL_SOURCE_LIMIT"
+
+  /// SwiftPM supplies a line-delimited response file to the native driver.
+  /// Stop counting as soon as the target needs a full compile. The compiler
+  /// still receives its original source list, output map and batching flags.
+  static func boundedIncrementalArguments(_ arguments: [String], limit: Int) throws -> [String] {
+    guard arguments.contains("-incremental"), arguments.contains("-c") else { return arguments }
+    var remaining = limit
+    for argument in arguments {
+      if argument.hasPrefix("@") {
+        let path = URL(fileURLWithPath: String(argument.dropFirst()))
+        guard path.lastPathComponent == "sources" else { continue }
+        let file = try FileHandle(forReadingFrom: path)
+        defer { file.closeFile() }
+        var endsWithNewline = true
+        while let chunk = try file.read(upToCount: 32_768), !chunk.isEmpty {
+          for byte in chunk where byte == 10 {
+            remaining -= 1
+            if remaining < 0 { break }
+          }
+          if remaining < 0 { break }
+          endsWithNewline = chunk.last == 10
+        }
+        if !endsWithNewline { remaining -= 1 }
+      } else if argument.hasSuffix(".swift") {
+        remaining -= 1
+      }
+      if remaining < 0 { return arguments.filter { $0 != "-incremental" } }
+    }
+    return arguments
+  }
+
   /// The indexed environment variable for one target module directory.
   static func moduleDirectoryVariable(_ index: Int) -> String {
     "KCODE_SWIFTC_MODULE_DIR_\(index)"
@@ -153,13 +185,23 @@ public enum SwiftCompilerProxy {
       moduleDirectories.append(URL(fileURLWithPath: path, isDirectory: true))
     }
 
+    var invocation = arguments
+    if let limit = environment[incrementalLimitVariable].flatMap(Int.init) {
+      do {
+        invocation = try boundedIncrementalArguments(arguments, limit: limit)
+      } catch {
+        writeError("kcode compiler proxy: cannot read the target source list: \(error)")
+        return 1
+      }
+    }
     let transformed = transformArguments(
-      arguments,
+      invocation,
       targetTriple: environment[targetTripleVariable],
       moduleDirectories: moduleDirectories)
     var removals: Set<String> = [
       "SWIFT_EXEC",
       "SWIFT_EXEC_MANIFEST",
+      incrementalLimitVariable,
       activationVariable,
       realCompilerVariable,
       targetTripleVariable,

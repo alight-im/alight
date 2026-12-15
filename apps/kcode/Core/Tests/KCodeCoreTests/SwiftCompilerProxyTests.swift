@@ -4,6 +4,35 @@ import Testing
 
 @Suite("Swift compiler proxy")
 struct SwiftCompilerProxyTests {
+  @Test func largeModulesKeepAllSourcesAndCompileWithoutTheIncrementalGraph() throws {
+    let driver = ["-module-name", "Scenes", "-incremental", "-c", "-incremental", "-enable-batch-mode"]
+    let sources = ["Views/One.swift", "Views/Two.swift", "Windows/Three.swift"]
+    let input = driver + sources
+    #expect(try SwiftCompilerProxy.boundedIncrementalArguments(input, limit: 3) == input)
+    let result = try SwiftCompilerProxy.boundedIncrementalArguments(input, limit: 2)
+    #expect(result == ["-module-name", "Scenes", "-c", "-enable-batch-mode"] + sources)
+  }
+
+  @Test func sourceListsAreCountedAcrossReadBoundaries() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer {
+      do { try FileManager.default.removeItem(at: root) }
+      catch { Issue.record("Could not remove source list \(error)") }
+    }
+    let list = root.appending(path: "sources")
+    let sources = (0..<100_000).map { "\"UI Controls/Element\($0).swift\"" }
+    try sources.joined(separator: "\n").write(to: list, atomically: true, encoding: .utf8)
+    let input = ["-c", "-incremental", "@\(list.path)"]
+    let clock = ContinuousClock()
+    let start = clock.now
+    let result = try SwiftCompilerProxy.boundedIncrementalArguments(input, limit: sources.count - 1)
+    let elapsed = start.duration(to: clock.now)
+    #expect(result == ["-c", "@\(list.path)"])
+    #expect(try SwiftCompilerProxy.boundedIncrementalArguments(input, limit: sources.count) == input)
+    print("Inspected", sources.count, "compiler inputs in", elapsed)
+  }
+
   #if !os(Windows)
   @Test func launcherUsesTheCompilerIdentifiedByItsRuntime() throws {
     let launcher = FileManager.default.temporaryDirectory

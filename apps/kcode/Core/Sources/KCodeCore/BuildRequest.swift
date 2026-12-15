@@ -49,6 +49,9 @@ public struct BuildRequest: Sendable {
   /// a workspace an editor indexes, and the store is a large artifact on
   /// shared hosts.
   public var indexStoreDisabled: Bool
+  /// Maximum number of source files for which a native SDK compile keeps a
+  /// fine-grained incremental dependency graph resident during module emission.
+  var incrementalSourceLimit: Int?
   /// The toolchain to build with: a name or identifier in the toolchains
   /// directory, a path to a toolchain bundle, `default`/`latest`, or nil
   /// for the ambient resolution (`KCODE_TOOLCHAIN` → `KCODE_SWIFT` →

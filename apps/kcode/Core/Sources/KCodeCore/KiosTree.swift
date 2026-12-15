@@ -478,6 +478,10 @@ public struct KiosTree: Sendable {
         .appending(path: objectScratch.lastPathComponent + "-emit-modules", directoryHint: .isDirectory)
     } else {
       request.buildSystem = buildSystem
+      // The driver retains the entire incremental dependency graph while a second
+      // compiler process emits the module. Large SDK targets already have SwiftPM
+      // target-level dependency tracking, so keep per-file tracking bounded.
+      if buildSystem == .native { request.incrementalSourceLimit = 1_536 }
     }
     request.jobs = jobs
     let scratch = driver.derivedData(for: request)
