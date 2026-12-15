@@ -328,8 +328,8 @@ public struct SwiftPMDriver: Sendable {
   /// Foundation. `KIOS_OPEN_SOURCE_FOUNDATION` selects the matching source
   /// branches, while the networking and XML modules are imported into every
   /// file because Apple's Foundation includes that API in one module.
-  static func openSourceFoundationFlags(modules: Set<String>, destination: Destination?) -> [String] {
-    guard modules.contains("Foundation") else { return [] }
+  static func openSourceFoundationFlags(modules: KiosModuleSet, destination: Destination?) -> [String] {
+    guard modules.modules.contains("Foundation") else { return [] }
     var flags = [
       "-Xswiftc", "-DKIOS_OPEN_SOURCE_FOUNDATION",
       "-Xcc", "-DKIOS_OPEN_SOURCE_FOUNDATION",
@@ -338,7 +338,10 @@ public struct SwiftPMDriver: Sendable {
       // class rooted there; the replacement object model is the Foundation being compiled.
       "-Xswiftc", "-Xfrontend", "-Xswiftc", "-disable-objc-attr-requires-foundation-module",
     ]
-    var implicitModules = ["FoundationNetworking", "FoundationXML"].filter { modules.contains($0) }
+    // When SwiftPM builds Foundation from source, dependencies below Foundation cannot
+    // import its networking or XML products. KFoundation re-exports them to its clients.
+    guard !modules.directories.isEmpty else { return flags }
+    var implicitModules = ["FoundationNetworking", "FoundationXML"].filter { modules.modules.contains($0) }
     // A host build is an Apple one when KCode itself runs on an Apple
     // platform; Linux, Windows, Android and web hosts do not have a Darwin
     // module to import. An explicit triple decides for itself, so a macOS
@@ -542,7 +545,7 @@ public struct SwiftPMDriver: Sendable {
       }
     }
     flags += macroPluginFlags(kiosModules.macroPlugins)
-    flags += openSourceFoundationFlags(modules: kiosModules.modules, destination: destination)
+    flags += openSourceFoundationFlags(modules: kiosModules, destination: destination)
     for archive in kiosModules.linkerArchives {
       flags += ["-Xlinker", archive.path]
     }

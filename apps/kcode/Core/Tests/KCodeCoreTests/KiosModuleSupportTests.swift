@@ -445,30 +445,45 @@ struct KiosModuleSupportTests {
     #expect(command.arguments[flag + 2] == "\(tool.path)#KSwiftUICoreMacros")
   }
 
-  @Test func openSourceFoundationAddsItsDefineAndImplicitModules() throws {
+  @Test func sourceFoundationCompilesBeforeItsOverlayModules() throws {
     let driver = SwiftPMDriver(console: .quiet)
     let modules = KiosModuleSet(
       directories: [], modules: ["Foundation", "FoundationNetworking", "FoundationXML"])
-    let command = try driver.buildCommand(
-      for: BuildRequest(package: URL(fileURLWithPath: "/tmp/p")), kiosModules: modules)
+    let request = BuildRequest(package: FileManager.default.temporaryDirectory)
+    let commands = try [
+      driver.buildCommand(for: request, kiosModules: modules),
+      driver.testCommand(for: request, filter: "Conversion", kiosModules: modules),
+      driver.runCommand(for: request, kiosModules: modules),
+    ]
+    for command in commands {
+      #expect(command.arguments.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
+      #expect(!command.arguments.contains("-import-module"))
+    }
+  }
 
-    #expect(command.arguments.contains("-DKIOS"))
-    #expect(command.arguments.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
-    #expect(command.arguments.contains("-disable-objc-attr-requires-foundation-module"))
-    #expect(command.arguments.contains("FoundationNetworking"))
-    #expect(command.arguments.contains("FoundationXML"))
+  @Test func prebuiltFoundationAddsItsDefineAndImplicitModules() throws {
+    let modules = KiosModuleSet(
+      directories: [FileManager.default.temporaryDirectory],
+      modules: ["Foundation", "FoundationNetworking", "FoundationXML"])
+    let arguments = SwiftPMDriver.kiosSupportFlags(kiosModules: modules, destination: nil)
+
+    #expect(arguments.contains("-DKIOS"))
+    #expect(arguments.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
+    #expect(arguments.contains("-disable-objc-attr-requires-foundation-module"))
+    #expect(arguments.contains("FoundationNetworking"))
+    #expect(arguments.contains("FoundationXML"))
     #if canImport(Darwin)
-    #expect(command.arguments.contains("Darwin"))
+    #expect(arguments.contains("Darwin"))
     #else
-    #expect(!command.arguments.contains("Darwin"))
+    #expect(!arguments.contains("Darwin"))
     #endif
     for module in ["FoundationNetworking", "FoundationXML"] {
-      guard let index = command.arguments.firstIndex(of: module) else {
+      guard let index = arguments.firstIndex(of: module) else {
         Issue.record("missing implicit import of \(module)")
         continue
       }
-      #expect(command.arguments[index - 4] == "-import-module")
-      #expect(command.arguments[index - 1] == "-Xswiftc")
+      #expect(arguments[index - 4] == "-import-module")
+      #expect(arguments[index - 1] == "-Xswiftc")
     }
   }
 
