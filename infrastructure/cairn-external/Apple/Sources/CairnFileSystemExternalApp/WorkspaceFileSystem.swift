@@ -6,9 +6,8 @@
   import Foundation
   @preconcurrency import FSKit
 
-  /// The extension's principal class: `NSExtensionMain` creates it by this
-  /// Objective-C name, which the Info.plist's `EXExtensionPrincipalClass`
-  /// names (`bundle-fskit-extension.sh`).
+  /// `NSExtensionMain` creates the extension's principal class by the
+  /// Objective-C name recorded in `EXExtensionPrincipalClass`.
   @available(macOS 26.0, *)
   @objc(CairnWorkspaceFileSystem)
   final class WorkspaceFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {

@@ -5,6 +5,15 @@ import MeshScaleCore
 import MeshScaleManagement
 import NIOPosix
 
+// The stripped executable advertises its launch contract without reading
+// credentials, opening the registry or starting a network listener.
+private let bootProbe: StaticString = "--boot-contract"
+if CommandLine.arguments.dropFirst().elementsEqual([bootProbe.description]) {
+  let contract: StaticString = "acs:meshscale-management:scoped-service-identity:v1"
+  print(contract)
+  exit(0)
+}
+
 /// `meshscale-management` — the MeshScale control plane.
 ///
 ///   MESH_MGMT_HOST       bind address            (default ::)

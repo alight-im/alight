@@ -7,7 +7,8 @@ The infrastructure the public mirror publishes.
 [Cairn client](cairn-external/README.md) includes `cairn`, the CLI,
 `cairnd`, the workspace daemon, and client libraries for the HTTP API,
 workspace operations, and three-way merge. Linux uses FUSE and Windows
-uses Cloud Files. The `Apple/` package builds the FSKit extension locally.
+uses Cloud Files. The SwiftUI desktop app is `CairnDesktop`. The `Apple/`
+package builds the FSKit extension locally.
 `CairnMobileExternalFramework` and `CairnMobileExternalUI` are the iPhone
 and iPad app: the server's answers as types, paged lists, sign-in, review
 and landing, and every screen in plain SwiftUI; `CairnMobile` is the app
@@ -31,3 +32,4 @@ the architecture doc.
 | `Sources/MeshScaleManagement/` | The control plane: enrollment, setup keys, peer registry and address pool, network-map distribution with long-poll, token validation and external-route management |
 | `Sources/MeshScaleKit/` + `Sources/MeshScaleAgent/` | The client library (management REST + daemon IPC) and the device agent (`meshscaled`) that ties enrollment, signal, engine and Magic DNS together |
 | `Sources/meshscale*/` | Executables: `meshscale` (CLI), `meshscaled` (agent), `meshscale-management`, `meshscale-signal`, `meshscale-relay` |
+| `deploy/` | Standalone Swift installer for Linux systemd services and the macOS launch daemon and client |
