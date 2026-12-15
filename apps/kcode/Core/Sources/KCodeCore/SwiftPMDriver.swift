@@ -521,6 +521,25 @@ public struct SwiftPMDriver: Sendable {
     return command
   }
 
+  /// Swift rejects imports of an implementation name after aliasing it. Only clients
+  /// use Apple module names. Framework sources and their own tests use explicit imports.
+  func frameworkAliasFlags(for request: BuildRequest, modules: KiosModuleSet) -> [String] {
+    let package = request.package.standardizedFileURL
+    if package.lastPathComponent.hasPrefix("K") {
+      let parent = package.deletingLastPathComponent().standardizedFileURL
+      let configured = ProcessInfo.processInfo.environment["KCODE_KIOS"] ?? projectConfig(for: request)?.kiosTree
+      if let configured, !configured.isEmpty {
+        if parent.path == URL(fileURLWithPath: configured).standardizedFileURL.path { return [] }
+      } else if parent.lastPathComponent == "kios" {
+        return []
+      }
+    }
+    return FrameworkAliases.swiftPMFlags(
+      availableModules: modules.modules,
+      extra: request.customAliases,
+      platform: request.destination?.platform)
+  }
+
   /// KiOS compile and link support flags shared by build, test and run.
   static func kiosSupportFlags(
     kiosModules: KiosModuleSet, destination: Destination?,
@@ -616,10 +635,7 @@ public struct SwiftPMDriver: Sendable {
       }
     }
     if request.kiosAliasing {
-      arguments += FrameworkAliases.swiftPMFlags(
-        availableModules: kiosModules.modules,
-        extra: request.customAliases,
-        platform: request.destination?.platform)
+      arguments += frameworkAliasFlags(for: request, modules: kiosModules)
       for directory in kiosModules.directories {
         arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
                       "-Xlinker", "-L", "-Xlinker", directory.path]
@@ -712,10 +728,7 @@ public struct SwiftPMDriver: Sendable {
       }
     }
     if request.kiosAliasing {
-      arguments += FrameworkAliases.swiftPMFlags(
-        availableModules: kiosModules.modules,
-        extra: request.customAliases,
-        platform: request.destination?.platform)
+      arguments += frameworkAliasFlags(for: request, modules: kiosModules)
       for directory in kiosModules.directories {
         arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
                       "-Xlinker", "-L", "-Xlinker", directory.path]
@@ -857,10 +870,7 @@ public struct SwiftPMDriver: Sendable {
       }
     }
     if request.kiosAliasing {
-      arguments += FrameworkAliases.swiftPMFlags(
-        availableModules: kiosModules.modules,
-        extra: request.customAliases,
-        platform: request.destination?.platform)
+      arguments += frameworkAliasFlags(for: request, modules: kiosModules)
       for directory in kiosModules.directories {
         arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
                       "-Xlinker", "-L", "-Xlinker", directory.path]

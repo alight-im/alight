@@ -445,6 +445,22 @@ struct KiosModuleSupportTests {
     #expect(command.arguments[flag + 2] == "\(tool.path)#KSwiftUICoreMacros")
   }
 
+  @Test func frameworkImplementationsKeepTheirOwnImportsAndClientsUseAliases() throws {
+    let driver = SwiftPMDriver(console: .quiet)
+    let root = FileManager.default.temporaryDirectory
+    let tree = ProcessInfo.processInfo.environment["KCODE_KIOS"].map { URL(fileURLWithPath: $0) }
+      ?? root.appending(path: "kios")
+    let modules = KiosModuleSet(directories: [], modules: ["KCompression", "KwiftUI"])
+    let framework = BuildRequest(package: tree.appending(path: "KFoundation"))
+    let client = BuildRequest(package: root.appending(path: "apps/Harmony"))
+    let test = try driver.testCommand(for: framework, filter: "Conversion", kiosModules: modules)
+    #expect(!test.arguments.contains("Compression=KCompression"))
+    #expect(test.arguments.contains("-DKIOS"))
+    let app = try driver.buildCommand(for: client, kiosModules: modules)
+    #expect(app.arguments.contains("Compression=KCompression"))
+    #expect(app.arguments.contains("SwiftUI=KwiftUI"))
+  }
+
   @Test func sourceFoundationCompilesBeforeItsOverlayModules() throws {
     let driver = SwiftPMDriver(console: .quiet)
     let modules = KiosModuleSet(
