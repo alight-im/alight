@@ -8,6 +8,74 @@ import Testing
 /// FSKit registration without needing those kernel services in a test.
 @Suite("daemon reconnect")
 struct DaemonReconnectTests {
+  @Test func registrationOwnershipTracksAliasesDuplicatesAndPruning() {
+    var directory = MountDirectory()
+    let path = Control.norm(FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path(percentEncoded: false))
+    let alias = path + "-alias"
+    directory.record(id: "a", roots: [path, alias])
+    directory.record(id: "b", roots: [alias])
+    #expect(directory.overlaps(path))
+    #expect(directory.overlaps(alias + "\\subfolder"))
+    #expect(directory.candidates(containing: path + "\\subfolder") == ["a", "b"])
+    #expect(directory.candidates(containing: path + "-sibling").isEmpty)
+    #expect(!directory.overlaps(path + "-sibling"))
+    directory.remove(id: "a")
+    #expect(!directory.overlaps(path))
+    #expect(directory.overlaps(alias))
+    let original = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path(percentEncoded: false)
+    let key = Control.norm(original)
+    directory.record(WorkspaceState(
+      id: "b", repo: "repo", root: original, prefix: "src", base: 1, pruned: 1))
+    #expect(!directory.overlaps(alias))
+    #expect(!directory.overlaps(key))
+    #expect(directory.revival(root: key, repo: "other", prefix: "src") == nil)
+    #expect(directory.revival(root: key, repo: "repo", prefix: "") == nil)
+    #expect(directory.revival(root: key, repo: "repo", prefix: "src") == "b")
+    #expect(directory.candidates(containing: key) == ["b"])
+    directory.record(id: "b", roots: [key])
+    #expect(directory.revival(root: key, repo: "repo", prefix: "src") == nil)
+    #expect(directory.overlaps(key))
+  }
+
+  @Test func mountAdmissionAtScale() {
+    var directory = MountDirectory()
+    let count = 50_000
+    for index in 0..<count {
+      directory.record(id: String(index), roots: ["\\work\\\(index)\\tree"])
+    }
+    var conflicts = 0
+    let elapsed = ContinuousClock().measure {
+      for index in 0..<count {
+        if directory.overlaps("\\work\\\(index)") { conflicts += 1 }
+        if directory.overlaps("\\work\\\(index)\\tree\\nested") { conflicts += 1 }
+        if directory.overlaps("\\work\\\(index)\\sibling") { conflicts += 1 }
+      }
+    }
+    #expect(conflicts == count * 2)
+    #expect(directory.candidates(containing: "\\work\\9\\tree\\nested") == ["9"])
+    print("Mount admission, \(count * 3) lookups \(elapsed)")
+    for index in 0..<count { directory.remove(id: String(index)) }
+    #expect(!directory.overlaps("\\work"))
+  }
+
+  @Test func unmountReleasesOwnershipForANewMount() async throws {
+    let (scratch, store, _, daemon) = try fixture(
+      "remount", workspaces: 1, api: HistoryApi([1: [:]]))
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    await daemon.restore()
+    let old = try #require(store.loadWorkspaces().first)
+    _ = try await daemon.handle("unmount", .object(["root": .string(old.root)]))
+    let reply = try await daemon.handle("mount", .object([
+      "root": .string(old.root), "repo": .string(old.repo),
+    ]))
+    let id = try #require(reply["id"]?.string)
+    #expect(id != old.id)
+    #expect(store.loadWorkspace(id: old.id) == nil)
+    #expect(try await daemon.find(old.root).workspaceId == id)
+  }
+
   private actor Registrations {
     var attempts = 0
     var active = 0

@@ -1251,6 +1251,9 @@ private final class SerialTreeWorkExecutor: @unchecked Sendable {
 /// command line — Rust `control::Daemon`.
 public actor Daemon {
   private static let treeWorkExecutor = SerialTreeWorkExecutor()
+  /// A mount must be able to finish even while generated output from a
+  /// different workspace is being removed on the tree worker.
+  private static let registrationExecutor = SerialTreeWorkExecutor()
   /// A mounted workspace; the platform instance lives inside it
   /// (`Workspace.platform`), as Rust's `Live._connection` held it.
   /// The engine-facing view of `api` — `ClientApi` itself is the
@@ -1268,6 +1271,11 @@ public actor Daemon {
   private var rootByID: [String: String] = [:]
   private var live: Dictionary<String, Workspace>.Values { liveByRoot.values }
   private var loadingRoots = false
+  /// Owns live, disconnected and pruned registrations alike. Only a
+  /// daemon start decodes the registry. Subsequent mounts read at most
+  /// their own pruned record, even on a machine with many large workspaces.
+  private var mountDirectory: MountDirectory?
+  private var registrationRevision: UInt64 = 0
   /// Open FUSE sessions by workspace id. They must outlive `connect`:
   /// releasing one unmounts the projection.
   private var connections: [String: any ProjectionConnection] = [:]
@@ -1444,6 +1452,42 @@ public actor Daemon {
     Task { await self.restore() }
   }
 
+  /// A registration can be forgotten during restore. Never publish stale
+  /// ownership over the actor's newer changes after an off-actor read.
+  private func loadMountDirectory() async -> [WorkspaceState] {
+    while true {
+      let revision = registrationRevision
+      let (states, directory) = await Self.registrationExecutor.run {
+        let states = self.store.loadWorkspaces()
+        var directory = MountDirectory()
+        for state in states { directory.record(state) }
+        return (states, directory)
+      }
+      guard revision == registrationRevision else { continue }
+      mountDirectory = directory
+      return states
+    }
+  }
+
+  private func prepareMountDirectory() async throws {
+    // Direct daemon users can mount and unmount before startup restore.
+    while loadingRoots && mountDirectory == nil {
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    if mountDirectory == nil { _ = await loadMountDirectory() }
+  }
+
+  private func saveRegistration(_ state: WorkspaceState) throws {
+    try store.saveWorkspace(state)
+    registrationRevision &+= 1
+    mountDirectory?.record(state)
+  }
+
+  private func releaseRegistration(_ id: String) {
+    registrationRevision &+= 1
+    mountDirectory?.remove(id: id)
+  }
+
   /// Reconnects every workspace mounted before.
   public func restore() async {
     restoring = true
@@ -1453,10 +1497,8 @@ public actor Daemon {
     // restore. Load them on the filesystem worker. Both root spellings are
     // pending: File Provider migration below can move the user-visible root
     // while a command is already waiting on either form.
-    let states = await Self.treeWorkExecutor.run { self.store.loadWorkspaces() }
-    pendingRoots = Set(states.filter { $0.pruned == nil }.flatMap { state in
-      [state.root, state.requestedRoot].compactMap { $0 }.map { Control.norm($0) }
-    })
+    let states = await loadMountDirectory()
+    pendingRoots = mountDirectory?.activeRoots ?? []
     loadingRoots = false
     await leaveFileProvider(states)
     // Moving workspaces out of File Provider rewrites both root fields, so
@@ -1465,13 +1507,11 @@ public actor Daemon {
     // registry for both the pending paths and the reconnect pass.
     let restoredStates: [WorkspaceState]
     if states.contains(where: { isRetiredFileProviderWorkspace($0) }) {
-      restoredStates = await Self.treeWorkExecutor.run { self.store.loadWorkspaces() }
+      restoredStates = await loadMountDirectory()
+      pendingRoots = mountDirectory?.activeRoots ?? []
     } else {
       restoredStates = states
     }
-    pendingRoots = Set(restoredStates.filter { $0.pruned == nil }.flatMap { state in
-      [state.root, state.requestedRoot].compactMap { $0 }.map { Control.norm($0) }
-    })
     await reconnectAll(restoredStates)
     // Reconnect retries continue independently after this pass. Commands
     // wait only while an attempt is actually in flight; one permanent
@@ -1523,7 +1563,7 @@ public actor Daemon {
         state.root = root.path(percentEncoded: false)
         state.requestedRoot = nil
         state.files = nil
-        try store.saveWorkspace(state)
+        try saveRegistration(state)
         fileProviderMigrationFailureLogs.removeValue(forKey: state.id)
         FileHandle.standardError.write(Data(
           "cairnd: moved \(state.id) out of File Provider; it is at \(root.path(percentEncoded: false))\n".utf8))
@@ -1568,11 +1608,11 @@ public actor Daemon {
   /// deliberately broader than
   /// `inSharedDomain`: migration also owes the legacy one-domain-per-
   /// workspace layout, whose root sat directly below CloudStorage.
-  private func isRetiredFileProviderWorkspace(_ state: WorkspaceState) -> Bool {
+  private nonisolated func isRetiredFileProviderWorkspace(_ state: WorkspaceState) -> Bool {
     guard let requestedRoot = state.requestedRoot else { return false }
     return state.projection == .folder && !state.full && state.files != nil
-      && Control.norm(requestedRoot) != Control.norm(state.root)
       && state.root.contains("/Library/CloudStorage/")
+      && Control.norm(requestedRoot) != Control.norm(state.root)
   }
 
   /// The real folder a File Provider workspace's files move to: the
@@ -1992,7 +2032,7 @@ public actor Daemon {
           await abandonConnect(state, platform: platform, mount: nil)
           throw ClientError("\(state.root) was unmounted while it was reconnecting")
         }
-        try store.saveWorkspace(state)
+        try saveRegistration(state)
       }
     }
     let mount = Workspace(
@@ -2083,40 +2123,24 @@ public actor Daemon {
     guard let rootText = body["root"]?.string else {
       throw ClientError("root is required")
     }
-    var root = URL(fileURLWithPath: rootText, isDirectory: true)
     let prefix = (body["path"]?.string ?? "")
       .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     let full = body["full"]?.boolean ?? false
-    if FileManager.default.fileExists(atPath: root.path(percentEncoded: false)),
-      !(try FileManager.default.contentsOfDirectory(atPath: root.path(percentEncoded: false))).isEmpty
-    {
-      throw ClientError("\(root.path(percentEncoded: false)) is not empty; a workspace starts in an empty folder")
-    }
-    // Rust: `if full || !cfg!(target_os = "macos")` — File Provider itself
-    // makes the visible folder on macOS. The plain backing has no
-    // provider to do that, so the root is always made here, as on Linux.
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    root = URL(fileURLWithPath: Control.normKeepCase(root.path(percentEncoded: false)), isDirectory: true)
-    let wanted = Control.norm(root.path(percentEncoded: false))
-    for mount in live {
-      let other = Control.norm(await mount.root().path(percentEncoded: false))
-      if Self.rootsOverlap(wanted, other) {
-        throw ClientError(
-          "\(root.path(percentEncoded: false)) overlaps the workspace at \(await mount.root().path(percentEncoded: false))")
+    let (root, wanted) = try await Self.registrationExecutor.runThrowing {
+      let folder = URL(fileURLWithPath: rootText, isDirectory: true)
+      let path = folder.path(percentEncoded: false)
+      if FileManager.default.fileExists(atPath: path),
+        !(try FileManager.default.contentsOfDirectory(atPath: path)).isEmpty
+      {
+        throw ClientError("\(path) is not empty; a workspace starts in an empty folder")
       }
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      let physical = Control.normKeepCase(path)
+      return (URL(fileURLWithPath: physical, isDirectory: true), Control.norm(physical))
     }
-    // A workspace that is still reconnecting is registered even though it is
-    // not in `live` yet. Without the same overlap check here, a manual mount
-    // during that window creates a second registry entry over the same tree
-    // and races the automatic retry for it.
-    for state in store.loadWorkspaces() where state.pruned == nil {
-      for candidate in [state.requestedRoot, state.root].compactMap({ $0 }) {
-        let other = Control.norm(candidate)
-        if Self.rootsOverlap(wanted, other) {
-          throw ClientError(
-            "\(root.path(percentEncoded: false)) overlaps the workspace at \(candidate)")
-        }
-      }
+    try await prepareMountDirectory()
+    guard mountDirectory?.overlaps(wanted) == false else {
+      throw ClientError("\(root.path(percentEncoded: false)) overlaps a registered workspace")
     }
     for other in mountingRoots {
       if Self.rootsOverlap(wanted, other) {
@@ -2146,9 +2170,15 @@ public actor Daemon {
     }
     // A workspace pruned from this folder comes back as it was recorded:
     // its id, request and pins. Its folder is filled again from its base.
-    let revived = store.loadWorkspaces().first { state in
-      state.pruned != nil && state.repo == repository && state.prefix == prefix
-        && Control.norm(state.requestedRoot ?? state.root) == wanted
+    let revived: WorkspaceState?
+    if let id = mountDirectory?.revival(root: wanted, repo: repository, prefix: prefix),
+      let record = store.loadWorkspace(id: id), record.pruned != nil, record.id == id,
+      record.repo == repository, record.prefix == prefix,
+      Control.norm(record.requestedRoot ?? record.root) == wanted
+    {
+      revived = record
+    } else {
+      revived = nil
     }
     let workspaceId = revived?.id ?? paddedHex(UInt64.random(in: .min ... .max), width: 16)
     var state = WorkspaceState(
@@ -2178,12 +2208,13 @@ public actor Daemon {
       state.root = try await platform.userVisibleRoot(root: root, id: workspaceId)
         .path(percentEncoded: false)
     }
-    try store.saveWorkspace(state)
+    try saveRegistration(state)
     do {
       _ = try await connect(state)
     } catch {
       do {
         try FileManager.default.removeItem(at: store.workspaceFile(id: workspaceId))
+        releaseRegistration(workspaceId)
       } catch {
         // The state file is already as gone as it can be.
       }
@@ -2211,7 +2242,8 @@ public actor Daemon {
   private func storedWorkspace(containing cwd: String) -> WorkspaceState? {
     let wanted = Control.norm(cwd)
     var best: (length: Int, state: WorkspaceState)? = nil
-    let stored = store.loadWorkspaces()
+    let ids = mountDirectory?.candidates(containing: wanted) ?? []
+    let stored = ids.compactMap { store.loadWorkspace(id: $0) }
     let active = stored.filter { $0.pruned == nil }
     // A duplicate owner must be the same one restore chose. Picking through
     // the raw registry here can forget the other record instead, after which
@@ -2244,6 +2276,7 @@ public actor Daemon {
     }
     store.removeDerivedState(id: state.id, includingLock: true)
     WorkspaceActivity(store: store).forget(id: state.id)
+    releaseRegistration(state.id)
   }
 
   private func unmount(_ body: JSONValue) async throws -> JSONValue {
@@ -2256,6 +2289,7 @@ public actor Daemon {
     // through the full path below; a stored but disconnected one is forgotten
     // here, and `connect` revalidates its record before entering `live` so
     // an in-flight registration cannot resurrect it.
+    try await prepareMountDirectory()
     let mount: Workspace
     if let liveMount = containingWorkspace(Control.norm(cwd)) {
       mount = liveMount
@@ -2295,7 +2329,9 @@ public actor Daemon {
       // failure — the workspace data is already safe — but the projection's
       // backoff record keeps the retry alive.
       if wasRetiredFileProvider,
-        !store.loadWorkspaces().contains(where: { isRetiredFileProviderWorkspace($0) })
+        await Self.registrationExecutor.run({
+          !self.store.loadWorkspaces().contains(where: self.isRetiredFileProviderWorkspace)
+        })
       {
         do {
           try await removeFileProviderDomains(store)
@@ -2332,7 +2368,7 @@ public actor Daemon {
           files: state.filesURL)
       } catch {
         do {
-          try store.saveWorkspace(state)
+          try saveRegistration(state)
         } catch {
           // The state file was already removed; nothing to restore.
         }
@@ -2345,6 +2381,7 @@ public actor Daemon {
     // leaves nothing of Cairn's behind but the folder itself.
     store.removeDerivedState(id: state.id, includingLock: true)
     WorkspaceActivity(store: store).forget(id: state.id)
+    releaseRegistration(state.id)
     removeLive(mount)
     return .object(["root": .string(state.root), "repo": .string(state.repo)])
   }
@@ -2766,7 +2803,7 @@ public actor Daemon {
       state.files = files.path(percentEncoded: false)
       state.requestedRoot = state.root
       state.projection = .fskit
-      try store.saveWorkspace(state)
+      try saveRegistration(state)
       removeLive(mount)
       do {
         _ = try await connect(state)
@@ -2784,7 +2821,7 @@ public actor Daemon {
             "the Cairn file system did not mount, and the files stay in \(files.path(percentEncoded: false))",
             underlying: error)
         }
-        try store.saveWorkspace(plain)
+        try saveRegistration(plain)
         removeLive(mount)
         _ = try await connect(plain)
         throw ClientError("the Cairn file system did not mount; the workspace stays a plain folder", underlying: error)
@@ -2832,7 +2869,7 @@ public actor Daemon {
       state.files = nil
       state.requestedRoot = nil
       state.projection = .folder
-      try store.saveWorkspace(state)
+      try saveRegistration(state)
       _ = try await connect(state)
       return .object(["root": .string(state.root), "converted": .bool(true)])
     #else
@@ -3298,13 +3335,20 @@ public actor Daemon {
     var removal = OutputRemoval()
     if bytesToFree == 0 { return removal }
     let activity = WorkspaceActivity(store: store)
+    var states: [WorkspaceState] = []
     var mounts: [String: Workspace] = [:]
-    for mount in live { mounts[await mount.state().id] = mount }
-    let order = outputEvictionOrder(
-      store.loadWorkspaces().filter { $0.pruned == nil }, activity: activity,
-      minimumIdle: minimumIdle)
+    for mount in live {
+      let state = await mount.state()
+      if state.pruned == nil {
+        states.append(state)
+        mounts[state.id] = mount
+      }
+    }
+    let order = await Self.treeWorkExecutor.run { [states] in
+      outputEvictionOrder(states, activity: activity, minimumIdle: minimumIdle)
+    }
     workspaces: for candidate in order {
-      guard let mount = mounts[candidate.id] else { continue }
+      guard let mount = liveWorkspace(id: candidate.id), mount === mounts[candidate.id] else { continue }
       var remaining = candidate.folders
       for folder in candidate.folders {
         if let bytesToFree, removal.freed >= bytesToFree { break workspaces }
@@ -3439,7 +3483,7 @@ public actor Daemon {
     record.files = nil
     record.populated = []
     record.fetched = []
-    try store.saveWorkspace(record)
+    try saveRegistration(record)
     removeLive(mount)
     return freed
   }

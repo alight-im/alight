@@ -145,6 +145,30 @@ struct BuildFileOperationsTests {
     #expect(reads == 1)
   }
 
+  @Test func deniedCopyPreservesOnlyANewerAutomaticMarkFromTheSameProvider() {
+    let name = "com.apple.quarantine"
+    let source = Data("0086;6b213078;CairnFileSystem;".utf8)
+    let newer = Data("0086;6b214dd2;CairnFileSystem;".utf8)
+    for policy in [Backing.AttributeWrite.set, .replace] {
+      #expect(preservesCairnQuarantine(name, source, policy, failure: EPERM, current: newer))
+      #expect(!preservesCairnQuarantine(name, newer, policy, failure: EPERM, current: source))
+    }
+    for invalid in [
+      "", "0086;6b214dd2;Browser;", "0086;6b214dd2;CairnFileSystem;event",
+      "0087;6b214dd2;CairnFileSystem;", "0086;zzzzzzzz;CairnFileSystem;",
+    ] {
+      let mark = Data(invalid.utf8)
+      #expect(!preservesCairnQuarantine(name, mark, .set, failure: EPERM, current: newer))
+      #expect(!preservesCairnQuarantine(name, source, .set, failure: EPERM, current: mark))
+    }
+    #expect(!preservesCairnQuarantine(name, source, .set, failure: EIO, current: newer))
+    #expect(!preservesCairnQuarantine("user.other", source, .set, failure: EPERM, current: newer))
+    #expect(!preservesCairnQuarantine(name, source, .create, failure: EPERM, current: newer))
+    #expect(!preservesCairnQuarantine(name, source, .remove, failure: EPERM, current: newer))
+    func unreadable() throws -> Data { throw FileSystemFailure(EIO, "unreadable") }
+    #expect(!preservesCairnQuarantine(name, source, .set, failure: EPERM, current: try unreadable()))
+  }
+
   @Test func quarantineComparisonAtScale() {
     let mark = Data("0086;12345678;CairnFileSystem;".utf8)
     var reads = 0
@@ -162,6 +186,17 @@ struct BuildFileOperationsTests {
     #expect(matched == 50_000)
     #expect(reads == matched)
     print("Extended attribute comparisons \(elapsed)")
+    let newer = Data("0086;12345679;CairnFileSystem;".utf8)
+    var preserved = 0
+    let denied = ContinuousClock().measure {
+      for _ in 0..<50_000 {
+        if preservesCairnQuarantine("com.apple.quarantine", mark, .set, failure: EPERM, current: newer) {
+          preserved += 1
+        }
+      }
+    }
+    #expect(preserved == 50_000)
+    print("Denied quarantine comparisons \(denied)")
   }
 
   @Test func aRestrictiveCreationModeDoesNotRevokeTheCreatingWrite() async throws {

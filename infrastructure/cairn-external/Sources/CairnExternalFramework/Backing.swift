@@ -2711,6 +2711,33 @@ func quarantineAlreadyApplied(
   catch { return false }
 }
 
+/// A fresh FSKit file may already carry the same automatic quarantine
+/// policy with a later creation timestamp. When macOS refuses to replace
+/// it, leave the newer native mark in place. Never discard an event ID,
+/// accept a different policy or writer, or synthesize missing metadata.
+func preservesCairnQuarantine(
+  _ name: String, _ value: Data, _ write: Backing.AttributeWrite, failure: Int32,
+  current: @autoclosure () throws -> Data
+) -> Bool {
+  guard failure == EPERM, write == .set || write == .replace,
+    name == "com.apple.quarantine" else { return false }
+  func timestamp(_ mark: Data) -> UInt32? {
+    guard mark.count == "0086;00000000;CairnFileSystem;".utf8.count,
+      mark.starts(with: "0086;".utf8),
+      mark.dropFirst(13).elementsEqual(";CairnFileSystem;".utf8)
+    else { return nil }
+    let digits = mark.dropFirst(5).prefix(8)
+    guard digits.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+    return UInt32(String(decoding: digits, as: UTF8.self), radix: 16)
+  }
+  do {
+    guard let source = timestamp(value), let destination = timestamp(try current()) else { return false }
+    return destination >= source
+  } catch {
+    return false
+  }
+}
+
 /// Sets the attribute `name` of the file (or link itself) at `path`.
 func writeExtendedAttribute(
   _ name: String, _ value: Data, at path: String, _ write: Backing.AttributeWrite
@@ -2731,7 +2758,15 @@ func writeExtendedAttribute(
     }
   #endif
   guard result == 0 else {
-    throw FileSystemFailure.current("set attribute \(name) of", path: path)
+    let failure = FileSystemFailure.current("set attribute \(name) of", path: path)
+    #if canImport(Darwin)
+      if preservesCairnQuarantine(
+        name, value, write, failure: failure.code, current: try readExtendedAttribute(name, at: path))
+      {
+        return
+      }
+    #endif
+    throw failure
   }
 }
 
