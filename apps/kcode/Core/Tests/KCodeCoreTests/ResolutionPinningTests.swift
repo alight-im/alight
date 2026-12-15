@@ -29,6 +29,24 @@ struct ResolutionPinningTests {
     #expect(!command.arguments.contains("--disable-automatic-resolution"))
   }
 
+  @Test func readsDependenciesInTheRequestedPackage() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try """
+    // swift-tools-version: 6.0
+    import PackageDescription
+    let package = Package(name: "DependencyQuery")
+    """.write(to: root.appending(path: "Package.swift"), atomically: true, encoding: .utf8)
+    var request = BuildRequest(package: root)
+    request.derivedData = root.appending(path: "products")
+    let command = try SwiftPMDriver(console: .quiet).packageCommand(
+      ["--disable-automatic-resolution", "show-dependencies", "--format", "flatlist"], for: request)
+    let status = try await ProcessRunner.run(command)
+    #expect(status == 0)
+    #expect(FileManager.default.fileExists(atPath: root.appending(path: "products").path))
+  }
+
   @Test func explicitDependencyCommandsRemainAbleToResolve() throws {
     let package = FileManager.default.temporaryDirectory
       .appending(path: "kcode-resolution-explicit-\(UUID().uuidString)", directoryHint: .isDirectory)

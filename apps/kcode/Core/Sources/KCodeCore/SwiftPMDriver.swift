@@ -981,16 +981,15 @@ public struct SwiftPMDriver: Sendable {
 
   /// A `swift package <verb>` command for `request`'s package — the
   /// dependency-management passthroughs (`resolve`, `update`,
-  /// `show-dependencies`, `init`).
+  /// `show-dependencies`, `init`). SwiftPM parses package and scratch paths
+  /// as global options before it enters the subcommand parser.
   public func packageCommand(
     _ arguments: [String], for request: BuildRequest
   ) throws -> Command {
     Command(
       executable: try swiftExecutable(for: request),
-      arguments: ["package"] + arguments + [
-        "--package-path", request.package.path,
-        "--scratch-path", derivedData(for: request).path,
-      ]
+      arguments: ["package", "--package-path", request.package.path,
+                  "--scratch-path", derivedData(for: request).path] + arguments
     )
   }
 
