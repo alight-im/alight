@@ -9,6 +9,46 @@ struct SessionAndReviewTests {
     CairnSession(store: store) { credentials in FakeRemote(token: credentials.token) }
   }
 
+  @Test func aLateRefusalCannotRemoveAReplacementSession() async throws {
+    let started = AsyncStream<Void>.makeStream()
+    let resume = AsyncStream<Void>.makeStream()
+    let store = MemoryCredentialStore(CairnCredentials(server: "https://cairn.test", token: "revoked"))
+    let slow = FakeRemote(token: "revoked") {
+      started.continuation.finish()
+      for await _ in resume.stream {}
+    }
+    let session = CairnSession(store: store) { $0.token == "revoked" ? slow : FakeRemote() }
+    let restore = Task { await session.restore() }
+    for await _ in started.stream {}
+    #expect(await session.signIn(server: "cairn.test", token: "good"))
+    resume.continuation.finish()
+    await restore.value
+    #expect(session.connection?.account?.username == "ada")
+    #expect(try store.load()?.token == "good")
+    #expect(session.problem == nil)
+  }
+
+  @Test(arguments: [true, false])
+  func anAbandonedSignInCannotWriteCredentials(cancel: Bool) async throws {
+    let started = AsyncStream<Void>.makeStream()
+    let resume = AsyncStream<Void>.makeStream()
+    let store = MemoryCredentialStore()
+    let slow = FakeRemote {
+      started.continuation.finish()
+      for await _ in resume.stream {}
+    }
+    let session = CairnSession(store: store) { _ in slow }
+    await session.restore()
+    let request = Task { await session.signIn(server: "cairn.test", token: "good") }
+    for await _ in started.stream {}
+    if cancel { request.cancel() } else { session.signOut() }
+    resume.continuation.finish()
+    #expect(await !request.value)
+    #expect(!session.isSigningIn)
+    #expect(session.connection == nil)
+    #expect(try store.load() == nil)
+  }
+
   @Test func aRefusedTokenIsNeitherKeptNorSignedIn() async throws {
     let store = MemoryCredentialStore()
     let session = session(store: store)

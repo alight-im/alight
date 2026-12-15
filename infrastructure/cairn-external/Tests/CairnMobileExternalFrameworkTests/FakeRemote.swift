@@ -26,8 +26,11 @@ actor FakeRemote: CairnRemote {
   private var approved = false
   private var looksSinceApproval = 0
 
-  init(token: String = "good") {
+  private let beforeAccount: @Sendable () async -> Void
+
+  init(token: String = "good", beforeAccount: @escaping @Sendable () async -> Void = {}) {
     self.token = token
+    self.beforeAccount = beforeAccount
   }
 
   func set(main: UInt64) { self.main = main }
@@ -51,6 +54,7 @@ actor FakeRemote: CairnRemote {
 
   func account() async throws -> CairnAccount {
     calls.append("account")
+    await beforeAccount()
     try checkToken()
     return CairnAccount(username: "ada", role: "member")
   }

@@ -43,6 +43,7 @@ public final class CairnSession {
 
   private let store: any CredentialStore
   private let makeRemote: RemoteFactory
+  @ObservationIgnored private var generation: UInt64 = 0
 
   /// A session keeping its credentials in `store` and reaching servers
   /// through `makeRemote`.
@@ -58,6 +59,13 @@ public final class CairnSession {
   public var connection: CairnConnection? {
     guard case .signedIn(let connection) = phase else { return nil }
     return connection
+  }
+
+  /// Starts signed out without reading or deleting saved credentials, for
+  /// example after the device switched away from a manual login.
+  public func skipRestore() {
+    guard case .restoring = phase else { return }
+    phase = .signedOut
   }
 
   /// Reads the kept credentials. Signed in at once when there are some, so
@@ -91,12 +99,15 @@ public final class CairnSession {
   /// any other failure (offline, say) keeps the session.
   public func confirmAccount() async {
     guard let connection else { return }
+    let attempt = generation
     do {
       let account = try await connection.remote.account()
+      guard !Task.isCancelled, generation == attempt else { return }
       guard case .signedIn(var current) = phase, current.credentials == connection.credentials else { return }
       current.account = account
       phase = .signedIn(current)
     } catch {
+      guard !Task.isCancelled, generation == attempt else { return }
       let problem = CairnProblem("confirm the sign-in", error)
       guard !problem.isCancellation else { return }
       self.problem = problem
@@ -118,17 +129,22 @@ public final class CairnSession {
       problem = CairnProblem(operation: "sign in", detail: "the token is empty")
       return false
     }
+    guard !Task.isCancelled else { return false }
+    generation &+= 1
+    let attempt = generation
     isSigningIn = true
-    defer { isSigningIn = false }
+    defer { if generation == attempt { isSigningIn = false } }
     let credentials = CairnCredentials(server: server, token: token)
     do {
       let remote = try makeRemote(credentials)
       let account = try await remote.account()
+      guard !Task.isCancelled, generation == attempt else { return false }
       try store.save(credentials)
       phase = .signedIn(CairnConnection(credentials: credentials, remote: remote, account: account))
       problem = nil
       return true
     } catch {
+      guard !Task.isCancelled, generation == attempt else { return false }
       problem = CairnProblem("sign in to \(server)", error)
       return false
     }
@@ -136,6 +152,8 @@ public final class CairnSession {
 
   /// Forgets the credentials and signs out.
   public func signOut() {
+    generation &+= 1
+    isSigningIn = false
     do {
       try store.remove()
     } catch {
