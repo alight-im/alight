@@ -41,8 +41,11 @@ struct BuildOptions: ParsableArguments {
   @Option(help: "Directory of prebuilt KiOS modules added to the search paths, for packages that do not depend on the K products.")
   var kiosModules: String?
 
-  @Option(name: .customLong("Xswiftc"), parsing: .upToNextOption, help: "Extra flags for the Swift compiler.")
+  @Option(name: .customLong("Xswiftc"), parsing: .unconditionalSingleValue, help: "Pass one argument to the Swift compiler. Repeat for each argument.")
   var extraSwiftFlags: [String] = []
+
+  @Flag(help: "Disable SwiftPM's index store for this build.")
+  var disableIndexStore = false
 
   @Option(help: "Maximum number of concurrent build jobs (SwiftPM's --jobs).")
   var jobs: String?
@@ -71,7 +74,8 @@ struct BuildOptions: ParsableArguments {
     request.swiftSDK = swiftSDK
     request.kiosAliasing = kios
     request.kiosModules = kiosModules.map(URL.init(fileURLWithPath:))
-    request.extraSwiftFlags = extraSwiftFlags
+    request.extraSwiftFlags = extraSwiftFlags.flatMap { ["-Xswiftc", $0] }
+    request.indexStoreDisabled = disableIndexStore
     if let jobs {
       guard let count = Int(jobs), count > 0 else {
         throw KCodeError.invalidArgument("--jobs must be a positive integer, not `\(jobs)`")

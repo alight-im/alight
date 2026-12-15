@@ -34,7 +34,11 @@ let package = Package(
     ),
     .testTarget(
       name: "KCodeCLITests",
-      dependencies: ["kcode"],
+      dependencies: [
+        "kcode",
+        .product(name: "KCodeCore", package: "core"),
+        .product(name: "ArgumentParser", package: "swift-argument-parser"),
+      ],
       swiftSettings: languageSettings
     ),
   ],

@@ -4,8 +4,12 @@ import Foundation
 /// integer literals. Clang can represent a binary embed as a single input
 /// instead. Keep the upstream declaration, alignment and symbol intact.
 enum ICUData {
+  static func sourceDirectory(in scratch: URL) -> URL {
+    scratch.appending(path: "checkouts/swift-foundation-icu/icuSources/common")
+  }
+
   static func compilerFlags(scratch: URL) throws -> [String] {
-    let source = scratch.appending(path: "checkouts/swift-foundation-icu/icuSources/common")
+    let source = sourceDirectory(in: scratch)
     let original = source.appending(path: "icu_packaged_data.cpp")
     let manager = FileManager.default
     guard ProcessInfo.processInfo.environment["KIOS_FOUNDATION_ICU_PATH"] == nil,

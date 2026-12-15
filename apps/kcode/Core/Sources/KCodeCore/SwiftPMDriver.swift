@@ -1200,6 +1200,35 @@ public struct SwiftPMDriver: Sendable {
     }
   }
 
+  /// SwiftPM normally materializes checkouts during compilation. A source build
+  /// of Foundation needs the pinned ICU data before the compiler starts, so
+  /// resolve the graph first when the checkout is missing or the pins changed.
+  func preparingFoundation(
+    _ request: BuildRequest, modules: KiosModuleSet
+  ) async throws -> BuildRequest {
+    guard request.kiosAliasing, modules.directories.isEmpty, modules.modules.contains("Foundation"),
+          ProcessInfo.processInfo.environment["KIOS_FOUNDATION_ICU_PATH"] == nil else { return request }
+    let scratch = derivedData(for: request)
+    let source = ICUData.sourceDirectory(in: scratch).appending(path: "icu_packaged_data.cpp")
+    let pins = request.package.appending(path: "Package.resolved")
+    func modified(_ url: URL) throws -> Date {
+      guard FileManager.default.fileExists(atPath: url.path) else { return .distantPast }
+      return try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast
+    }
+    let checkoutDate = try modified(source)
+    if try checkoutDate == .distantPast || modified(pins) > checkoutDate {
+      let flags = request.automaticallyResolveDependencies ? [] : Self.resolutionPinningFlags
+      let command = try packageCommand(flags + ["show-dependencies", "--format", "flatlist"], for: request)
+      let status = try await ProcessRunner.run(command) { console($0) }
+      guard status == 0 else {
+        throw KCodeError.commandFailed(command: command.display, status: status)
+      }
+    }
+    var prepared = request
+    prepared.extraSwiftFlags += try ICUData.compilerFlags(scratch: scratch)
+    return prepared
+  }
+
   /// The KiOS source tree `request` runs against, when aliasing is on.
   /// Finding it before asking SwiftPM for a products path keeps a plain
   /// package outside a KiOS tree from paying for an extra `swift` process.
@@ -1313,8 +1342,9 @@ public struct SwiftPMDriver: Sendable {
   public func run(_ request: BuildRequest, arguments programArguments: [String] = []) async throws {
     try Self.requirePackage(at: request.package)
     let manifest = try await manifest(for: request.package, using: request)
-    let runRequest = try runRequest(for: request, manifest: manifest)
-    let kiosModules = try await resolvableKiosModules(for: runRequest, manifest: manifest)
+    let selected = try runRequest(for: request, manifest: manifest)
+    let kiosModules = try await resolvableKiosModules(for: selected, manifest: manifest)
+    let runRequest = try await preparingFoundation(selected, modules: kiosModules)
     var productsBeforeBuild: URL?
     if !kiosModules.linkerArchives.isEmpty {
       productsBeforeBuild = try await binPath(for: runRequest)
@@ -1488,7 +1518,8 @@ public struct SwiftPMDriver: Sendable {
     } else {
       kiosModules = .none
     }
-    return try buildCommand(for: request, kiosModules: kiosModules)
+    let prepared = try await preparingFoundation(request, modules: kiosModules)
+    return try buildCommand(for: prepared, kiosModules: kiosModules)
   }
 
   /// Products directories to inspect after a test build, with SwiftPM's own
@@ -1674,7 +1705,8 @@ public struct SwiftPMDriver: Sendable {
       throw KCodeError.invalidArgument("a generic iOS Simulator destination has no device tests can run on")
     }
     let kiosModules = try await resolvableKiosModules(for: request)
-    let buildCommand = try testBuildCommand(for: request, kiosModules: kiosModules)
+    let prepared = try await preparingFoundation(request, modules: kiosModules)
+    let buildCommand = try testBuildCommand(for: prepared, kiosModules: kiosModules)
     console(buildCommand.display)
     let buildStatus = try await ProcessRunner.run(buildCommand) { console($0) }
     guard buildStatus == 0 else {
@@ -1768,9 +1800,10 @@ public struct SwiftPMDriver: Sendable {
       try await testOnSimulator(request, filter: filter, skip: skip)
       return
     }
+    let modules = try await resolvableKiosModules(for: request)
+    let prepared = try await preparingFoundation(request, modules: modules)
     let command = try testCommand(
-      for: request, filter: filter, skip: skip,
-      kiosModules: try await resolvableKiosModules(for: request))
+      for: prepared, filter: filter, skip: skip, kiosModules: modules)
     console(command.display)
     let status = try await ProcessRunner.run(command) { console($0) }
     guard status == 0 else {
