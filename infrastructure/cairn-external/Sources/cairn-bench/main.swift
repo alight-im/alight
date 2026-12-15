@@ -1447,12 +1447,21 @@ do {
       let restoreRoots = options.root.appendingPathComponent(
         "restore-roots-\(repeatIndex)", isDirectory: true)
       let store = LocalStore(home: restoreHome)
+      // Reconnect with real persisted hash indexes, as a warm daemon would.
+      let rows = Dictionary(uniqueKeysWithValues: (0..<options.files).map { index in
+        let path = repositoryPath(for: index)
+        let contents = fileContents(index: index, count: options.fileBytes)
+        return (path, CachedFileHash(path: path, length: UInt64(contents.count),
+                                     seconds: 1, nanoseconds: 0, blobId: blobId(of: contents)))
+      })
       for index in 0..<options.workspaces {
         let workspaceRoot = restoreRoots.appendingPathComponent("w\(index)", isDirectory: true)
         try FileManager.default.createDirectory(at: workspaceRoot, withIntermediateDirectories: true)
         try store.saveWorkspace(WorkspaceState(
           id: "restore-\(repeatIndex)-\(index)", repo: "bench",
           root: workspaceRoot.path(percentEncoded: false), base: 1, populated: [""]))
+        try store.saveFileHashes(id: "restore-\(repeatIndex)-\(index)",
+                                 root: workspaceRoot.path(percentEncoded: false), relative: rows)
       }
       let registrations = RestoreRegistrations()
       let platform = RestoreBenchPlatform(

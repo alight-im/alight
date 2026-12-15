@@ -1848,7 +1848,26 @@ func testHydratedModeOnlyEditIsStillDetectedAfterACacheHit() async throws {
 }
 
 @Test
-func testFileHashCacheUsesChangedMetadataAfterRestart() async throws {
+func testIdleHashTablesHandOffAndEvictColdWorkspaces() {
+  let pool = IdleHashTables(rowLimit: 2, tableLimit: 2)
+  let first = UUID(), second = UUID(), third = UUID()
+  let row = CachedFileHash(path: "a", length: 1, seconds: 1, nanoseconds: 0, blobId: blobId(of: Data([1])))
+  let rows = ["a": row]
+  pool.park(rows, for: first)
+  pool.park(rows, for: second)
+  #expect(pool.take(first) == rows)
+  #expect(pool.take(first) == nil)
+  pool.park(rows, for: first)
+  pool.park(rows, for: third)
+  #expect(pool.take(second) == nil)
+  #expect(pool.take(first) == rows)
+  pool.park(["a": row, "b": row, "c": row], for: first)
+  #expect(pool.take(first) == nil)
+  #expect(pool.take(third) == rows)
+}
+
+@Test
+func testFileHashCacheLoadsOnDemandAndChecksChangedMetadata() async throws {
   let scratch = FileManager.default.temporaryDirectory
     .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
   defer { try? FileManager.default.removeItem(at: scratch) }
@@ -1860,6 +1879,9 @@ func testFileHashCacheUsesChangedMetadataAfterRestart() async throws {
   try writeFile(one, at: file)
   let originalMeta = try #require(try FileStat.lookup(file))
 
+  // A second view reconnects before the first view publishes its scan.
+  // Its first lookup must see the newly published hash without a remount.
+  let (cleanRestart, _, _) = try makeStatusWorkspace(scratch: scratch, api: api)
   let first = try await workspace.status()
   #expect(first.changes == [.added(path: "mutable.txt", blob: blobId(of: one))])
   let key = file.path(percentEncoded: false)
@@ -1867,7 +1889,6 @@ func testFileHashCacheUsesChangedMetadataAfterRestart() async throws {
   #expect(row.inode == originalMeta.inode)
   #expect(row.changedSeconds == originalMeta.changedSeconds)
   #expect(row.mode == originalMeta.mode)
-  let (cleanRestart, _, _) = try makeStatusWorkspace(scratch: scratch, api: api)
   #expect(await cleanRestart.cachedFileHash(file, originalMeta) == blobId(of: one))
   for mutate in [
     { (meta: inout FileStat) in meta.size += 1 },

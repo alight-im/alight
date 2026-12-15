@@ -2679,6 +2679,8 @@ func readExtendedAttribute(_ name: String, at path: String) throws -> Data {
     guard read >= 0 else {
       throw FileSystemFailure.current("read attribute \(name) of", path: path)
     }
+    // A zero-size getxattr can return a new size if the attribute grew.
+    guard read <= buffer.count else { throw FileSystemFailure(ERANGE, "attribute grew during read") }
     return Data(buffer[..<read])
   #elseif canImport(Glibc)
     let size = cairn_linux_getxattr(path, name, nil, 0)
@@ -2690,8 +2692,23 @@ func readExtendedAttribute(_ name: String, at path: String) throws -> Data {
     guard read >= 0 else {
       throw FileSystemFailure.current("read attribute \(name) of", path: path)
     }
+    // A zero-size getxattr can return a new size if the attribute grew.
+    guard read <= buffer.count else { throw FileSystemFailure(ERANGE, "attribute grew during read") }
     return Data(buffer[..<read])
   #endif
+}
+
+// A sandboxed FSKit provider can create an already quarantined file. copyfile
+// asks it to apply the same mark again. Only an exact, nonempty match can
+// satisfy this request without a write. Let the OS enforce every change.
+func quarantineAlreadyApplied(
+  _ name: String, _ value: Data, _ write: Backing.AttributeWrite,
+  current: @autoclosure () throws -> Data
+) -> Bool {
+  guard write == .set || write == .replace, name == "com.apple.quarantine",
+    !value.isEmpty else { return false }
+  do { return try current() == value }
+  catch { return false }
 }
 
 /// Sets the attribute `name` of the file (or link itself) at `path`.
@@ -2699,6 +2716,9 @@ func writeExtendedAttribute(
   _ name: String, _ value: Data, at path: String, _ write: Backing.AttributeWrite
 ) throws {
   #if canImport(Darwin)
+    if quarantineAlreadyApplied(name, value, write, current: try readExtendedAttribute(name, at: path)) {
+      return
+    }
     var options = XATTR_NOFOLLOW
     if write == .create { options |= XATTR_CREATE }
     if write == .replace { options |= XATTR_REPLACE }

@@ -124,6 +124,46 @@ private func code(of body: () async throws -> Void) async -> Int32? {
 
 @Suite("build file operations")
 struct BuildFileOperationsTests {
+  @Test func repeatedQuarantinePreservesTheExactMarkAndCreationPolicy() {
+    let name = "com.apple.quarantine"
+    let mark = Data("0086;12345678;CairnFileSystem;".utf8)
+    #expect(quarantineAlreadyApplied(name, mark, .set, current: mark))
+    #expect(quarantineAlreadyApplied(name, mark, .replace, current: mark))
+    let different = Data("0086;12345679;CairnFileSystem;".utf8)
+    #expect(!quarantineAlreadyApplied(name, different, .set, current: mark))
+    #expect(!quarantineAlreadyApplied(name, Data(mark.dropFirst()), .replace, current: mark))
+    var reads = 0
+    func missing() throws -> Data {
+      reads += 1
+      throw FileSystemFailure(noAttributeCode, "absent")
+    }
+    #expect(!quarantineAlreadyApplied(name, mark, .create, current: try missing()))
+    #expect(!quarantineAlreadyApplied(name, mark, .remove, current: try missing()))
+    #expect(!quarantineAlreadyApplied(name, Data(), .set, current: try missing()))
+    #expect(reads == 0)
+    #expect(!quarantineAlreadyApplied(name, mark, .replace, current: try missing()))
+    #expect(reads == 1)
+  }
+
+  @Test func quarantineComparisonAtScale() {
+    let mark = Data("0086;12345678;CairnFileSystem;".utf8)
+    var reads = 0
+    func read() -> Data {
+      reads += 1
+      return mark
+    }
+    var matched = 0
+    let elapsed = ContinuousClock().measure {
+      for i in 0..<100_000 {
+        let name = i.isMultiple(of: 2) ? "com.apple.quarantine" : "user.example"
+        if quarantineAlreadyApplied(name, mark, .set, current: read()) { matched += 1 }
+      }
+    }
+    #expect(matched == 50_000)
+    #expect(reads == matched)
+    print("Extended attribute comparisons \(elapsed)")
+  }
+
   @Test func aRestrictiveCreationModeDoesNotRevokeTheCreatingWrite() async throws {
     let fixture = try BackingFixture()
     defer { fixture.remove() }

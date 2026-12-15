@@ -232,22 +232,16 @@ public actor View {
     highestSequence = sequence
     var sequences = Set<UInt64>()
     for key in listings.keys { sequences.insert(key.sequence) }
-    for key in snapshots.keys { sequences.insert(key) }
     guard sequences.count > 3 else { return }
     let floor = sequences.sorted().suffix(3).first ?? 0
     for key in Array(listings.keys) where key.sequence < floor {
       listings.removeValue(forKey: key)
     }
-    for key in Array(snapshots.keys) where key < floor {
-      snapshots.removeValue(forKey: key)
-    }
   }
-  /// Every folder at a sequence from one request (see `snapshot`). Partial
-  /// coverages deliberately stay only in the daemon-wide cache: pinning every
-  /// dirty-path combination again in every workspace would defeat that
-  /// cache's memory bound, while the shared lookup is already a dictionary
-  /// hit when the immutable answer is hot.
-  private var snapshots: [UInt64: Snapshot] = [:]
+
+  // Full and partial indexes share the same process-wide row allowance.
+  // Keeping an additional strong reference per mount defeats eviction when
+  // workspaces are at different base sequences.
 
   private struct ListingKey: Hashable {
     var sequence: UInt64
@@ -480,16 +474,12 @@ public actor View {
   public func snapshot(api: any WorkspaceApi, at sequence: UInt64) async throws
     -> Snapshot
   {
-    if let hit = snapshots[sequence] {
-      return hit
-    }
     let folders = try await SharedSnapshotItems.shared.fetchSnapshot(
       scope: cacheScope, repo: repo, sequence: sequence, path: prefix
     ) {
       let items = try await self.snapshotItems(api: api, at: sequence, path: self.prefix)
       return Self.makeSnapshot(items)
     }
-    snapshots[sequence] = folders
     noteSequence(sequence)
     return folders
   }
@@ -513,13 +503,9 @@ public actor View {
     // A full immutable snapshot already in memory is a superset of every
     // partial answer. Dirty-path scans use it directly instead of turning
     // one inotify invalidation back into a disk decode or server request.
-    if let full = snapshots[sequence] {
-      return full
-    }
     if let sharedFull = SharedSnapshotItems.shared.snapshot(
       scope: cacheScope, repo: repo, sequence: sequence, path: prefix)
     {
-      snapshots[sequence] = sharedFull
       return sharedFull
     }
     // Length-prefixing makes the combination of roots one unambiguous cache

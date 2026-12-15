@@ -1065,7 +1065,34 @@ public actor Workspace {
   /// replacement stays the same. Saved beside the workspace state: the daemon
   /// and the File Provider extension both scan the workspace, which can hold
   /// gigabytes.
-  private var fileHashes: [String: CachedFileHash]
+  private let hashTableKey = UUID()
+  private var activeHashes: IdleHashTables.Rows?
+  private var fileHashes: IdleHashTables.Rows {
+    get {
+      if let activeHashes { return activeHashes }
+      let rows = resumeHashes()
+      activeHashes = rows
+      return rows
+    }
+    _modify {
+      if activeHashes == nil { activeHashes = resumeHashes() }
+      yield &activeHashes!
+    }
+  }
+
+  private func resumeHashes() -> IdleHashTables.Rows {
+    if let rows = IdleHashTables.shared.take(hashTableKey) { return rows }
+    fileHashesChanged = false
+    return store.loadFileHashes(
+      id: workspaceId, root: workspaceState.filesRootURL.path(percentEncoded: false))
+  }
+
+  private func parkHashesIfIdle() {
+    guard !operationHeld, !scanHeld, let rows = activeHashes else { return }
+    activeHashes = nil
+    IdleHashTables.shared.park(rows, for: hashTableKey)
+  }
+
   private var fileHashesChanged = false
   /// Immutable tree markers this repository positively cannot list. A
   /// foreign or stale marker copied in with a folder must degrade to the
@@ -1178,12 +1205,10 @@ public actor Workspace {
     self.store = store
     self.workspaceId = state.id
     self.workspaceState = state
-    // Hash rows key files relative to the workspace backing root, in memory
-    // and on disk: one long machine-specific prefix per file cost megabytes
-    // per mount on large trees. A row's own path is empty in memory, since
-    // the key already is that path.
-    self.fileHashes = store.loadFileHashes(
-      id: state.id, root: state.filesRootURL.path(percentEncoded: false))
+  }
+
+  deinit {
+    _ = IdleHashTables.shared.take(hashTableKey)
   }
 
   /// Whether the workspace's base has anything at `path` (relative to the
@@ -1352,6 +1377,7 @@ public actor Workspace {
   func releaseOperation() {
     if operationWaiters.isEmpty {
       operationHeld = false
+      parkHashesIfIdle()
     } else {
       let waiter = operationWaiters.removeFirst()
       completedOperationWaiters.insert(waiter.id)
@@ -1400,6 +1426,7 @@ public actor Workspace {
   private func releaseScan() {
     if scanWaiters.isEmpty {
       scanHeld = false
+      parkHashesIfIdle()
     } else {
       let waiter = scanWaiters.removeFirst()
       completedScanWaiters.insert(waiter.id)
@@ -3114,6 +3141,7 @@ public actor Workspace {
     let absolute = full.path(percentEncoded: false)
     let root = workspaceState.filesRootURL.path(percentEncoded: false)
     guard let relative = relativeWorkspacePath(absolute, root: root) else { return nil }
+    defer { parkHashesIfIdle() }
     return Self.cachedBlob(in: fileHashes, key: relative, meta: meta)
   }
 
@@ -3315,7 +3343,7 @@ public actor Workspace {
   /// rehash; later dirty scans are coalesced because the disk representation
   /// is only a restart accelerator, never the scanner's source of truth.
   private func saveHashes() {
-    guard fileHashesChanged else { return }
+    guard activeHashes != nil, fileHashesChanged else { return }
     let now = Date()
     if let lastAttempt = fileHashesLastSaveAttempt,
       now.timeIntervalSince(lastAttempt) < Self.fileHashSaveIntervalSeconds
