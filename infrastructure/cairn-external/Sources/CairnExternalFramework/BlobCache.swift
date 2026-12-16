@@ -145,6 +145,11 @@ public actor BlobCache {
     }
   }
   private var verified: [Int: VerifiedFile] = [:]
+  /// Prefetch packs registered in `inFlight` but still waiting for their
+  /// turn under ``maximumRunningPackBytes``. A reader never joins one of
+  /// these: behind it can be hundreds of megabytes of background prefetch,
+  /// and a file a process is waiting on must not wait for all of that.
+  private var queuedPackFlights: Set<ObjectIdentifier> = []
   /// Bytes of pack answers in flight across every workspace this cache
   /// serves. The cache is shared daemon-wide, so this bound is machine-wide
   /// there rather than multiplied by however many folders hydrate at once;
@@ -235,9 +240,13 @@ public actor BlobCache {
         return bytes
       }
       let flight: BlobFlight
-      if let running = inFlight[id] {
+      if let running = inFlight[id], !queuedPackFlights.contains(ObjectIdentifier(running)) {
         flight = running
       } else {
+        // Nothing running for this blob, or only a prefetch pack still
+        // queued behind others: the reader's own download starts now. The
+        // pack, once it runs, installs the same immutable bytes again,
+        // which `install` keeps once.
         flight = BlobFlight()
         inFlight[id] = flight
         // Completion clears the in-flight marker, not whichever caller
@@ -284,6 +293,7 @@ public actor BlobCache {
     for id in ids where inFlight[id] === flight {
       inFlight.removeValue(forKey: id)
     }
+    queuedPackFlights.remove(ObjectIdentifier(flight))
     flight.finish(result)
   }
 
@@ -298,7 +308,7 @@ public actor BlobCache {
   /// was cancelled still wakes here; the caller checks cancellation before
   /// it uses the network, so the permit returns promptly to the next pack.
   private func withPackRequest<T: Sendable>(
-    bytes: Int, _ operation: @Sendable () async throws -> T
+    bytes: Int, for flight: BlobFlight, _ operation: @Sendable () async throws -> T
   ) async rethrows -> T {
     if packRequestWaiters.isEmpty && fits(bytes) {
       runningPackBytes += bytes
@@ -309,6 +319,8 @@ public actor BlobCache {
         packRequestWaiters.append((bytes, continuation))
       }
     }
+    // Running now: a reader of one of its blobs may join it.
+    queuedPackFlights.remove(ObjectIdentifier(flight))
     defer {
       runningPackBytes -= bytes
       runningPacks -= 1
@@ -389,10 +401,11 @@ public actor BlobCache {
       for blob in pack {
         inFlight[blob.id] = flight
       }
+      queuedPackFlights.insert(ObjectIdentifier(flight))
       let idsInPack = pack.map(\.id)
       Task.detached {
         do {
-          try await self.fetchPack(api: api, pack)
+          try await self.fetchPack(api: api, pack, for: flight)
           await self.finishDownloads(idsInPack, flight: flight, result: .success(()))
         } catch {
           await self.finishDownloads(idsInPack, flight: flight, result: .failure(error))
@@ -433,11 +446,13 @@ public actor BlobCache {
   /// on down to single blobs, so a server too busy for a large pack still
   /// serves the fetch a smaller piece at a time; a blob whose pack of one
   /// still fails is downloaded unpacked.
-  private func fetchPack(api: any WorkspaceApi, _ pack: [PackedBlob]) async throws {
+  private func fetchPack(
+    api: any WorkspaceApi, _ pack: [PackedBlob], for flight: BlobFlight
+  ) async throws {
     let ids = pack.map(\.id)
     let contents: [Data]?
     do {
-      contents = try await withPackRequest(bytes: pack.reduce(0) { $0 + $1.size }) {
+      contents = try await withPackRequest(bytes: pack.reduce(0) { $0 + $1.size }, for: flight) {
         try Task.checkCancellation()
         return try await api.blobsPack(ids)
       }
@@ -451,8 +466,8 @@ public actor BlobCache {
         return
       }
       let half = pack.count / 2
-      try await fetchPack(api: api, Array(pack[..<half]))
-      try await fetchPack(api: api, Array(pack[half...]))
+      try await fetchPack(api: api, Array(pack[..<half]), for: flight)
+      try await fetchPack(api: api, Array(pack[half...]), for: flight)
       return
     }
     guard let contents else {
@@ -494,6 +509,14 @@ public actor BlobCache {
       if let reader = try openVerified(file, id: id) { return reader }
     }
     throw ClientError("blob \(id) was removed from the cache while it was being opened")
+  }
+
+  /// The blob opened for reading and locked as ``openForReading(api:id:)``
+  /// opens it, when the store already holds a verified copy; nil when it
+  /// must come down first. Never touches the network.
+  public func openIfStored(id: String) throws -> OpenBlob? {
+    guard isBlobId(id) else { throw ClientError("invalid blob id") }
+    return try openVerified(path(of: id), id: id)
   }
 
   private func openVerified(_ file: URL, id: String) throws -> OpenBlob? {

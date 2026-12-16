@@ -962,6 +962,8 @@ private actor MountServerState {
   private var unreachableUntil: ContinuousClock.Instant?
   /// One probe at a time while the server is believed down.
   private var probeInFlight = false
+  /// When the server last answered any operation of this mount.
+  private var lastAnswer: ContinuousClock.Instant?
 
   /// How long after a timeout the server is tried only by probes.
   private let cooldown: Duration
@@ -986,11 +988,17 @@ private actor MountServerState {
   func noteAnswered() {
     unreachableUntil = nil
     probeInFlight = false
+    lastAnswer = ContinuousClock.now
   }
 
-  /// An operation reached its bound without an answer.
-  func noteTimedOut() {
+  /// An operation that started at `start` reached its bound without an
+  /// answer. Only silence marks the server down: when it answered other
+  /// operations meanwhile, this one was slow (a large download, a busy
+  /// moment), and failing every other operation fast would turn one slow
+  /// file into hundreds of failed ones.
+  func noteTimedOut(waitingSince start: ContinuousClock.Instant) {
     probeInFlight = false
+    if let lastAnswer, lastAnswer > start { return }
     unreachableUntil = ContinuousClock.now + cooldown
   }
 }
@@ -2037,12 +2045,13 @@ public struct Backing: Sendable {
     guard await serverState.mayProceed() else {
       throw failure
     }
+    let started = ContinuousClock.now
     do {
       let value = try await withinBoundedWait(limit, timeout: failure, body)
       await serverState.noteAnswered()
       return value
     } catch let timedOut as FileSystemFailure where timedOut.code == ETIMEDOUT {
-      await serverState.noteTimedOut()
+      await serverState.noteTimedOut(waitingSince: started)
       throw timedOut
     } catch {
       await serverState.noteAnswered()
@@ -2055,7 +2064,14 @@ public struct Backing: Sendable {
   /// follows the download's real cost: a large file on a slow link
   /// completes, while a server that is not answering fails the operation
   /// with ETIMEDOUT instead of hanging its process without a bound.
+  ///
+  /// A blob already in the store is opened first, outside both the bound
+  /// and the outage gate: it needs no network, so a server believed down
+  /// must never fail a read the machine can answer by itself.
   private func openBlobBounded(_ id: String, placeholder full: URL) async throws -> OpenBlob {
+    if let stored = try await workspace.openStoredBlob(id) {
+      return stored
+    }
     let size = (try? FileStat.lookupFollowing(full))?.size ?? 0
     return try await mountNetwork(
       networkTimeouts.blob(size: size),

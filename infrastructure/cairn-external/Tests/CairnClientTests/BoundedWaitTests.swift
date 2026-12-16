@@ -17,11 +17,16 @@ private actor HangingBlobApi: WorkspaceApi {
   /// shape of a large file coming down a slow link.
   var gated: Set<String> = []
   var gateOpen = false
+  /// Pack requests held while this is on: background prefetch that is
+  /// slow to come down, while single blobs are still served.
+  var packsHeld = false
 
   func hang() { serving = false }
   func recover() { serving = true }
   func gate(_ id: String) { gated.insert(id) }
   func openGate() { gateOpen = true }
+  func holdPacks() { packsHeld = true }
+  func releasePacks() { packsHeld = false }
 
   func put(_ bytes: Data) -> String {
     let id = blobId(of: bytes)
@@ -43,6 +48,9 @@ private actor HangingBlobApi: WorkspaceApi {
   func bytes(_ path: String) async throws -> Data { Data() }
   func blob(_ id: String) async throws -> Data { try await answer(id) }
   func blobsPack(_ ids: [String]) async throws -> [Data]? {
+    while packsHeld {
+      try await Task.sleep(for: .milliseconds(50))
+    }
     var out: [Data] = []
     for id in ids {
       out.append(try await answer(id))
@@ -144,6 +152,105 @@ struct BoundedWaitTests {
     await api.recover()
     try await Task.sleep(for: .milliseconds(600))
     #expect(try await backing.read(inode, offset: 0, size: 100) == contents)
+  }
+
+  /// A file whose blob is already in the store reads while the server is
+  /// believed down: it needs no network, so the outage gate never fails it.
+  @Test func testAStoredBlobReadsWhileTheServerIsBelievedDown() async throws {
+    let scratch = try makeScratch("stored-during-outage")
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let api = HangingBlobApi()
+    let stored = Data("let stored = 1\n".utf8)
+    let (backing, storedInode) = try await makeBacking(scratch: scratch, api: api, contents: stored)
+    let missing = Data("let missing = 2\n".utf8)
+    let missingId = await api.put(missing)
+    try writePlaceholders(
+      in: backing.files,
+      entries: [ViewEntry(name: "b.swift", kind: "file", id: missingId, size: UInt64(missing.count))])
+    let missingInode = await backing.inode(for: "b.swift")
+
+    // The first file comes down; then the server stops answering and a
+    // read of the second trips the outage.
+    #expect(try await backing.read(storedInode, offset: 0, size: 100) == stored)
+    await api.hang()
+    _ = try? await backing.read(missingInode, offset: 0, size: 100)
+
+    #expect(try await backing.read(storedInode, offset: 0, size: 100) == stored)
+    await api.recover()
+  }
+
+  /// One download slower than its bound while the server keeps answering
+  /// other operations is a slow download, not an outage: it times out
+  /// alone, and the reads after it still reach the server.
+  @Test func testASlowDownloadAloneDoesNotFailOtherReads() async throws {
+    let scratch = try makeScratch("slow-not-down")
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let api = HangingBlobApi()
+    let slow = Data("let slow = 1\n".utf8)
+    let (backing, slowInode) = try await makeBacking(scratch: scratch, api: api, contents: slow)
+    let quick = Data("let quick = 2\n".utf8)
+    let later = Data("let later = 3\n".utf8)
+    let quickId = await api.put(quick)
+    let laterId = await api.put(later)
+    try writePlaceholders(
+      in: backing.files,
+      entries: [
+        ViewEntry(name: "quick.swift", kind: "file", id: quickId, size: UInt64(quick.count)),
+        ViewEntry(name: "later.swift", kind: "file", id: laterId, size: UInt64(later.count)),
+      ])
+    let quickInode = await backing.inode(for: "quick.swift")
+    let laterInode = await backing.inode(for: "later.swift")
+
+    await api.gate(blobId(of: slow))
+    let slowRead = Task { try await backing.read(slowInode, offset: 0, size: 100) }
+    try await Task.sleep(for: .milliseconds(50))
+    // The server answers this one while the slow download is under way.
+    #expect(try await backing.read(quickInode, offset: 0, size: 100) == quick)
+    do {
+      _ = try await slowRead.value
+      Issue.record("the gated download answered inside its bound")
+    } catch let failure as FileSystemFailure {
+      #expect(failure.code == ETIMEDOUT)
+    }
+
+    #expect(try await backing.read(laterInode, offset: 0, size: 100) == later)
+    await api.openGate()
+  }
+
+  /// A reader never waits behind prefetch packs still queued for their
+  /// turn: its blob comes down on its own while the packs ahead of it
+  /// are held.
+  @Test func testAReaderDoesNotQueueBehindPrefetchPacks() async throws {
+    let scratch = try makeScratch("reader-before-prefetch")
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let api = HangingBlobApi()
+    let cache = BlobCache(directory: scratch.appendingPathComponent("blobs", isDirectory: true))
+    let bulky = await api.put(Data("bulky\n".utf8))
+    let wanted = Data("let wanted = 1\n".utf8)
+    let wantedId = await api.put(wanted)
+    await api.holdPacks()
+
+    // A pack counted larger than the cache's whole in-flight bound runs
+    // alone and is held; the next pack queues behind it.
+    let ahead = Task {
+      try await cache.prefetch(api: api, ids: [bulky], sizes: [bulky: UInt64(BlobCache.maximumRunningPackBytes) + 1])
+    }
+    try await Task.sleep(for: .milliseconds(200))
+    let queued = Task {
+      try await cache.prefetch(api: api, ids: [wantedId], sizes: [wantedId: UInt64(wanted.count)])
+    }
+    try await Task.sleep(for: .milliseconds(200))
+
+    let bytes = try await withinBoundedWait(
+      .seconds(5), timeout: FileSystemFailure(ETIMEDOUT, "the reader queued behind prefetch")
+    ) {
+      try await cache.get(api: api, id: wantedId)
+    }
+    #expect(bytes == wanted)
+
+    await api.releasePacks()
+    _ = try await ahead.value
+    _ = try await queued.value
   }
 
   /// A cancellation-insensitive synchronous wait, kept out of the async

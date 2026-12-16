@@ -1541,6 +1541,12 @@ public actor Workspace {
     return try await cache.prefetch(api: api, ids: ids, sizes: knownSizes(files))
   }
 
+  /// A blob the store already holds, opened as ``openBlob(_:)`` opens it;
+  /// nil when it has to be downloaded. Never uses the network.
+  nonisolated public func openStoredBlob(_ id: String) async throws -> OpenBlob? {
+    try await cache.openIfStored(id: id)
+  }
+
   /// A blob opened for reading from the store, held against a trim until
   /// it is closed: how a file system serves a placeholder's bytes.
   nonisolated public func openBlob(_ id: String) async throws -> OpenBlob {
