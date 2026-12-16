@@ -18,6 +18,10 @@ import Testing
 /// double derives and seals exactly as ACS does.
 actor TestAuthority {
   let root = SymmetricKey(size: .bits256)
+  private(set) var requests = 0
+  private var unavailable = false
+
+  func setUnavailable(_ value: Bool) { unavailable = value }
   /// device id → device key, as enrollment would have established.
   var devices: [String: SymmetricKey] = [:]
 
@@ -27,6 +31,8 @@ actor TestAuthority {
 
   /// The exact derivation ACSCore's KeyAuthority performs.
   func pairKey(first: String, second: String, purpose: String, hour: UInt64) throws -> SymmetricKey {
+    requests += 1
+    if unavailable { throw URLError(.cannotConnectToHost) }
     let ordered = [first, second].sorted()
     var hourId = Data()
     var big = hour.bigEndian
@@ -141,8 +147,33 @@ struct BrokerVerticalTests {
       acsDevice: "d-b")
     await broker.updatePeers([bob])
     #expect(await engine.rotatingKeysForTesting(bobKey) != nil)
+    let requests = await authority.requests
+    let hour = KeyRotation.hour()
+    let clock = ContinuousClock()
+    let elapsed = await clock.measure {
+      for _ in 0..<10_000 { await broker.updatePeers([bob]) }
+    }
+    if hour == KeyRotation.hour() {
+      #expect(await authority.requests == requests)
+    }
+    print("Applied 10000 repeated peer maps in \(elapsed)")
+    await authority.setUnavailable(true)
+    await broker.refresh()
+    let afterFailure = await authority.requests
+    await broker.updatePeers([bob])
+    #expect(await authority.requests == afterFailure)
+    #expect(await engine.rotatingKeysForTesting(bobKey) != nil)
     // The next map drops bob: his keys leave the engine with him.
     await broker.updatePeers([])
     #expect(await engine.rotatingKeysForTesting(bobKey) == nil)
+    await broker.updatePeers([bob])
+    let coldFailure = await authority.requests
+    #expect(coldFailure > afterFailure)
+    await broker.updatePeers([bob])
+    #expect(await authority.requests == coldFailure)
+    #expect(await engine.rotatingKeysForTesting(bobKey) == nil)
+    await authority.setUnavailable(false)
+    await broker.refresh()
+    #expect(await engine.rotatingKeysForTesting(bobKey) != nil)
   }
 }
