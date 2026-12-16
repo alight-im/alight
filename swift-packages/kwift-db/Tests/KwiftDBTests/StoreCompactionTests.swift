@@ -46,4 +46,49 @@ struct StoreCompactionTests {
     #expect(entries == [Entry(key: Array("kept".utf8), sequence: DatabaseUInt(2), version: .delete)])
     try output.close()
   }
+
+  @Test("overlapping inputs stream into the last reservation and preserve shadowed deletes")
+  func compressedRanges() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "ranges-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer {
+      do { try FileManager.default.removeItem(at: root) }
+      catch { Issue.record("could not remove test files: \(error)") }
+    }
+    func write(_ entries: [Entry], level: Int, number: UInt64) throws -> TableRecord {
+      try SortedTable.write(entries: entries, level: level, number: DatabaseUInt(number),
+        at: root.appending(path: "\(number).table")).record
+    }
+    let payload = [UInt8](repeating: 9, count: 8192)
+    var inputs: [TableRecord] = []
+    var shadows: [TableRecord] = []
+    var updates: [Entry] = []
+    var expected: [Entry] = []
+    for group in 0..<32 {
+      let rows = (0..<32).map { index in
+        Entry(key: [UInt8(group), UInt8(index)], sequence: DatabaseUInt(1), version: .put(payload))
+      }
+      inputs.append(try write(rows, level: 1, number: UInt64(group + 1)))
+      let deletion = Entry(key: rows[0].key, sequence: DatabaseUInt(2), version: .delete)
+      updates.append(deletion)
+      if group.isMultiple(of: 2) {
+        shadows.append(try write([rows[0]], level: 2, number: UInt64(50 + group)))
+        expected.append(deletion)
+      }
+      expected.append(contentsOf: rows.dropFirst())
+    }
+    inputs.append(try write(updates, level: 0, number: 90))
+    let job = MaintenanceJob(work: .compact(inputs: inputs.reversed(), shadowing: shadows.reversed()),
+      level: 1, numbers: [DatabaseUInt(100), DatabaseUInt(101)], directory: root, tableBytes: payload.count)
+    let start = ContinuousClock.now
+    let written = try job.run()
+    print("Compacted \(inputs.count) tables in \(start.duration(to: .now))")
+    var actual: [Entry] = []
+    for result in written {
+      let table = try SortedTable.open(record: result.record, at: Store.tableURL(root, number: result.record.number))
+      defer { try? table.close() }
+      actual += try table.allEntries(cache: KeptBlocks())
+    }
+    #expect(actual == expected)
+  }
 }

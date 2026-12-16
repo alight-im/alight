@@ -75,7 +75,7 @@ struct MaintenanceJob: Sendable {
       try SortedTable.open(record: $0, at: Store.tableURL(directory, number: $0.number), toleratingFilter: true)
     }
     defer { for table in tables { try? table.close() } }
-    var cursors = tables.map(TableCursor.init)
+    var cursors = TableChainCursor.chains(of: tables).map { TableChainCursor($0, from: []) }
     let cache = KeptBlocks()
     var lastKey: [UInt8]?
     let url = Store.tableURL(directory, number: number)
@@ -104,76 +104,70 @@ struct MaintenanceJob: Sendable {
       for table in tables { try? table.close() }
       for table in shadows { try? table.close() }
     }
-    var cursors = tables.map(TableCursor.init)
-    let smallestInput = inputs.map(\.smallest).min { $0.lexicographicallyPrecedes($1) } ?? []
-    var shadowKeys = ShadowKeys(tables: shadows, from: smallestInput)
+    var cursors = TableChainCursor.chains(of: tables).map { TableChainCursor($0, from: []) }
+    let shadowChains = TableChainCursor.chains(of: shadows)
     let cache = KeptBlocks()
     let shadowCache = KeptBlocks()
     var written: [WrittenTable] = []
-    var pending: [Entry] = []
-    var pendingBytes = 0
-    var nextNumber = numbers.startIndex
-
-    func cut() throws {
-      guard !pending.isEmpty else { return }
-      // The reservation covers the expected output; a larger one keeps
-      // writing into its last table rather than running out of names.
-      let number = numbers[min(nextNumber, numbers.count - 1)]
-      written.append(try write(pending, number: number))
-      nextNumber += 1
-      pending.removeAll(keepingCapacity: true)
-      pendingBytes = 0
-    }
-
-    // Merge by key ascending, newest version first; the first version of a
-    // key is the one to keep.
     var lastKey: [UInt8]?
-    while let index = try Self.smallest(&cursors, cache: cache) {
-      guard let entry = try cursors[index].current(cache: cache) else { break }
-      cursors[index].advance()
-      if entry.key == lastKey { continue }
-      lastKey = entry.key
-      if case .delete = entry.version, !(try shadowKeys.contains(entry.key, cache: shadowCache)) { continue }
-      // Cut only between keys, and never in the last reserved table.
-      if pendingBytes >= tableBytes, nextNumber < numbers.count - 1 { try cut() }
-      pending.append(entry)
-      pendingBytes += entry.key.count + entry.version.valueByteCount + Tuning.entryOverhead
+
+    // Only the newest version of each key belongs in the output.
+    func nextEntry() throws -> Entry? {
+      while let index = try Self.smallest(&cursors, cache: cache) {
+        guard let entry = try cursors[index].current(cache: cache) else { break }
+        cursors[index].advance()
+        if entry.key == lastKey { continue }
+        lastKey = entry.key
+        if case .delete = entry.version,
+           !(try Self.shadows(entry.key, in: shadowChains, cache: shadowCache)) { continue }
+        return entry
+      }
+      return nil
     }
-    try cut()
+
+    // Reservations are based on compressed input sizes. The last file can
+    // be much larger than the target. Stream it just like every other file.
+    guard !numbers.isEmpty else { throw KwiftDBError.io("no compaction output reserved") }
+    while let first = try nextEntry() {
+      let number = numbers[written.count]
+      let final = written.count == numbers.count - 1
+      let url = Store.tableURL(directory, number: number)
+      var bytes = 0
+      let artifact = try SortedTable.write(level: level, number: number, at: url) {
+        if bytes > 0 && !final && bytes >= tableBytes { return nil }
+        guard let entry = try (bytes == 0 ? first : nextEntry()) else { return nil }
+        bytes += entry.key.count + entry.version.valueByteCount + Tuning.entryOverhead
+        return entry
+      }
+      try SortedTable.readBack(artifact.record, at: url)
+      written.append(WrittenTable(record: artifact.record, size: artifact.size))
+    }
     return written
   }
 
-  /// A forward merge over the deeper tables whose keys a compaction input
-  /// can shadow. Input keys arrive ascending, so each shadow cursor advances
-  /// through its sorted table once; checking a tombstone costs no point reads
-  /// and the whole check stays linear in the compaction plus overlap size.
-  private struct ShadowKeys {
-    var cursors: [TableCursor]
-
-    init(tables: [SortedTable], from start: [UInt8]) {
-      cursors = tables.map { TableCursor($0, from: start) }
-    }
-
-    /// Whether any deeper table physically holds `key`, so its deletion
-    /// still has something to hide. `key` must never decrease between calls.
-    mutating func contains(_ key: [UInt8], cache: KeptBlocks) throws -> Bool {
-      var found = false
-      for index in cursors.indices {
-        while let entry = try cursors[index].current(cache: cache) {
-          if entry.key.lexicographicallyPrecedes(key) {
-            cursors[index].advance()
-            continue
-          }
-          if entry.key == key { found = true }
-          break
+  /// In a disjoint chain only one table can contain this key. Seek to its
+  /// range, then use its filter and index. No cursor retains a block from
+  /// every deeper table for the duration of a compaction.
+  private static func shadows(_ key: [UInt8], in chains: [[SortedTable]], cache: KeptBlocks) throws -> Bool {
+    for chain in chains {
+      var low = 0
+      var high = chain.count
+      while low < high {
+        let middle = low + (high - low) / 2
+        if chain[middle].record.largest.lexicographicallyPrecedes(key) {
+          low = middle + 1
+        } else {
+          high = middle
         }
       }
-      return found
+      if low < chain.count, !key.lexicographicallyPrecedes(chain[low].record.smallest),
+         try chain[low].contains(key, cache: cache) { return true }
     }
+    return false
   }
 
   /// The cursor whose current entry comes first, or nil when all are done.
-  private static func smallest(_ cursors: inout [TableCursor], cache: KeptBlocks) throws -> Int? {
+  private static func smallest(_ cursors: inout [TableChainCursor], cache: KeptBlocks) throws -> Int? {
     var best: Int?
     var bestEntry: Entry?
     for index in cursors.indices {
