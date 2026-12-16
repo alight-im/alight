@@ -108,6 +108,7 @@ public actor TableCatalog {
     let chosen = try Self.validate(query)
     if query.limit == 0 { return [] }
     let range = try Self.sourceRange(table: query.table, chosen: chosen)
+    guard range.start.lexicographicallyPrecedes(range.end) else { return [] }
     let candidates = try await readCandidates(
       query.table,
       chosen: chosen,
@@ -134,6 +135,7 @@ public actor TableCatalog {
     let primary = query.table.schema.primaryKey
     guard let limit = query.limit, limit > 0, plan.indexPosition == nil,
           plan.equalities.count == primary.count - 1,
+          plan.bounds.count <= 1,
           plan.range == nil || plan.range?.relation == .greater,
           plan.range == nil || plan.range?.column == primary.last,
           query.orders.map(\.column) == [primary.last!],
@@ -226,7 +228,7 @@ public actor TableCatalog {
   /// first `limit` candidates, so those queries keep their whole-range scan.
   private static func sourceOrderedLimit(_ query: Query, chosen: TablePlan) -> Int? {
     guard let limit = query.limit, limit > 0 else { return nil }
-    let accountedConditions = chosen.equalityCount + (chosen.range == nil ? 0 : 1)
+    let accountedConditions = chosen.equalityCount + chosen.bounds.count
     guard query.conditions.count == accountedConditions else { return nil }
     let constantColumns = Set(chosen.equalities.map(\.column))
     let keyColumns = chosen.indexPosition.map { query.table.schema.indexes[$0].columns } ?? query.table.schema.primaryKey
@@ -353,20 +355,20 @@ public actor TableCatalog {
     candidates.append(contentsOf: query.table.schema.indexes.indices.map {
       (query.table.schema.indexes[$0].columns, $0)
     })
-    var best = TablePlan(indexPosition: nil, equalities: [], range: nil)
+    var best = TablePlan(indexPosition: nil, equalities: [], bounds: [])
     for (indexColumns, indexPosition) in candidates {
       var equalities: [Comparison] = []
       for name in indexColumns {
         guard let equality = topLevel.first(where: { $0.column == name && $0.relation == .equal }) else { break }
         equalities.append(equality)
       }
-      let range = equalities.count < indexColumns.count
-        ? topLevel.first(where: { $0.column == indexColumns[equalities.count] && $0.relation.isRange })
-        : nil
-      guard !equalities.isEmpty || range != nil else { continue }
+      let bounds = equalities.count < indexColumns.count
+        ? topLevel.filter { $0.column == indexColumns[equalities.count] && $0.relation.isRange }
+        : []
+      guard !equalities.isEmpty || !bounds.isEmpty else { continue }
       let improves = equalities.count > best.equalityCount
-        || (equalities.count == best.equalityCount && range != nil && best.range == nil)
-      if improves { best = TablePlan(indexPosition: indexPosition, equalities: equalities, range: range) }
+        || (equalities.count == best.equalityCount && bounds.count > best.bounds.count)
+      if improves { best = TablePlan(indexPosition: indexPosition, equalities: equalities, bounds: bounds) }
     }
     return best
   }
@@ -378,22 +380,24 @@ public actor TableCatalog {
     var parts: [Value] = [.text(namespace), .number(id)]
     for comparison in chosen.equalities.prefix(columns.count) { parts.append(comparison.value) }
     let prefix = try KeyEncoder.encodeTuple(parts)
-    guard let range = chosen.range else {
-      return KeyRange(start: prefix, end: try DocumentCollection.upperBound(after: prefix))
+    // Intersect all bounds on the next key column before reading. In
+    // particular, a prefix must not subscribe to the entire suffix.
+    var start = prefix
+    var end = try DocumentCollection.upperBound(after: prefix)
+    for bound in chosen.bounds {
+      var key = try KeyEncoder.encodeTuple(parts + [bound.value])
+      if bound.relation == .greater || bound.relation == .lessOrEqual {
+        key = try DocumentCollection.upperBound(after: key)
+      }
+      switch bound.relation {
+      case .greater, .greaterOrEqual:
+        if start.lexicographicallyPrecedes(key) { start = key }
+      case .less, .lessOrEqual:
+        if key.lexicographicallyPrecedes(end) { end = key }
+      case .equal, .notEqual: break
+      }
     }
-    let rangePrefix = try KeyEncoder.encodeTuple(parts + [range.value])
-    switch range.relation {
-    case .greater:
-      return KeyRange(start: try DocumentCollection.upperBound(after: rangePrefix), end: try DocumentCollection.upperBound(after: prefix))
-    case .greaterOrEqual:
-      return KeyRange(start: rangePrefix, end: try DocumentCollection.upperBound(after: prefix))
-    case .less:
-      return KeyRange(start: prefix, end: rangePrefix)
-    case .lessOrEqual:
-      return KeyRange(start: prefix, end: try DocumentCollection.upperBound(after: rangePrefix))
-    case .equal, .notEqual:
-      return KeyRange(start: prefix, end: try DocumentCollection.upperBound(after: prefix))
-    }
+    return KeyRange(start: start, end: end)
   }
 
   private static func matches(_ conditions: [Condition], row: Document, schema: TableSchema) throws -> Bool {
@@ -587,7 +591,8 @@ public actor TableCatalog {
 private struct TablePlan {
   let indexPosition: Int?
   let equalities: [Comparison]
-  let range: Comparison?
+  let bounds: [Comparison]
+  var range: Comparison? { bounds.first }
   var equalityCount: Int { equalities.count }
 }
 

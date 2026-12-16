@@ -50,7 +50,7 @@ internal final class LogWriter {
   /// Appends a checksummed record and waits for the file sync to finish.
   func append(_ batch: SequencedBatch) throws {
     let payload = batch.encodePayload()
-    guard payload.count <= Int(UInt32.max) else {
+    guard UInt32(exactly: payload.count) != nil else {
       throw KwiftDBError.io("write batch exceeds the four-byte WAL length")
     }
     var record = Data()
