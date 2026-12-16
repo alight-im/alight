@@ -37,6 +37,18 @@ struct BlockCacheBudgetTests {
     }
     #expect(budget.heldBytes > 0)
 
+    // An active reader keeps its value. The next read repopulates both
+    // caches from storage, even after repeated pressure notifications.
+    let other = KeptBlocks(budget: budget)
+    let held = try table.entries(inBlock: 0, cache: other)
+    let elapsed = ContinuousClock().measure {
+      for _ in 0..<100 { budget.discardIdleBlocks() }
+    }
+    print("Releasing idle block caches", elapsed)
+    #expect(budget.heldBytes == 0)
+    #expect(try table.entries(inBlock: 0, cache: cache!) == held)
+    #expect(budget.heldBytes > 0)
+
     // A block read once the budget is full is still kept: the table's file
     // can be gone and the block is still answered.
     let last = table.blockCount - 1

@@ -1848,6 +1848,76 @@ func testHydratedModeOnlyEditIsStillDetectedAfterACacheHit() async throws {
 }
 
 @Test
+func testEventOverflowRacingAScanStaysDirty() {
+  var dirty = DirtyPaths(limit: 2)
+  dirty.record("a", at: 1)
+  dirty.record("b", at: 2)
+  dirty.record("a", at: 3)
+  dirty.clear(through: 2)
+  #expect(dirty.paths == ["a"])
+  dirty.record("b", at: 4)
+  dirty.record("c", at: 5)
+  #expect(dirty.paths.isEmpty && dirty.overflow != nil)
+  dirty.record("during-scan", at: 6)
+  dirty.clear(through: 5)
+  #expect(dirty.overflow != nil)
+  dirty.clear(through: 6)
+  dirty.record("after-scan", at: 7)
+  #expect(dirty.overflow == nil && dirty.paths == ["after-scan"])
+}
+
+@Test
+func testIdleObservationsEvictByCoverageAndChanges() async {
+  let pool = Workspace.IdleObservations(rowLimit: 5, workspaceLimit: 3)
+  let first = UUID(), second = UUID(), third = UUID()
+  let result = Workspace.ScanObservation(
+    base: 1, changes: ["a": .deleted(path: "a")], ignored: [],
+    coverage: [""], sortedChangePaths: ["a"], sortedIgnored: [])
+  await pool.park(result, for: first)
+  await pool.park(result, for: second)
+  #expect(await pool.take(first)?.changes == result.changes)
+  #expect(await pool.take(first) == nil)
+  await pool.park(result, for: first)
+  await pool.park(result, for: third)
+  #expect(await pool.take(second) == nil)
+  var large = result
+  large.coverage = ["a", "b", "c", "d", "e"]
+  await pool.park(large, for: first)
+  #expect(await pool.take(first) == nil)
+  #expect(await pool.take(third)?.changes == result.changes)
+}
+
+@Test
+func testScopedScanLeavesFullHashCacheAndUnrelatedInvalidationsIntact() async throws {
+  let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let original = Data("before".utf8)
+  let edited = Data("after".utf8)
+  let api = StatusWorkspaceApi(files: ["scope/item": original, "other/item": original])
+  let (warm, store, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  let selected = root.appendingPathComponent("scope/item")
+  let other = root.appendingPathComponent("other/item")
+  try writeFile(original, at: selected)
+  try writeFile(original, at: other)
+  #expect(try await warm.status().changes.isEmpty)
+  let persisted = store.hashesFile(id: warm.workspaceId)
+  let stamp = try #require(try FileStat.lookup(persisted))
+  let (cold, _, _) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try writeFile(edited, at: selected)
+  #expect(try await cold.status(only: ["scope"]).changes == [
+    .modified(path: "scope/item", blob: blobId(of: edited))
+  ])
+  #expect(try FileStat.lookup(persisted)?.inode == stamp.inode)
+  #expect(try await cold.status().changes.map(\.path) == ["scope/item"])
+  try writeFile(edited, at: other)
+  let before = await api.requestedFileSnapshots()
+  #expect(try await cold.status(only: ["scope"]).changes.map(\.path) == ["scope/item"])
+  let additional = await api.requestedFileSnapshots().dropFirst(before.count)
+  #expect(!additional.contains("other") && !additional.contains("other/item"))
+  #expect(try await cold.status().changes.map(\.path) == ["other/item", "scope/item"])
+  try FileManager.default.removeItem(at: scratch)
+}
+
+@Test
 func testIdleHashTablesHandOffAndEvictColdWorkspaces() {
   let pool = IdleHashTables(rowLimit: 2, tableLimit: 2)
   let first = UUID(), second = UUID(), third = UUID()

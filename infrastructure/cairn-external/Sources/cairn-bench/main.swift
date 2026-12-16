@@ -605,7 +605,7 @@ func usage() -> Never {
     status-cold           first scan, hashes every file
     status-warm           next scan in the same process, metadata cache hot
     status-warm-restart   new Workspace over the persisted caches
-    status-path           pathspec scan of one leaf directory
+    status-path           cold leaf scan beside a persisted whole-workspace hash index
     status-fleet          --workspaces cold status scans of --files files together
     status-shared         --workspaces concurrent statuses of one cold workspace
     diff-warm             clean diff after the metadata cache is hot
@@ -1045,11 +1045,21 @@ do {
   }
   let pathspec = options.files == 0 ? "" : repositoryPath(for: min(options.files - 1, max(0, options.files / 2))).split(separator: "/").dropLast().joined(separator: "/")
   if options.cases.contains("status-path") {
-    _ = try await measure(
-    label: options.label, caseName: "status-path", files: options.files,
-    fileBytes: options.fileBytes, repeatIndex: 0, changes: { $0.changes.count }
-  ) {
-    try await restarted.status(only: [pathspec])
+    // Keep the whole-workspace index on disk and use a new actor each
+    // time. Sharing the preceding restart's hot table hides decode cost.
+    let store = LocalStore(home: home)
+    if !FileManager.default.fileExists(atPath: store.hashesFile(id: "bench").path) {
+      _ = try await workspace.status()
+    }
+    for repeatIndex in 0..<options.repeats {
+      let cold = makeWorkspace(root: root, home: home, api: api, id: "bench")
+      let status = try await measure(
+        label: options.label, caseName: "status-path", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex, changes: { $0.changes.count }
+      ) {
+        try await cold.status(only: [pathspec])
+      }
+      guard status.changes.isEmpty else { throw ClientError("scoped scan reported edits in a clean tree") }
     }
   }
   if !options.cases.isDisjoint(with: ["status-cold", "status-warm", "status-warm-restart", "status-path"]) {

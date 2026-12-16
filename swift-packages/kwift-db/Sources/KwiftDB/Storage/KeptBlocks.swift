@@ -60,6 +60,17 @@ internal final class KeptBlocks: @unchecked Sendable {
     return false
   }
 
+  /// Leave in-flight reads alone. A later pressure event can reclaim them.
+  fileprivate func discardIdleBlocks() {
+    var freed = 0
+    for state in slots where state.lock.try() {
+      freed += state.slot?.cost ?? 0
+      state.slot = nil
+      state.lock.unlock()
+    }
+    budget.release(freed)
+  }
+
   deinit {
     var held = 0
     for state in slots {
@@ -188,6 +199,16 @@ public final class BlockCacheBudget: @unchecked Sendable {
     lock.lock()
     limit = max(bytes, 0)
     lock.unlock()
+  }
+
+  /// Releases idle decoded blocks across stores sharing this budget.
+  /// Does not wait for readers, close a store, change the budget or
+  /// discard pending writes. Later reads repopulate the cache on demand.
+  public func discardIdleBlocks() {
+    lock.lock()
+    let live = caches.compactMap(\.cache)
+    lock.unlock()
+    for cache in live { cache.discardIdleBlocks() }
   }
 
   /// The bytes decoded blocks hold now.

@@ -21,6 +21,35 @@ struct WorkspaceWatchInvalidation: Sendable {
   var failed: Bool
 }
 
+/// During a build the next command can be millions of events away. Past
+/// the limit one generation invalidates all cached coverage. New events
+/// advance that generation even while a scan of the earlier one runs.
+struct DirtyPaths {
+  private let limit: Int
+  private var generations: [String: UInt64] = [:]
+  private(set) var overflow: UInt64?
+
+  init(limit: Int = 4096) {
+    self.limit = limit
+  }
+
+  var paths: Set<String> { Set(generations.keys) }
+
+  mutating func record(_ path: String, at generation: UInt64) {
+    if overflow != nil || (generations.count >= limit && generations[path] == nil) {
+      generations.removeAll()
+      overflow = generation
+    } else {
+      generations[path] = generation
+    }
+  }
+
+  mutating func clear(through generation: UInt64) {
+    generations = generations.filter { $0.value > generation }
+    if let overflow, overflow <= generation { self.overflow = nil }
+  }
+}
+
 #if os(Linux)
   import Glibc
 
@@ -54,7 +83,7 @@ struct WorkspaceWatchInvalidation: Sendable {
     private var directoriesByWatch: [Int32: String] = [:]
     private var watchesByDirectory: [String: Int32] = [:]
     private var generation: UInt64 = 0
-    private var dirty: [String: UInt64] = [:]
+    private var dirty = DirtyPaths()
     private var overflowGeneration: UInt64?
     private var fullScanGeneration: UInt64?
     private var failed = false
@@ -197,14 +226,14 @@ struct WorkspaceWatchInvalidation: Sendable {
     /// The next invalidation generation and the path it concerns.
     private func note(_ path: String) {
       generation += 1
-      dirty[path] = generation
+      dirty.record(path, at: generation)
       if path == ".gitignore" || path == ".cairnignore" {
         fullScanGeneration = generation
       }
       if path.hasSuffix("/CACHEDIR.TAG") || path == "CACHEDIR.TAG" {
         let directory = parent(path)
         generation += 1
-        dirty[directory] = generation
+        dirty.record(directory, at: generation)
       }
     }
 
@@ -321,8 +350,8 @@ struct WorkspaceWatchInvalidation: Sendable {
     private func invalidation() -> WorkspaceWatchInvalidation {
       WorkspaceWatchInvalidation(
         generation: generation,
-        paths: Set(dirty.keys),
-        overflowed: overflowGeneration != nil,
+        paths: dirty.paths,
+        overflowed: overflowGeneration != nil || dirty.overflow != nil,
         scanEverything: fullScanGeneration != nil,
         failed: failed)
     }
@@ -330,7 +359,7 @@ struct WorkspaceWatchInvalidation: Sendable {
     /// Clear only invalidations at or before `scanGeneration`. Anything
     /// newer raced the scan and must be inspected by the next one.
     func clearScanned(scanGeneration: UInt64) {
-      dirty = dirty.filter { _, eventGeneration in eventGeneration > scanGeneration }
+      dirty.clear(through: scanGeneration)
       if let generation = overflowGeneration, generation <= scanGeneration {
         overflowGeneration = nil
       }
@@ -366,6 +395,7 @@ struct WorkspaceWatchInvalidation: Sendable {
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var pending: [Event] = []
+    private var rootChanged = false
     private var marker: (path: String, ready: DispatchSemaphore)?
 
     func expect(_ path: String) -> DispatchSemaphore {
@@ -383,6 +413,16 @@ struct WorkspaceWatchInvalidation: Sendable {
         marker.ready.signal()
       }
       generation += 1
+      rootChanged = rootChanged || flags & FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged) != 0
+      // The callback queue can fill before the actor ever drains it.
+      // Preserve loss of the root separately, since that retires the watch.
+      if pending.count >= 4096 {
+        pending = [Event(
+          path: "", generation: generation, mustScanSubdirectories: false,
+          overflowed: true, rootChanged: rootChanged)]
+        lock.unlock()
+        return
+      }
       pending.append(
         Event(
           path: path,
@@ -401,6 +441,7 @@ struct WorkspaceWatchInvalidation: Sendable {
       defer { lock.unlock() }
       let events = pending
       pending = []
+      rootChanged = false
       return events
     }
   }
@@ -442,7 +483,7 @@ struct WorkspaceWatchInvalidation: Sendable {
     private let box = WorkspaceWatchEventBox()
     private let markerDirectory: String
     private var generation: UInt64 = 0
-    private var dirty: [String: UInt64] = [:]
+    private var dirty = DirtyPaths()
     private var overflowGeneration: UInt64?
     private var fullScanGeneration: UInt64?
     private var failed = false
@@ -533,13 +574,13 @@ struct WorkspaceWatchInvalidation: Sendable {
 
     private func note(_ path: String, eventGeneration: UInt64) {
       generation = max(generation, eventGeneration)
-      dirty[path] = eventGeneration
+      dirty.record(path, at: eventGeneration)
       if path == ".gitignore" || path == ".cairnignore" {
         fullScanGeneration = eventGeneration
       }
       if path.hasSuffix("/CACHEDIR.TAG") || path == "CACHEDIR.TAG" {
         let directory = path.split(separator: "/").dropLast().joined(separator: "/")
-        dirty[directory] = eventGeneration
+        dirty.record(directory, at: eventGeneration)
       }
     }
 
@@ -592,8 +633,8 @@ struct WorkspaceWatchInvalidation: Sendable {
     private func invalidation() -> WorkspaceWatchInvalidation {
       WorkspaceWatchInvalidation(
         generation: generation,
-        paths: Set(dirty.keys),
-        overflowed: overflowGeneration != nil,
+        paths: dirty.paths,
+        overflowed: overflowGeneration != nil || dirty.overflow != nil,
         scanEverything: fullScanGeneration != nil,
         failed: failed)
     }
@@ -601,7 +642,7 @@ struct WorkspaceWatchInvalidation: Sendable {
     /// Clear only invalidations at or before `scanGeneration`. Anything
     /// newer raced the scan and must be inspected by the next one.
     func clearScanned(scanGeneration: UInt64) {
-      dirty = dirty.filter { _, eventGeneration in eventGeneration > scanGeneration }
+      dirty.clear(through: scanGeneration)
       if let generation = overflowGeneration, generation <= scanGeneration {
         overflowGeneration = nil
       }

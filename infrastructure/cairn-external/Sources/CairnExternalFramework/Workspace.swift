@@ -1132,7 +1132,7 @@ public actor Workspace {
   /// coverage that answer is known to describe. Coverage is hierarchical:
   /// scanning `a` also covers `a/b`, while scanning only `a/b` says nothing
   /// about its parent or siblings.
-  private struct ScanObservation: Sendable {
+  struct ScanObservation: Sendable {
     var base: UInt64
     var changes: [String: Change]
     var ignored: Set<String>
@@ -1142,6 +1142,46 @@ public actor Workspace {
     /// of walking every cached change in a large dirty workspace.
     var sortedChangePaths: [String]
     var sortedIgnored: [String]
+
+    var weight: Int { changes.count + ignored.count + coverage.count }
+  }
+
+  /// A watched result is only a hint. Keeping one per connected workspace
+  /// multiplies the largest dirty tree by the number of background scans.
+  /// The scan gate gives one caller exclusive ownership until it publishes
+  /// a complete result. A miss always scans the requested coverage again.
+  actor IdleObservations {
+    static let shared = IdleObservations(rowLimit: 250_000, workspaceLimit: 128)
+
+    private let rowLimit: Int
+    private let workspaceLimit: Int
+    private var retainedRows = 0
+    private var values: [UUID: ScanObservation] = [:]
+    private var order: [UUID] = []
+
+    init(rowLimit: Int, workspaceLimit: Int) {
+      self.rowLimit = rowLimit
+      self.workspaceLimit = workspaceLimit
+    }
+
+    func take(_ key: UUID) -> ScanObservation? {
+      guard let result = values.removeValue(forKey: key) else { return nil }
+      retainedRows -= result.weight
+      order.removeAll { $0 == key }
+      return result
+    }
+
+    func park(_ result: ScanObservation, for key: UUID) {
+      _ = take(key)
+      guard result.weight <= rowLimit, workspaceLimit > 0 else { return }
+      while retainedRows + result.weight > rowLimit || order.count >= workspaceLimit {
+        guard let oldest = order.first else { break }
+        _ = take(oldest)
+      }
+      values[key] = result
+      order.append(key)
+      retainedRows += result.weight
+    }
   }
 
   /// The last informational main-sequence probe. Local scan correctness
@@ -1172,7 +1212,6 @@ public actor Workspace {
   /// cache merely because one build input changed.
   private static let fileHashSaveIntervalSeconds: TimeInterval = 300
 
-  private var scanObservation: ScanObservation?
   private var mainProbe: MainProbe?
   private var mainProbeInFlight = false
   private var parentProbe: ParentProbe?
@@ -1963,6 +2002,21 @@ public actor Workspace {
   func changes(_ st: WorkspaceState, only: [String] = []) async throws -> ([String: Change], [String]) {
     try await acquireScan()
     defer { releaseScan() }
+    // A cold scoped command should hash just its selected files. Reading
+    // and rewriting the entire persisted table for one path can cost more
+    // than the scan itself. Preserve a warm table if one is available.
+    let scoped = !Pathspecs(only).specs.isEmpty
+    if scoped && activeHashes == nil {
+      activeHashes = IdleHashTables.shared.take(hashTableKey)
+    }
+    let temporaryHashes = scoped && activeHashes == nil
+    if temporaryHashes { activeHashes = [:] }
+    defer {
+      if temporaryHashes {
+        activeHashes = nil
+        fileHashesChanged = false
+      }
+    }
     #if os(Linux) || os(macOS)
       var found = try await watchedChanges(st, only: only)
     #else
@@ -1971,7 +2025,7 @@ public actor Workspace {
     // The scan's work is complete here; persisting its accelerator must not
     // keep a cancelled status or diff alive after the client has gone away.
     try Task.checkCancellation()
-    saveHashes()
+    if !scoped { saveHashes() }
     // A conflict's `path~ours` / `path~theirs` are part of the conflict.
     let sides = conflictSideFiles(st.merge)
     if !sides.isEmpty {
@@ -2021,15 +2075,6 @@ public actor Workspace {
   /// Normalize pathspecs once for scan-coverage accounting.
   private nonisolated static func scanSpecs(_ raw: [String]) -> [String] {
     Array(Set(Pathspecs(raw).specs)).sorted()
-  }
-
-  /// Whether two workspace-relative paths are the same or one contains the
-  /// other. Invalidation uses this symmetric form: an event at a file under
-  /// coverage matters, and an event at a directory above coverage can replace
-  /// that whole covered subtree.
-  private nonisolated static func pathsIntersect(_ first: String, _ second: String) -> Bool {
-    first.isEmpty || second.isEmpty || first == second
-      || first.hasPrefix(second + "/") || second.hasPrefix(first + "/")
   }
 
   /// Whether every requested pathspec is inside coverage already scanned.
@@ -2152,56 +2197,38 @@ public actor Workspace {
       guard let watch = await watchForScan(st) else {
         return try await scanFilesystem(st, only: only)
       }
-      let invalidation = await watch.drain(synchronize: scanObservation?.base == st.base)
+      var observation = await IdleObservations.shared.take(hashTableKey)
+      if observation?.base != st.base { observation = nil }
+      let invalidation = await watch.drain(synchronize: observation != nil)
       if invalidation.failed {
         directoryWatchFailed = true
         directoryWatch = nil
-        scanObservation = nil
         return try await scanFilesystem(st, only: only)
       }
 
-      var observation = scanObservation?.base == st.base ? scanObservation : nil
       let requestedSpecs = Self.scanSpecs(only)
       let scanGeneration = invalidation.generation
-      var specsToScan: [String]?
-      var forceFullScan = false
-
+      let requested = Pathspecs(requestedSpecs)
+      var scanSpecs = requestedSpecs
       if invalidation.overflowed || invalidation.scanEverything {
-        specsToScan = []
-        forceFullScan = true
-      } else if observation == nil {
-        specsToScan = requestedSpecs
-        forceFullScan = requestedSpecs.isEmpty
-      } else if let current = observation {
-        let relevantDirty = invalidation.paths.filter { dirty in
-          current.coverage.contains { covered in
-            Self.pathsIntersect(dirty, covered)
-          }
+        // Loss of journal coverage invalidates all prior answers. Only
+        // rebuild the portion requested, even after an event storm.
+        observation = nil
+      } else if let current = observation,
+        Self.coverageSatisfies(requestedSpecs, coverage: current.coverage)
+      {
+        if !invalidation.paths.contains(where: requested.intersects) {
+          // Unrelated edits remain pending for a later wider scan.
+          await IdleObservations.shared.park(current, for: hashTableKey)
+          return Self.filteredObservation(current, only: requestedSpecs)
         }
-        var specs = Self.compressedDirtyPaths(Set(relevantDirty))
-        if !Self.coverageSatisfies(requestedSpecs, coverage: current.coverage) {
-          if requestedSpecs.isEmpty {
-            specs = []
-            forceFullScan = true
-          } else {
-            specs = Self.compressedDirtyPaths(Set(specs + requestedSpecs))
-          }
+        if requestedSpecs.isEmpty && !invalidation.paths.contains("") {
+          scanSpecs = Self.compressedDirtyPaths(invalidation.paths)
+        } else {
+          observation = nil
         }
-        if forceFullScan {
-          specsToScan = []
-        } else if !specs.isEmpty {
-          specsToScan = specs
-        }
-      }
-
-      guard let scanSpecs = specsToScan else {
-        if let current = observation {
-          await watch.clearScanned(scanGeneration: scanGeneration)
-          return Self.filteredObservation(current, only: only)
-        }
-        // This state is unreachable while coverage starts empty, but keeping
-        // the fallback explicit preserves correctness if coverage logic changes.
-        return try await scanFilesystem(st, only: only)
+      } else {
+        observation = nil
       }
 
       let fresh = try await scanFilesystem(st, only: scanSpecs)
@@ -2212,40 +2239,33 @@ public actor Workspace {
       if afterScan.failed {
         directoryWatchFailed = true
         directoryWatch = nil
-        scanObservation = nil
-        return fresh
+        return try await scanFilesystem(st, only: only)
       }
 
-      if forceFullScan || scanSpecs.isEmpty {
-        observation = ScanObservation(
+      let result: ScanObservation
+      if var updated = observation {
+        // Only a whole-workspace request can extend a previous full scan.
+        // Leave its root coverage intact across subsequent edits.
+        let dirty = Pathspecs(scanSpecs)
+        updated.changes = updated.changes.filter { !dirty.within($0.key) }
+        updated.changes.merge(fresh.0) { _, new in new }
+        updated.ignored = updated.ignored.filter { !dirty.within($0) }
+        updated.ignored.formUnion(fresh.1)
+        updated.sortedChangePaths = updated.changes.keys.sorted()
+        updated.sortedIgnored = updated.ignored.sorted()
+        result = updated
+      } else {
+        result = ScanObservation(
           base: st.base,
           changes: fresh.0,
           ignored: Set(fresh.1),
-          coverage: [""],
+          coverage: requestedSpecs.isEmpty ? [""] : Set(requestedSpecs),
           sortedChangePaths: fresh.0.keys.sorted(),
           sortedIgnored: fresh.1.sorted())
-      } else {
-        var updated = observation
-          ?? ScanObservation(
-            base: st.base, changes: [:], ignored: [], coverage: [],
-            sortedChangePaths: [], sortedIgnored: [])
-        for path in updated.changes.keys where within(path, only: scanSpecs) {
-          updated.changes.removeValue(forKey: path)
-        }
-        updated.changes.merge(fresh.0) { _, new in new }
-        updated.ignored = updated.ignored.filter { !within($0, only: scanSpecs) }
-        updated.ignored.formUnion(fresh.1)
-        updated.coverage.formUnion(scanSpecs)
-        updated.sortedChangePaths = updated.changes.keys.sorted()
-        updated.sortedIgnored = updated.ignored.sorted()
-        observation = updated
       }
-      scanObservation = observation
       await watch.clearScanned(scanGeneration: scanGeneration)
-      if let observation {
-        return Self.filteredObservation(observation, only: only)
-      }
-      return fresh
+      await IdleObservations.shared.park(result, for: hashTableKey)
+      return Self.filteredObservation(result, only: only)
     }
   #endif
 
