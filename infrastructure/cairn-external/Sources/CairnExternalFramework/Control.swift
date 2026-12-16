@@ -261,6 +261,12 @@ public enum Control {
     if let sibling, let binary = ping["binary"]?.string, binary == sibling.path,
       let started = ping["binaryModified"]?.double, sibling.modified > started
     {
+      // A daemon still reconnecting the workspaces mounted before finishes
+      // first: its replacement would only start the same restore over.
+      if ping["restoring"]?.boolean == true || ping["loadingRegistry"]?.boolean == true {
+        return .keepButWarn(
+          "\(binary) was updated; the running daemon is replaced once it finishes reconnecting workspaces")
+      }
       return .replace("\(binary) was updated after it started")
     }
     let configured = config.normalizedServer
@@ -373,7 +379,8 @@ public enum Control {
         case .keepButWarn(let warning):
           FileHandle.standardError.write(Data("cairn: warning: \(warning)\n".utf8))
           return info
-        case .replace:
+        case .replace(let reason):
+          noteDaemonReplacement("asked daemon process \(info.pid) to stop: \(reason)")
           try await stop(info, ping: ping)
         }
       }
@@ -538,6 +545,14 @@ public enum Control {
                 pingTimeout: pingTimeout)
               if let phase = ping["progress"]?.string { progress?(phase) }
             } catch {
+              // One missed ping from a daemon that is still beating is load,
+              // not a wedge: abandoning the operation then would only send
+              // the command off to replace a live daemon.
+              if let (beat, age) = DaemonHeartbeat.load(), beat.pid == info.pid,
+                age < heartbeatStaleAfter
+              {
+                continue
+              }
               return .wedged
             }
           }
@@ -650,7 +665,7 @@ public enum Control {
   /// against. The path is compared on every signal and wait iteration, so a
   /// process id recycled after the daemon exits is never the recovery's
   /// target.
-  private static func processIsDaemon(pid: UInt32, expectedPath: String) -> Bool {
+  static func processIsDaemon(pid: UInt32, expectedPath: String) -> Bool {
     guard let actual = executablePathOfProcess(pid) else { return false }
     return canonical(actual) == canonical(expectedPath)
   }
@@ -736,13 +751,21 @@ public enum Control {
   /// (~/.local/bin/cairn, Cairn.app/Contents/Helpers/cairn), so it is the
   /// one beside the real binary.
   static func daemonExecutable() throws -> URL {
-    let executable = URL(fileURLWithPath: try executablePath())
-    let daemon = executable.deletingLastPathComponent()
+    try daemon(besideExecutable: try executablePath())
+  }
+
+  /// The `cairnd` beside `executable`, its symlinks resolved. A daemon
+  /// reports its own resolved path, so an install whose `cairnd` is a link
+  /// to the app's must name the app's file too: compared unresolved, the
+  /// command line took the app's own daemon for another install's and
+  /// neither replaced it after an update nor recognized it as its own.
+  static func daemon(besideExecutable executable: String) throws -> URL {
+    let daemon = URL(fileURLWithPath: executable).deletingLastPathComponent()
       .appendingPathComponent("cairnd", isDirectory: false)
     guard FileManager.default.fileExists(atPath: daemon.path(percentEncoded: false)) else {
-      throw ClientError("cairnd is not next to \(executable.path(percentEncoded: false))")
+      throw ClientError("cairnd is not next to \(executable)")
     }
-    return daemon
+    return URL(fileURLWithPath: canonical(daemon.path(percentEncoded: false)), isDirectory: false)
   }
 
   /// The most `daemon.log` grows to before it is rotated: one previous log
@@ -802,15 +825,18 @@ public enum Control {
     }
     defer { close(lockDescriptor) }
     if let info = DaemonInfo.load() {
-      if await alive(info) {
+      // `daemon.lock` also stops a replacement while the old process is
+      // alive. When even ping cannot get through for long, recovery has to
+      // clear that holder itself; merely spawning another cairnd made every
+      // command pay fifteen seconds and then fail with "already running"
+      // forever. But a daemon that is only busy must never be killed: one
+      // missed ping under load used to kill it mid-restore, over and over,
+      // with agents restarting it from every command (2026-12-16).
+      if try await waitOutUnresponsiveDaemon(info) {
         return
       }
-      // `daemon.lock` also stops a replacement while the old process is
-      // alive. When even ping cannot get through, recovery has to clear that
-      // holder itself; merely spawning another cairnd made every command pay
-      // fifteen seconds and then fail with "already running" forever. The
-      // signal path re-checks the executable image so a recycled pid is not
-      // collateral damage.
+      // The signal path re-checks the executable image so a recycled pid is
+      // not collateral damage.
       if await terminateWedgedDaemon(info) {
         FileHandle.standardError.write(Data(
           "cairn: replaced unresponsive workspace daemon process \(info.pid)\n".utf8))
@@ -1267,10 +1293,23 @@ public actor Daemon {
   private let binaryModified: Double?
   private let cache: BlobCache
   private let store: LocalStore
-  private var liveByRoot: [String: Workspace] = [:]
+  /// What `ping` and the request bookkeeping read without joining this
+  /// actor; every property mirrored there updates it as it changes.
+  private nonisolated let board = ControlBoard(now: Control.nowSecs())
+  private var liveByRoot: [String: Workspace] = [:] {
+    didSet {
+      let count = liveByRoot.count
+      board.update { $0.liveWorkspaces = count }
+    }
+  }
   private var rootByID: [String: String] = [:]
   private var live: Dictionary<String, Workspace>.Values { liveByRoot.values }
-  private var loadingRoots = false
+  private var loadingRoots = false {
+    didSet {
+      let loading = loadingRoots
+      board.update { $0.loadingRegistry = loading }
+    }
+  }
   /// Owns live, disconnected and pruned registrations alike. Only a
   /// daemon start decodes the registry. Subsequent mounts read at most
   /// their own pruned record, even on a machine with many large workspaces.
@@ -1280,7 +1319,12 @@ public actor Daemon {
   /// releasing one unmounts the projection.
   private var connections: [String: any ProjectionConnection] = [:]
   /// Whether the workspaces mounted before are still being reconnected.
-  private var restoring = true
+  private var restoring = true {
+    didSet {
+      let value = restoring
+      board.update { $0.restoring = value }
+    }
+  }
   /// The roots (normalized) of the workspaces mounted before that are not
   /// reconnected yet. A command waits only for its own workspace: one slow
   /// reconnect, or a slow platform call before it, never holds commands for
@@ -1308,8 +1352,15 @@ public actor Daemon {
   /// without making its controlled delay part of a real scan.
   private let workspaceUpkeep: @Sendable (Workspace) async -> String?
   /// Set by `stop`: the daemon finishes what runs and takes nothing new.
-  private var stopping = false
-  private var syncProgress: [String: String] = [:]
+  private var stopping = false {
+    didSet {
+      let value = stopping
+      board.update { $0.stopping = value }
+    }
+  }
+  private var syncProgress: [String: String] = [:] {
+    didSet { board.replaceSyncPhases(syncProgress) }
+  }
 
   private func noteSync(_ operation: String, _ phase: String) {
     syncProgress[operation] = phase
@@ -1318,8 +1369,6 @@ public actor Daemon {
   /// so one unresolved filename collision cannot turn the retry loop into
   /// the same log spam the domain cleanup backoff exists to stop.
   private var fileProviderMigrationFailureLogs: [String: Int] = [:]
-  /// Set by the control loop: when the last request arrived (epoch seconds).
-  private var lastRequestAt = Control.nowSecs()
   /// Removes the app's File Provider domains. They are the machine's, not
   /// this home's: only a home that had a workspace in one removes them.
   private let removeFileProviderDomains: @Sendable (LocalStore) async throws -> Void
@@ -1477,15 +1526,54 @@ public actor Daemon {
     if mountDirectory == nil { _ = await loadMountDirectory() }
   }
 
-  private func saveRegistration(_ state: WorkspaceState) throws {
-    try store.saveWorkspace(state)
+  /// Records a registration and writes it on `registrationExecutor`.
+  ///
+  /// Encoding a large record (its drift and populated sets) took seconds on
+  /// the actor and held every command behind it during a restore. The write
+  /// runs off the actor; the ownership index changes first, in the same
+  /// actor turn, and every registry write and removal is submitted to the
+  /// same serial worker before this suspends, so they land in actor order.
+  private func saveRegistration(_ state: WorkspaceState) async throws {
     registrationRevision &+= 1
     mountDirectory?.record(state)
+    let store = store
+    do {
+      try await Self.registrationExecutor.runThrowing { try store.saveWorkspace(state) }
+    } catch {
+      // The index must describe the disk, not the write that failed.
+      let onDisk = await Self.registrationExecutor.run { store.loadWorkspace(id: state.id) }
+      registrationRevision &+= 1
+      if let onDisk { mountDirectory?.record(onDisk) } else { mountDirectory?.remove(id: state.id) }
+      throw error
+    }
+  }
+
+  /// Removes a workspace's record (and a legacy `.json` beside it) on
+  /// `registrationExecutor`, after every registry write submitted before it.
+  /// Throws when the Kten record existed and could not be removed.
+  private func removeRegistrationRecord(_ id: String) async throws {
+    let store = store
+    try await Self.registrationExecutor.runThrowing {
+      let legacy = store.workspacesDirectory.appendingPathComponent("\(id).json")
+      _ = unlink(legacy.path(percentEncoded: false))
+      let record = store.workspaceFile(id: id).path(percentEncoded: false)
+      if unlink(record) != 0 && errno != ENOENT {
+        throw ClientError("remove \(record): \(String(cString: strerror(errno)))")
+      }
+    }
   }
 
   private func releaseRegistration(_ id: String) {
     registrationRevision &+= 1
     mountDirectory?.remove(id: id)
+  }
+
+  /// One workspace's record, decoded on `registrationExecutor` after every
+  /// registry write submitted before it: never on the actor, which a large
+  /// record would hold for seconds.
+  private func loadRecord(_ id: String) async -> WorkspaceState? {
+    let store = store
+    return await Self.registrationExecutor.run { store.loadWorkspace(id: id) }
   }
 
   /// Reconnects every workspace mounted before.
@@ -1563,7 +1651,7 @@ public actor Daemon {
         state.root = root.path(percentEncoded: false)
         state.requestedRoot = nil
         state.files = nil
-        try saveRegistration(state)
+        try await saveRegistration(state)
         fileProviderMigrationFailureLogs.removeValue(forKey: state.id)
         FileHandle.standardError.write(Data(
           "cairnd: moved \(state.id) out of File Provider; it is at \(root.path(percentEncoded: false))\n".utf8))
@@ -1657,9 +1745,35 @@ public actor Daemon {
       "cairnd: reconnected \(rootPath) in \(String(format: "%.1f", seconds))s\n".utf8))
   }
 
+  /// How long one workspace's reconnect may take before the restore pass
+  /// moves on and retries it later. A volume or registration that never
+  /// answers must not keep the restore, and every workspace queued behind
+  /// it, waiting.
+  private var reconnectLimit: Duration = .seconds(180)
+
+  /// Tests shorten the per-workspace reconnect limit.
+  package func setReconnectLimit(_ limit: Duration) {
+    reconnectLimit = limit
+  }
+
+  /// How long `workspaces` waits for a restore in progress before it says
+  /// the daemon is still reconnecting.
+  private var workspaceListRestoreWait: Duration = .seconds(30)
+
+  /// Tests shorten the wait.
+  package func setWorkspaceListRestoreWait(_ wait: Duration) {
+    workspaceListRestoreWait = wait
+  }
+
   private func reconnectOutcome(_ state: WorkspaceState) async -> ReconnectOutcome {
+    let limit = reconnectLimit
     do {
-      try await reconnectOne(state)
+      try await withinBoundedWait(
+        limit,
+        timeout: ClientError("reconnecting \(state.root) took longer than \(limit); retrying later")
+      ) {
+        try await self.reconnectOne(state)
+      }
       return ReconnectOutcome(state: state, error: nil)
     } catch {
       return ReconnectOutcome(state: state, error: String(describing: error))
@@ -1689,7 +1803,7 @@ public actor Daemon {
 
   private func retryReconnect(_ original: WorkspaceState, failures: Int) async {
     reconnectRetries.removeValue(forKey: original.id)
-    guard let state = store.loadWorkspace(id: original.id), state.pruned == nil else {
+    guard let state = await loadRecord(original.id), state.pruned == nil else {
       pendingRoots.remove(Control.norm(original.root))
       if let requested = original.requestedRoot {
         pendingRoots.remove(Control.norm(requested))
@@ -1723,7 +1837,7 @@ public actor Daemon {
       if let requested = state.requestedRoot {
         pendingRoots.remove(Control.norm(requested))
       }
-      guard let latest = store.loadWorkspace(id: original.id), latest.pruned == nil else {
+      guard let latest = await loadRecord(original.id), latest.pruned == nil else {
         return
       }
       // The first failure was logged by the restore pass. Retry failures
@@ -1822,6 +1936,9 @@ public actor Daemon {
     }
   }
 
+  /// How long restore waits to learn whether one workspace's folder exists.
+  private static let existenceLimit: Duration = .seconds(10)
+
   private func reconnectAll(_ stored: [WorkspaceState]) async {
     // A pruned workspace has no folder until it is mounted again.
     var states = stored.filter { $0.pruned == nil }
@@ -1831,10 +1948,20 @@ public actor Daemon {
       // A mount left by a daemon that stopped answers nothing, so entering
       // the user-facing folder can hang forever. Its backing is what counts,
       // and the backing answers without touching that mount; only when it is
-      // gone does the user-facing path matter.
-      if !FileManager.default.fileExists(atPath: state.filesRootURL.path(percentEncoded: false))
-        && !FileManager.default.fileExists(atPath: state.root)
-      {
+      // gone does the user-facing path matter. Both are asked off the actor
+      // and bounded: an FSKit workspace's backing is its volume, and a
+      // volume whose extension stopped answering would otherwise hold the
+      // actor, and every command, for as long as the kernel waits. A path
+      // that does not answer is still there.
+      let backing = await pathExists(
+        state.filesRootURL.path(percentEncoded: false), within: Self.existenceLimit)
+      let gone: Bool
+      if backing == false {
+        gone = await pathExists(state.root, within: Self.existenceLimit) == false
+      } else {
+        gone = false
+      }
+      if gone {
         // Its hash cache describes files that are gone: freed now. The
         // record stays (the folder may be on a volume not mounted yet).
         let freed = store.removeDerivedState(id: state.id, includingLock: false)
@@ -1891,6 +2018,11 @@ public actor Daemon {
     // bounded wave restores a machine of dozens of workspaces in parallel
     // without turning a server or filesystem blip into an unbounded storm.
     let parallelism = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount))
+    let total = present.count
+    board.update {
+      $0.restoreTotal = total
+      $0.restoreDone = 0
+    }
     await withTaskGroup(of: ReconnectOutcome.self) { group in
       var next = 0
       var running = 0
@@ -1905,6 +2037,7 @@ public actor Daemon {
         }
         guard running > 0, let outcome = await group.next() else { break }
         running -= 1
+        board.update { $0.restoreDone += 1 }
         if let error = outcome.error {
           FileHandle.standardError.write(Data(
             "cairnd: could not reconnect \(outcome.state.root): \(error)\n".utf8))
@@ -1915,7 +2048,7 @@ public actor Daemon {
           // A connect can lose to an unmount while registration is in
           // flight. That failure is the workspace going away, not a reason
           // to keep retrying it.
-          if let latest = store.loadWorkspace(id: outcome.state.id), latest.pruned == nil {
+          if let latest = await loadRecord(outcome.state.id), latest.pruned == nil {
             scheduleReconnect(latest, failures: 1)
           }
         } else {
@@ -1947,10 +2080,18 @@ public actor Daemon {
   /// workspace meanwhile must win over every later write the connect makes.
   /// Root is deliberately not compared: a projection may answer its final
   /// user-visible root during the connect itself.
-  private func registrationIsCurrent(_ state: WorkspaceState) -> Bool {
-    guard let latest = store.loadWorkspace(id: state.id), latest.pruned == nil else {
-      return false
+  ///
+  /// Answered from the ownership index, which every registry change goes
+  /// through: decoding the whole record from disk here, twice per connect,
+  /// was most of a restore's time on the actor (2026-12-16). Only before
+  /// the index is loaded is the record read, and then off the actor.
+  private func registrationIsCurrent(_ state: WorkspaceState) async -> Bool {
+    if let mountDirectory {
+      return mountDirectory.isActive(id: state.id, repo: state.repo, prefix: state.prefix)
     }
+    let store = store
+    let latest = await Self.registrationExecutor.run { store.loadWorkspace(id: state.id) }
+    guard let latest, latest.pruned == nil else { return false }
     return latest.repo == state.repo && latest.prefix == state.prefix
   }
 
@@ -2028,11 +2169,11 @@ public actor Daemon {
         state.requestedRoot = requestedRoot.path(percentEncoded: false)
         state.root = try await platform.userVisibleRoot(root: requestedRoot, id: state.id)
           .path(percentEncoded: false)
-        guard registrationIsCurrent(state) else {
+        guard await registrationIsCurrent(state) else {
           await abandonConnect(state, platform: platform, mount: nil)
           throw ClientError("\(state.root) was unmounted while it was reconnecting")
         }
-        try saveRegistration(state)
+        try await saveRegistration(state)
       }
     }
     let mount = Workspace(
@@ -2057,12 +2198,12 @@ public actor Daemon {
       // not wait for it). Only the first may enter the machine's registry;
       // the duplicate's background work and later state writes stop here.
       await mount.retire()
-      guard registrationIsCurrent(state) else {
+      guard await registrationIsCurrent(state) else {
         throw ClientError("\(state.root) was unmounted while it was reconnecting")
       }
       return existing
     }
-    guard registrationIsCurrent(state) else {
+    guard await registrationIsCurrent(state) else {
       // An unmount can complete while registration is still in flight. The
       // state-record check and the registry append are one actor-serialized
       // step, so the workspace cannot be resurrected behind that unmount.
@@ -2100,11 +2241,34 @@ public actor Daemon {
         mount.noteUse()
         return mount
       }
-      guard loadingRoots || pendingRoots.contains(where: { here == $0 || here.hasPrefix($0 + "\\") }),
-        ContinuousClock.now < deadline
-      else { throw ClientError("\(cwd) is not inside a Cairn workspace (see `cairn workspaces`)") }
-      try await Task.sleep(nanoseconds: 100_000_000)
+      let pending = pendingRoots.contains(where: { here == $0 || here.hasPrefix($0 + "\\") })
+      if (loadingRoots || pending) && ContinuousClock.now < deadline {
+        try await Task.sleep(nanoseconds: 100_000_000)
+        continue
+      }
+      throw ClientError(notConnectedReason(cwd, here: here, pending: pending))
     }
+  }
+
+  /// Why a folder has no live workspace, in the words a command line
+  /// shows. A daemon still loading or reconnecting says so: answering "not
+  /// inside a Cairn workspace" for a registered workspace sent agents
+  /// looking for a registry that was only still loading (2026-12-16).
+  private func notConnectedReason(_ cwd: String, here: String, pending: Bool) -> String {
+    let progress = board.snapshot
+    let counts = progress.restoreTotal > 0
+      ? " (\(progress.restoreDone) of \(progress.restoreTotal) workspaces reconnected)" : ""
+    if loadingRoots {
+      return "the workspace daemon is still loading its registry; try again shortly"
+    }
+    if pending {
+      return "\(cwd) is in a workspace that is still reconnecting\(counts); try again shortly"
+    }
+    if mountDirectory?.registersPath(here) == true {
+      return "\(cwd) is in a registered workspace that is not connected; the daemon keeps "
+        + "retrying it (see daemon.log)"
+    }
+    return "\(cwd) is not inside a Cairn workspace (see `cairn workspaces`)"
   }
 
   private func containingWorkspace(_ normalized: String) -> Workspace? {
@@ -2208,12 +2372,12 @@ public actor Daemon {
       state.root = try await platform.userVisibleRoot(root: root, id: workspaceId)
         .path(percentEncoded: false)
     }
-    try saveRegistration(state)
+    try await saveRegistration(state)
     do {
       _ = try await connect(state)
     } catch {
       do {
-        try FileManager.default.removeItem(at: store.workspaceFile(id: workspaceId))
+        try await removeRegistrationRecord(workspaceId)
         releaseRegistration(workspaceId)
       } catch {
         // The state file is already as gone as it can be.
@@ -2262,19 +2426,14 @@ public actor Daemon {
     return best?.state
   }
 
-  private func forgetMissingWorkspace(_ state: WorkspaceState) {
+  private func forgetMissingWorkspace(_ state: WorkspaceState) async {
     do {
-      try FileManager.default.removeItem(at: store.workspaceFile(id: state.id))
+      try await removeRegistrationRecord(state.id)
     } catch {
-      // The record may still be a legacy `.json`, removed just below.
-    }
-    let legacy = store.workspacesDirectory.appendingPathComponent("\(state.id).json")
-    do {
-      try FileManager.default.removeItem(at: legacy)
-    } catch {
-      // Already gone, or never there.
+      noteFailure("forget \(state.root)", error)
     }
     store.removeDerivedState(id: state.id, includingLock: true)
+    removeProjectionSidecars(of: state.filesRootURL)
     WorkspaceActivity(store: store).forget(id: state.id)
     releaseRegistration(state.id)
   }
@@ -2309,14 +2468,14 @@ public actor Daemon {
         // Cancelling its sleeping retry was only safe when the forget was
         // going to win; put that retry back rather than stranding the
         // workspace until the next daemon start.
-        if let latest = store.loadWorkspace(id: state.id), latest.pruned == nil {
+        if let latest = await loadRecord(state.id), latest.pruned == nil {
           scheduleReconnect(latest, failures: 1)
         }
         throw error
       }
       let wasRetiredFileProvider = isRetiredFileProviderWorkspace(state)
       fileProviderMigrationFailureLogs.removeValue(forKey: state.id)
-      forgetMissingWorkspace(state)
+      await forgetMissingWorkspace(state)
       pendingRoots.remove(Control.norm(state.root))
       if let requestedRoot = state.requestedRoot {
         pendingRoots.remove(Control.norm(requestedRoot))
@@ -2347,18 +2506,12 @@ public actor Daemon {
     let state = await mount.state()
     reconnectRetries.removeValue(forKey: state.id)?.cancel()
     await mount.retire()
-    // Gone first, so File Provider drops the workspace's folder.
+    // Gone first, so File Provider drops the workspace's folder. A `.json`
+    // record left by the Rust daemon goes too.
     do {
-      try FileManager.default.removeItem(at: store.workspaceFile(id: state.id))
+      try await removeRegistrationRecord(state.id)
     } catch {
-      // The record may still be a legacy `.json`, removed just below.
-    }
-    // A `.json` record left by the Rust daemon goes too.
-    let legacy = store.workspacesDirectory.appendingPathComponent("\(state.id).json")
-    do {
-      try FileManager.default.removeItem(at: legacy)
-    } catch {
-      // Already gone, or never there.
+      noteFailure("remove the record of \(state.root)", error)
     }
     if !state.full {
       connections.removeValue(forKey: state.id)
@@ -2368,7 +2521,7 @@ public actor Daemon {
           files: state.filesURL)
       } catch {
         do {
-          try saveRegistration(state)
+          try await saveRegistration(state)
         } catch {
           // The state file was already removed; nothing to restore.
         }
@@ -2377,9 +2530,11 @@ public actor Daemon {
         throw error
       }
     }
-    // Its hash cache and lock go with the record: an unmounted workspace
-    // leaves nothing of Cairn's behind but the folder itself.
+    // Its hash cache and lock go with the record, and the projection's
+    // files beside its folder: an unmounted workspace leaves nothing of
+    // Cairn's behind but the folder itself.
     store.removeDerivedState(id: state.id, includingLock: true)
+    removeProjectionSidecars(of: state.filesRootURL)
     WorkspaceActivity(store: store).forget(id: state.id)
     releaseRegistration(state.id)
     removeLive(mount)
@@ -2493,22 +2648,7 @@ public actor Daemon {
     }
     switch command {
     case "ping":
-      let settings = await self.settings()
-      var answer: [String: JSONValue] = [
-        "ok": .bool(true),
-        "pid": .number(Double(ProcessInfo.processInfo.processIdentifier)),
-        "workspaces": .number(Double(live.count)),
-        "token": .string(Control.fingerprint(settings.token)),
-        "server": .string(settings.server),
-        "protocol": .number(Double(Control.`protocol`)),
-        "stopping": .bool(stopping),
-      ]
-      if let binary { answer["binary"] = .string(binary) }
-      if let operation = body["operation"]?.string, let phase = syncProgress[operation] {
-        answer["progress"] = .string(phase)
-      }
-      if let binaryModified { answer["binaryModified"] = .number(binaryModified) }
-      return .object(answer)
+      return await pingAnswer(body)
     case "stop":
       // Answer first; then let every running operation finish, start no
       // new one, and go. Exiting mid-sync would leave a workspace half
@@ -2541,6 +2681,22 @@ public actor Daemon {
     case "unmount":
       return try await unmount(body)
     case "workspaces":
+      // While the daemon still reconnects the workspaces mounted before,
+      // its list is only what came back so far. An empty or partial list
+      // then read as a lost registry (2026-12-16): wait a little for the
+      // restore, and if it is still going, say so instead of answering.
+      let deadline = ContinuousClock.now + workspaceListRestoreWait
+      while restoring && ContinuousClock.now < deadline {
+        try await Task.sleep(nanoseconds: 100_000_000)
+      }
+      if restoring {
+        let progress = board.snapshot
+        throw ClientError(
+          loadingRoots
+            ? "the workspace daemon is still loading its registry; try again shortly"
+            : "the workspace daemon is still reconnecting workspaces (\(progress.restoreDone) of "
+              + "\(progress.restoreTotal) so far); try again shortly")
+      }
       return await workspaceList()
     case "status":
       return statusObject(try await controlStatus(body))
@@ -2803,7 +2959,7 @@ public actor Daemon {
       state.files = files.path(percentEncoded: false)
       state.requestedRoot = state.root
       state.projection = .fskit
-      try saveRegistration(state)
+      try await saveRegistration(state)
       removeLive(mount)
       do {
         _ = try await connect(state)
@@ -2821,7 +2977,7 @@ public actor Daemon {
             "the Cairn file system did not mount, and the files stay in \(files.path(percentEncoded: false))",
             underlying: error)
         }
-        try saveRegistration(plain)
+        try await saveRegistration(plain)
         removeLive(mount)
         _ = try await connect(plain)
         throw ClientError("the Cairn file system did not mount; the workspace stays a plain folder", underlying: error)
@@ -2869,7 +3025,7 @@ public actor Daemon {
       state.files = nil
       state.requestedRoot = nil
       state.projection = .folder
-      try saveRegistration(state)
+      try await saveRegistration(state)
       _ = try await connect(state)
       return .object(["root": .string(state.root), "converted": .bool(true)])
     #else
@@ -2897,9 +3053,63 @@ public actor Daemon {
     value?.array?.compactMap(\.string) ?? []
   }
 
-  /// Records a served request for the idle exit.
-  private func noteRequest() {
-    lastRequestAt = Control.nowSecs()
+  /// Records a served request for the idle exit, without joining the actor.
+  private nonisolated func noteRequest() {
+    board.noteRequest(at: Control.nowSecs())
+  }
+
+  /// `ping`'s answer, from the board alone: a daemon busy restoring or
+  /// registering answers it at once, so no command line mistakes it for a
+  /// dead one.
+  nonisolated func pingAnswer(_ body: JSONValue) async -> JSONValue {
+    let settings = await self.settings()
+    let now = board.snapshot
+    var answer: [String: JSONValue] = [
+      "ok": .bool(true),
+      "pid": .number(Double(ProcessInfo.processInfo.processIdentifier)),
+      "workspaces": .number(Double(now.liveWorkspaces)),
+      "token": .string(Control.fingerprint(settings.token)),
+      "server": .string(settings.server),
+      "protocol": .number(Double(Control.`protocol`)),
+      "stopping": .bool(now.stopping),
+      "restoring": .bool(now.restoring),
+      "loadingRegistry": .bool(now.loadingRegistry),
+      "restoreDone": .number(Double(now.restoreDone)),
+      "restoreTotal": .number(Double(now.restoreTotal)),
+    ]
+    if let binary { answer["binary"] = .string(binary) }
+    if let operation = body["operation"]?.string, let phase = board.syncPhase(operation) {
+      answer["progress"] = .string(phase)
+    }
+    if let binaryModified { answer["binaryModified"] = .number(binaryModified) }
+    return .object(answer)
+  }
+
+  /// Rewrites `daemon.heartbeat` every few seconds, each time this daemon
+  /// has just answered its own `ping` over the loopback port. The heartbeat
+  /// stops when the control plane stops answering, which is the one case a
+  /// command line may replace this daemon (`Control.startDaemon`).
+  private nonisolated func keepHeartbeat(_ info: DaemonInfo) {
+    let home = store.home
+    Task.detached { [board] in
+      while true {
+        do {
+          _ = try await Control.tryCall(info, "ping", .object([:]))
+          let now = board.snapshot
+          try DaemonHeartbeat(
+            pid: info.pid, restoring: now.restoring || now.loadingRegistry,
+            restoreDone: now.restoreDone, restoreTotal: now.restoreTotal
+          ).save(home: home)
+        } catch {
+          // No heartbeat this round: that silence is the signal.
+        }
+        do {
+          try await Task.sleep(nanoseconds: 2_000_000_000)
+        } catch {
+          return
+        }
+      }
+    }
   }
 
   /// Serves the control API until the process ends.
@@ -2907,13 +3117,14 @@ public actor Daemon {
     let server = try LoopbackHTTP(port: 0)
     let secret = paddedHex(UInt64.random(in: .min ... .max), width: 16)
       + paddedHex(UInt64.random(in: .min ... .max), width: 16)
-    try DaemonInfo(
+    let info = DaemonInfo(
       port: server.port, secret: secret,
       pid: UInt32(ProcessInfo.processInfo.processIdentifier),
-      binary: binary
-    ).save()
+      binary: binary)
+    try info.save()
     FileHandle.standardError.write(Data(
-      "cairnd: listening on 127.0.0.1:\(server.port), \(live.count) workspace(s)\n".utf8))
+      "cairnd: listening on 127.0.0.1:\(server.port), \(live.count) workspace(s) connected\n".utf8))
+    keepHeartbeat(info)
     exitWhenIdle()
     keepWorkspacesCurrent()
     keepCredentialsCurrent()
@@ -2931,7 +3142,7 @@ public actor Daemon {
         do {
           guard let connection = try server.accept() else { continue }
           Task.detached {
-            await self.noteRequest()
+            self.noteRequest()
             await self.answer(connection, secret: secret)
           }
         } catch {
@@ -3010,6 +3221,10 @@ public actor Daemon {
           return
         }
         let answer = await cancellingWhenPeerDisconnects {
+          // `ping` never joins the actor: see `ControlBoard`.
+          if command == "ping" {
+            return ControlCommandAnswer(status: 200, data: await self.pingAnswer(input))
+          }
           do {
             return ControlCommandAnswer(status: 200, data: try await self.handle(command, input))
           } catch {
@@ -3474,6 +3689,7 @@ public actor Daemon {
       }
     }
     var freed = await removeTreeOffExecutor(root)
+    removeProjectionSidecars(of: state.filesRootURL)
     freed += store.removeDerivedState(id: state.id, includingLock: true)
     freed += WorkspaceActivity(store: store).forget(id: state.id)
     var record = state
@@ -3483,13 +3699,13 @@ public actor Daemon {
     record.files = nil
     record.populated = []
     record.fetched = []
-    try saveRegistration(record)
+    try await saveRegistration(record)
     removeLive(mount)
     return freed
   }
 
-  private func idleTime() -> UInt64 {
-    Control.nowSecs() > lastRequestAt ? Control.nowSecs() - lastRequestAt : 0
+  private nonisolated func idleTime() -> UInt64 {
+    board.idleSeconds(at: Control.nowSecs())
   }
 
   func liveIsEmptyForIdleExit() -> Bool {

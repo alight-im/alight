@@ -108,12 +108,18 @@ struct DaemonReconnectTests {
       delayNanoseconds = nanoseconds
     }
 
+    var heldIds: Set<String> = []
+
     func setHoldRegistration(_ hold: Bool) {
       holdRegistration = hold
     }
 
-    func waitWhileHeld() async {
-      while holdRegistration {
+    func hold(id: String, _ held: Bool) {
+      if held { heldIds.insert(id) } else { heldIds.remove(id) }
+    }
+
+    func waitWhileHeld(id: String) async {
+      while holdRegistration || heldIds.contains(id) {
         try? await Task.sleep(nanoseconds: 1_000_000)
       }
     }
@@ -175,7 +181,7 @@ struct DaemonReconnectTests {
     func register(root: URL, id: String) async throws -> URL? {
       await registrations.begin()
       do {
-        await registrations.waitWhileHeld()
+        await registrations.waitWhileHeld(id: id)
         let delay = await registrations.delayNanoseconds
         try await Task.sleep(nanoseconds: delay)
         if await registrations.failThisOne() {
@@ -320,7 +326,7 @@ struct DaemonReconnectTests {
     await registrations.setHoldRegistration(true)
     let restore = Task { await daemon.restore() }
     var registrationStarted = false
-    for _ in 0..<200 {
+    for _ in 0..<5_000 {
       if await registrations.attempts != 0 {
         registrationStarted = true
         break
@@ -443,5 +449,85 @@ struct DaemonReconnectTests {
 
     #expect(try await liveCount(daemon) == 12)
     #expect(await registrations.mostActive > 1)
+  }
+
+  /// Unmounting leaves nothing of Cairn's beside the folder: the inode
+  /// journal and port file of a workspace served from its own folder go too.
+  @Test func unmountRemovesTheProjectionFilesBesideTheFolder() async throws {
+    let (scratch, store, _, daemon) = try fixture("sidecars", workspaces: 1)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    await daemon.restore()
+    let state = try #require(store.loadWorkspaces().first)
+    let journal = siblingURL(state.filesRootURL, extension: "inodes")
+    let port = siblingURL(state.filesRootURL, extension: "port")
+    try Data().write(to: journal)
+    try Data().write(to: port)
+
+    _ = try await daemon.handle("unmount", .object(["root": .string(state.root)]))
+
+    #expect(!FileManager.default.fileExists(atPath: journal.path(percentEncoded: false)))
+    #expect(!FileManager.default.fileExists(atPath: port.path(percentEncoded: false)))
+    #expect(FileManager.default.fileExists(atPath: state.root))
+  }
+
+  /// One workspace whose registration never answers (a volume whose
+  /// extension is wedged) neither holds the restore open nor keeps the
+  /// workspaces behind it from connecting; it is retried once it answers.
+  @Test func aHungReconnectDoesNotHoldTheOthers() async throws {
+    let (scratch, _, registrations, daemon) = try fixture("hung-one", workspaces: 6)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    await registrations.hold(id: "w0", true)
+    await daemon.setReconnectLimit(.milliseconds(200))
+
+    await daemon.restore()
+
+    #expect(try await liveCount(daemon) == 5)
+    let ping = await daemon.pingAnswer(.object([:]))
+    #expect(ping["restoring"]?.boolean == false)
+    #expect(ping["restoreDone"]?.unsignedInteger == 6)
+    #expect(ping["restoreTotal"]?.unsignedInteger == 6)
+
+    await registrations.hold(id: "w0", false)
+    var live = 0
+    for _ in 0..<300 where live < 6 {
+      live = try await liveCount(daemon)
+      if live < 6 { try await Task.sleep(nanoseconds: 10_000_000) }
+    }
+    #expect(live == 6)
+  }
+
+  /// While workspaces are still reconnecting, `ping` answers at once and
+  /// says so, with how far the restore has come, instead of reporting a
+  /// daemon with no workspaces.
+  @Test func pingReportsARestoreInProgress() async throws {
+    let (scratch, _, registrations, daemon) = try fixture("ping-restoring", workspaces: 3)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    await registrations.setHoldRegistration(true)
+    await daemon.startRestore()
+
+    var restoring = false
+    var total: UInt64 = 0
+    for _ in 0..<300 where !(restoring && total == 3) {
+      let ping = try await withinBoundedWait(.seconds(2), timeout: ClientError("ping waited")) {
+        await daemon.pingAnswer(.object([:]))
+      }
+      restoring = ping["restoring"]?.boolean == true
+      total = ping["restoreTotal"]?.unsignedInteger ?? 0
+      if !(restoring && total == 3) { try await Task.sleep(nanoseconds: 10_000_000) }
+    }
+    #expect(restoring)
+    #expect(total == 3)
+    // Listing says the restore is still running rather than "no workspaces".
+    await daemon.setWorkspaceListRestoreWait(.milliseconds(100))
+    await #expect(throws: ClientError.self) { _ = try await liveCount(daemon) }
+
+    await registrations.setHoldRegistration(false)
+    var live = 0
+    for _ in 0..<300 where live < 3 {
+      live = (try? await liveCount(daemon)) ?? 0
+      if live < 3 { try await Task.sleep(nanoseconds: 10_000_000) }
+    }
+    #expect(live == 3)
+    #expect(await daemon.pingAnswer(.object([:]))["restoring"]?.boolean == false)
   }
 }

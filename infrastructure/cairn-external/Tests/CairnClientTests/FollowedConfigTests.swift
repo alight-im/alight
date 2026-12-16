@@ -623,6 +623,23 @@ struct DaemonVerdictTests {
     return .object(fields)
   }
 
+  /// An updated `cairnd` waits for a restoring daemon to finish before the
+  /// command line replaces it: the replacement would only restart the restore.
+  @Test func anUpdatedBinaryWaitsForARestoringDaemon() {
+    let restoring = Control.verdict(
+      ping: ping(["restoring": .bool(true)]), config: config, sibling: ("/apps/cairnd", 2_000))
+    guard case .keepButWarn = restoring else {
+      Issue.record("expected the restoring daemon to be kept, got \(restoring)")
+      return
+    }
+    guard case .replace = Control.verdict(
+      ping: ping(["restoring": .bool(false)]), config: config, sibling: ("/apps/cairnd", 2_000))
+    else {
+      Issue.record("expected the finished daemon to be replaced")
+      return
+    }
+  }
+
   @Test func aMatchingDaemonIsKept() {
     #expect(
       Control.verdict(ping: ping(), config: config, sibling: ("/apps/cairnd", 1_000)) == .keep)

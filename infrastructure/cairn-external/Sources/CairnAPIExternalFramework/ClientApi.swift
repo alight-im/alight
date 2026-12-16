@@ -1,3 +1,4 @@
+import BLAKE3
 import CairnCompression
 import Foundation
 
@@ -961,9 +962,42 @@ public actor ClientApi {
   }
 
   /// Rust `Api::bytes` — a raw body.
+  ///
+  /// When the answer names the blob it is (a file read redirects to
+  /// `/blobs/<id>`; the file route also sends `x-cairn-blob`), the bytes
+  /// are checked against it: an answer cut short throws instead of
+  /// returning a shorter file. A `cairn cat` into a file left partial files
+  /// behind that way (2026-12-16).
   public func bytes(_ path: String) async throws -> Data {
     let reply = try await send(idempotent: true) { root in try self.get(root, "/vcs\(path)") }
-    return try Self.check(reply).0
+    let (data, response) = try Self.check(reply)
+    try Self.verifyNamedBlob(data, response: response, what: path)
+    return data
+  }
+
+  /// The blob id an answer says its body is, if it names one.
+  static func namedBlob(_ response: HTTPURLResponse) -> String? {
+    if let header = response.value(forHTTPHeaderField: "x-cairn-blob"), !header.isEmpty {
+      return header
+    }
+    if let url = response.url, url.deletingLastPathComponent().lastPathComponent == "blobs" {
+      return url.lastPathComponent
+    }
+    return nil
+  }
+
+  /// Throws when `data` is not the blob `response` names. A name that is
+  /// not a blob id (64 lowercase hex digits) is no claim and is ignored.
+  static func verifyNamedBlob(_ data: Data, response: HTTPURLResponse, what: String) throws {
+    guard let named = namedBlob(response), named.count == 64,
+      named.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) })
+    else { return }
+    let hasher = BLAKE3()
+    hasher.update(data: data)
+    guard hexString(hasher.finalizeData()) == named else {
+      throw ClientError(
+        "the server's answer for \(what) is not its content (\(data.count) bytes; cut short?)")
+    }
   }
 
   /// Rust `Api::blob`.

@@ -1330,3 +1330,20 @@ func testReadUsesBackoffWhenRetryAfterAllowsIt(value: String) async throws {
   #expect(!view.covers("apps/x"))
   #expect(View(repo: "mono", prefix: "").scope(of: "anything") == .all)
 }
+
+/// A file read whose answer names its blob is checked against it: an answer
+/// cut short throws instead of coming back as a shorter file, so `cairn cat`
+/// writes nothing and exits non-zero.
+@Test func aFileAnswerCutShortIsAnError() async throws {
+  let whole = Data("the whole file\n".utf8)
+  let id = blobId(of: whole)
+  let transport = FakeTransport([
+    .respond(status: 200, body: whole.prefix(4), headers: ["x-cairn-blob": id]),
+    .respond(status: 200, body: Data(), headers: ["x-cairn-blob": id]),
+    .respond(status: 200, body: whole, headers: ["x-cairn-blob": id]),
+  ])
+  let api = try testApi(transport)
+  await #expect(throws: ClientError.self) { _ = try await api.bytes("/repos/repo/file?path=a.txt") }
+  await #expect(throws: ClientError.self) { _ = try await api.bytes("/repos/repo/file?path=a.txt") }
+  #expect(try await api.bytes("/repos/repo/file?path=a.txt") == whole)
+}

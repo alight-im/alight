@@ -13,7 +13,15 @@ struct MountDirectory: Sendable {
     case pruned(Revival)
   }
 
+  private struct Identity: Hashable {
+    let repo: String
+    let prefix: String
+  }
+
   private var registrations: [String: Registration] = [:]
+  /// What each active record mounts, so a connect checks that its record
+  /// still stands without decoding it again.
+  private var identities: [String: Identity] = [:]
   private var owners: [String: Set<String>] = [:]
   private var descendants: [String: Int] = [:]
   private var pruned: [Revival: Set<String>] = [:]
@@ -48,10 +56,19 @@ struct MountDirectory: Sendable {
         roots.insert(Control.norm(requested))
       }
       record(id: state.id, roots: roots)
+      identities[state.id] = Identity(repo: state.repo, prefix: state.prefix)
     }
   }
 
+  /// Whether `id` is an active (not pruned) registration of `repo` at
+  /// `prefix`.
+  func isActive(id: String, repo: String, prefix: String) -> Bool {
+    guard case .active = registrations[id] else { return false }
+    return identities[id] == Identity(repo: repo, prefix: prefix)
+  }
+
   mutating func remove(id: String) {
+    identities[id] = nil
     guard let registration = registrations.removeValue(forKey: id) else { return }
     switch registration {
     case .active(let roots):
@@ -109,6 +126,16 @@ struct MountDirectory: Sendable {
       if owners[String(path)] != nil { return true }
       guard let separator = path.lastIndex(of: "\\") else { return false }
       path = path[..<separator]
+    }
+  }
+
+  /// Whether `path` is inside (or is) the root of an active registration.
+  func registersPath(_ path: String) -> Bool {
+    var candidate = path[...]
+    while true {
+      if owners[String(candidate)] != nil { return true }
+      guard let separator = candidate.lastIndex(of: "\\") else { return false }
+      candidate = candidate[..<separator]
     }
   }
 
