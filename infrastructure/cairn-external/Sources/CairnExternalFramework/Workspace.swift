@@ -1053,6 +1053,9 @@ public actor Workspace {
   /// can re-read the state file.
   nonisolated let workspaceId: String
   private var workspaceState: WorkspaceState
+  /// Syncs of this workspace whose journal is open right now. A journal
+  /// with none is what an interrupted sync left; see `status`.
+  private var journaledSyncs = 0
   /// The state-file inode and times belonging to `workspaceState`. Workspace
   /// records are hot enough that decoding the whole Kten document for every
   /// directory fill dominated the daemon on a fleet machine, yet the file is
@@ -1918,11 +1921,36 @@ public actor Workspace {
     }
   }
 
+  /// Runs `body` with this workspace's sync journal open, exactly as a sync
+  /// holds it between its steps; tests use it to pause inside that window.
+  package func withOpenSyncJournal(_ body: @Sendable () async throws -> Void) async throws {
+    journaledSyncs += 1
+    defer { journaledSyncs -= 1 }
+    _ = try SyncJournal(state: state(), store: store)
+    defer {
+      do { try SyncJournal.recover(state: state(), store: store) }
+      catch { noteFailure("close the sync journal", error) }
+    }
+    try await body()
+  }
+
   /// `status`: where the workspace stands against its base and main. With
   /// pathspecs the scan itself is pruned, rather than scanning everything
   /// and throwing most of the answer away.
   public func status(only: [String] = []) async throws -> Status {
-    let st = state()
+    var current = state()
+    if SyncJournal.requiresRecovery(for: current, store: store) {
+      // A sync running right now keeps its journal until it commits; a
+      // status that came in between its steps answers after it rather than
+      // calling the workspace interrupted (2026-12-17). Only a journal no
+      // running sync owns is one an interrupted sync left.
+      while journaledSyncs > 0 {
+        try checkWorkspaceCancellation()
+        try await Task.sleep(nanoseconds: 50_000_000)
+      }
+      current = state()
+    }
+    let st = current
     if SyncJournal.requiresRecovery(for: st, store: store) {
       throw ClientError("workspace sync has pending file updates; run cairn sync to recover if it was interrupted")
     }
@@ -4361,6 +4389,8 @@ public actor Workspace {
       guard let path = change["path"]?.string, hydrateSet.contains(path) else { return nil }
       return change["after"]?.string
     })
+    journaledSyncs += 1
+    defer { journaledSyncs -= 1 }
     var journal = try SyncJournal(state: st, store: store)
     let result: JSONValue
     do {
@@ -4817,6 +4847,8 @@ public actor Workspace {
     let downloaded = st.full ? Set<String>() : downloadedFolders(st, among: Set(touched.map(parent)))
     var placed = Set<String>()
     var lazyDirectories: [String: Bool] = [:]
+    journaledSyncs += 1
+    defer { journaledSyncs -= 1 }
     var journal = try SyncJournal(state: st, store: store)
     defer {
       do { try SyncJournal.recover(state: state(), store: store) }
