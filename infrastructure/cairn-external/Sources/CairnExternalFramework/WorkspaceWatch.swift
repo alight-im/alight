@@ -50,6 +50,21 @@ struct DirtyPaths {
   }
 }
 
+/// Writes inside a build folder (`.build`, `DerivedData` and the other
+/// fixed names) are never status's business, matching the Linux watch that
+/// simply never installs watches there: compile output churn raises no
+/// invalidations either way.
+func workspaceBuildOutputPath(_ relative: String) -> Bool {
+  for component in relative.split(separator: "/") {
+    if [".build", ".swiftpm", "DerivedData", "node_modules", ".gradle", "__pycache__"]
+      .contains(String(component)) || component.hasPrefix(".build-")
+    {
+      return true
+    }
+  }
+  return false
+}
+
 #if os(Linux)
   import Glibc
 
@@ -397,6 +412,12 @@ struct DirtyPaths {
     private var pending: [Event] = []
     private var rootChanged = false
     private var marker: (path: String, ready: DispatchSemaphore)?
+    /// The watched root's physical path, with a trailing slash.
+    private let rootPrefix: String
+
+    init(rootPath: String) {
+      rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+    }
 
     func expect(_ path: String) -> DispatchSemaphore {
       let ready = DispatchSemaphore(value: 0)
@@ -411,6 +432,20 @@ struct DirtyPaths {
       if let marker, marker.path == path {
         self.marker = nil
         marker.ready.signal()
+      }
+      // The end of a replayed history is a marker, not a change.
+      if flags & FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone) != 0 {
+        lock.unlock()
+        return
+      }
+      // Build output is never status's business. Dropping it here, before
+      // it is queued, keeps a build's millions of writes from overflowing
+      // the queue below and forcing the next status into a full walk.
+      if path.hasPrefix(rootPrefix),
+        workspaceBuildOutputPath(String(path.dropFirst(rootPrefix.count)))
+      {
+        lock.unlock()
+        return
       }
       generation += 1
       rootChanged = rootChanged || flags & FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged) != 0
@@ -431,7 +466,7 @@ struct DirtyPaths {
           overflowed: flags
             & FSEventStreamEventFlags(
               kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
-                | kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagHistoryDone) != 0,
+                | kFSEventStreamEventFlagEventIdsWrapped) != 0,
           rootChanged: flags & FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged) != 0))
       lock.unlock()
     }
@@ -480,8 +515,16 @@ struct DirtyPaths {
     // `nonisolated` only so the deinit can tear the stream down; every other
     // access is actor-isolated. Stop/invalidate/release is thread-safe.
     nonisolated(unsafe) private var stream: FSEventStreamRef?
-    private let box = WorkspaceWatchEventBox()
+    private let box: WorkspaceWatchEventBox
     private let markerDirectory: String
+    /// The FSEvents id to replay from, or nil to start now.
+    private let since: UInt64?
+    /// Whether the replay of the history since `since` may still be
+    /// arriving: until the first fence passes, that replay is ahead of it.
+    private var replaying: Bool
+    /// The identity of the root's volume event history: a stored event id
+    /// means something only on the same history.
+    nonisolated let volumeIdentity: String?
     private var generation: UInt64 = 0
     private var dirty = DirtyPaths()
     private var overflowGeneration: UInt64?
@@ -490,10 +533,16 @@ struct DirtyPaths {
 
     /// FSEvents reports physical paths. Resolve the root once so opening a
     /// workspace through an alias cannot silently discard every event.
-    init?(rootPath: String) {
+    /// `since`: replay every change after that event id (from a scan an
+    /// earlier daemon stored), so a restarted daemon resumes the journal
+    /// instead of walking the whole tree again.
+    init?(rootPath: String, since: UInt64? = nil) {
       guard let physical = realpath(rootPath, nil) else { return nil }
       defer { free(physical) }
       self.rootPath = String(cString: physical)
+      self.since = since
+      replaying = since != nil
+      box = WorkspaceWatchEventBox(rootPath: self.rootPath)
       guard let temporary = realpath(FileManager.default.temporaryDirectory.path(percentEncoded: false), nil)
       else { return nil }
       defer { free(temporary) }
@@ -505,6 +554,14 @@ struct DirtyPaths {
         rootInfo.st_dev == temporaryInfo.st_dev,
         mkdir(markerDirectory, 0o700) == 0
       else { return nil }
+      volumeIdentity = FSEventsCopyUUIDForDevice(rootInfo.st_dev)
+        .flatMap { CFUUIDCreateString(nil, $0) as String? }
+    }
+
+    /// The newest FSEvents id on this machine: a scan that starts after it
+    /// reflects every change up to it, so it is the id to resume from.
+    nonisolated static func currentEventId() -> UInt64 {
+      UInt64(FSEventsGetCurrentEventId())
     }
 
     /// The retained box reference balancing `passRetained` at install time.
@@ -523,7 +580,8 @@ struct DirtyPaths {
       guard
         let stream = FSEventStreamCreate(
           nil, workspaceWatchCallback, &context, [rootPath, markerDirectory] as CFArray,
-          FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.01, flags)
+          since.map { FSEventStreamEventId($0) } ?? FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+          0.01, flags)
       else {
         retained.release()
         throw ClientError("watch \(rootPath): the event stream cannot be created")
@@ -557,20 +615,6 @@ struct DirtyPaths {
       _ = rmdir(markerDirectory)
     }
 
-    /// Writes inside a build folder (`.build`, `DerivedData` and the other
-    /// fixed names) are never status's business, matching the Linux watch
-    /// that simply never installs watches there: compile output churn raises
-    /// no invalidations either way.
-    private func buildOutputPath(_ relative: String) -> Bool {
-      for component in relative.split(separator: "/") {
-        if [".build", ".swiftpm", "DerivedData", "node_modules", ".gradle", "__pycache__"]
-          .contains(String(component)) || component.hasPrefix(".build-")
-        {
-          return true
-        }
-      }
-      return false
-    }
 
     private func note(_ path: String, eventGeneration: UInt64) {
       generation = max(generation, eventGeneration)
@@ -594,7 +638,13 @@ struct DirtyPaths {
       guard fd >= 0 else { return false }
       close(fd)
       defer { _ = unlink(path) }
-      guard ready.wait(timeout: .now() + .milliseconds(500)) == .success else { return false }
+      // A resumed watch first replays the history since its stored id; the
+      // fence arrives after all of it, which can take far longer than a live
+      // stream's round trip. Timing that out would retire the watch and send
+      // every later status back to a full walk.
+      let wait: DispatchTimeInterval = replaying ? .seconds(60) : .milliseconds(500)
+      guard ready.wait(timeout: .now() + wait) == .success else { return false }
+      replaying = false
       // Events in the same callback can follow the marker in the batch.
       workspaceWatchQueue.sync {}
       return true
@@ -624,7 +674,7 @@ struct DirtyPaths {
           fullScanGeneration = event.generation
           continue
         }
-        if buildOutputPath(relative) { continue }
+        if workspaceBuildOutputPath(relative) { continue }
         note(relative, eventGeneration: event.generation)
       }
       return invalidation()

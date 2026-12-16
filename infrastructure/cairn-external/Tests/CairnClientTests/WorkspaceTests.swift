@@ -1798,11 +1798,13 @@ func testUnfilledTreeReplacingBaseDirectoryScansAsModification() async throws {
   #expect(await api.blobDownloads == 0)
 }
 
-/// A placeholder xattr only proves content when it names the base blob at
-/// that same path. A copied or malformed marker must not make a different
-/// placeholder look clean: its on-disk bytes are hashed and reported instead.
+/// A placeholder holds no bytes of anyone's, whatever its marker names: one
+/// whose marker names another blob (copied from another workspace, or left
+/// by an interrupted sync) is still no change, so push never sends its NUL
+/// bytes; a marker that is no blob id at all proves nothing, and the file's
+/// bytes are what it holds.
 @Test
-func testAPlaceholderMarkerForAnotherBlobIsNotTrustedAsClean() async throws {
+func testAPlaceholderMarkerForAnotherBlobIsNoChange() async throws {
   let scratch = FileManager.default.temporaryDirectory
     .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
   defer { try? FileManager.default.removeItem(at: scratch) }
@@ -1814,7 +1816,7 @@ func testAPlaceholderMarkerForAnotherBlobIsNotTrustedAsClean() async throws {
   let zeroHash = blobId(of: Data(repeating: 0, count: contents.count))
 
   try writeSparsePlaceholder(size: contents.count, blob: blobId(of: Data("other".utf8)), at: file)
-  #expect(try await workspace.status().changes == [.modified(path: "placeholder.bin", blob: zeroHash)])
+  #expect(try await workspace.status().changes.isEmpty)
 
   try FileManager.default.removeItem(at: file)
   try writeSparsePlaceholder(size: contents.count, blob: id, at: file)

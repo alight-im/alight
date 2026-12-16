@@ -133,6 +133,38 @@ struct CopiedFilesTests {
     #expect(try read(fixture.root.appendingPathComponent("app/p.txt")) == base)
     #expect(try await changedPaths(fixture).isEmpty)
   }
+
+  /// A placeholder whose size was written out as NUL bytes, its marker
+  /// kept (a copy across file systems did that), holds nothing of anyone's:
+  /// it is no change, it becomes a placeholder again, and fetch fills it.
+  @Test func aZeroFilledPlaceholderIsNoChangeAndFillsAgain() async throws {
+    let (_, fixture) = try workspace()
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    let placeholder = fixture.root.appendingPathComponent("app/p.txt")
+    let handle = try FileHandle(forWritingTo: placeholder)
+    try handle.write(contentsOf: Data(repeating: 0, count: base.utf8.count))
+    try handle.close()
+    let written = try #require(try FileStat.lookup(placeholder))
+    #expect(written.allocatedBytes > 0)
+
+    #expect(try await changedPaths(fixture).isEmpty)
+    let after = try #require(try FileStat.lookup(placeholder))
+    #expect(isPlaceholder(placeholder, after))
+
+    _ = try await fixture.workspace.hydratePlainFolderFiles(only: ["app"])
+    #expect(try read(placeholder) == base)
+    #expect(try await changedPaths(fixture).isEmpty)
+  }
+
+  /// NUL bytes the user wrote are still the user's: without a marker they
+  /// are an ordinary new file.
+  @Test func aZeroFilledFileWithoutAMarkerIsAdded() async throws {
+    let (_, fixture) = try workspace()
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    try Data(repeating: 0, count: 64).write(to: fixture.root.appendingPathComponent("app/zeros.bin"))
+
+    #expect(try await changedPaths(fixture)["app/zeros.bin"] == "added")
+  }
 }
 
 /// A fetch that does not finish (its command killed or timed out, a

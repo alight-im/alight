@@ -490,12 +490,19 @@ func releaseBacking(root: URL, files: URL?) throws {
   } catch {
     throw posixFailure("remove", path: files)
   }
-  // `<id>.inodes` and `<id>.port` go with it. Either may never have
-  // existed — a backing shadow is not necessarily a live projection — and
-  // absence is the state this cleanup wants, not a failure worth logging.
+  removeProjectionSidecars(of: files)
+}
+
+/// Removes the files a projection keeps beside a workspace's backing:
+/// `<backing>.inodes` (its inode journal) and `<backing>.port`. Either may
+/// never have existed (a backing is not necessarily a live projection), and
+/// absence is the state this cleanup wants, not a failure worth logging.
+/// An unmount calls it for every workspace: the journal of one served from
+/// its own folder sits beside that folder, and was left behind (2026-12-16).
+func removeProjectionSidecars(of backing: URL) {
   for (file, label) in [
-    (siblingURL(files, extension: "inodes"), "remove inode journal"),
-    (siblingURL(files, extension: "port"), "remove port file"),
+    (siblingURL(backing, extension: "inodes"), "remove inode journal"),
+    (siblingURL(backing, extension: "port"), "remove port file"),
   ] {
     if posixUnlink(file.path(percentEncoded: false)) != 0 && errno != ENOENT {
       noteFailure(label, posixFailure("remove", path: file))
@@ -604,6 +611,19 @@ private func copyEntry(_ from: URL, _ to: URL) throws {
     for name in listDirectory(from) ?? [] {
       try copyEntry(from.appendingPathComponent(name), to.appendingPathComponent(name))
     }
+    if chmod(to.path(percentEncoded: false), mode_t(metadata.mode)) != 0 {
+      throw posixFailure("set mode of", path: to)
+    }
+  } else if metadata.isFile, isPlaceholder(from, metadata),
+    let blob = getXattr(from, BackingAttributes.blob).flatMap({ String(data: $0, encoding: .utf8) })
+  {
+    // A placeholder holds no bytes. Copying it as a file wrote its size in
+    // NUL bytes across file systems and then copied its marker onto them:
+    // a zero-filled file that every scan took for an edit (2026-12-14).
+    // It moves as what it is, a new sparse placeholder of the same blob.
+    try writeSparsePlaceholder(
+      to, blob: blob, size: metadata.size, executable: metadata.isExecutable)
+    try copyAttributes(from, to)
     if chmod(to.path(percentEncoded: false), mode_t(metadata.mode)) != 0 {
       throw posixFailure("set mode of", path: to)
     }

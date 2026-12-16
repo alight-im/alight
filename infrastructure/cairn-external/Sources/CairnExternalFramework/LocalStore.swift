@@ -224,7 +224,7 @@ public struct LocalStore: Sendable {
   /// touched.
   @discardableResult
   public func removeDerivedState(id workspaceId: String, includingLock: Bool) -> UInt64 {
-    var files = [hashesFile(id: workspaceId)]
+    var files = [hashesFile(id: workspaceId), scanJournalFile(id: workspaceId)]
     if includingLock { files.append(workspaceLockFile(id: workspaceId)) }
     var freed: UInt64 = 0
     for file in files {
@@ -296,6 +296,13 @@ public struct LocalStore: Sendable {
   public func saveWorkspace(_ state: WorkspaceState) throws {
     let bytes = try KtenEncoder().encode(state)
     try writePrivateFile(bytes, to: workspaceFile(id: state.id))
+  }
+
+  /// `workspaces/<id>.scan`: the last whole-workspace status scan and the
+  /// file-system event id it covers, so a restarted daemon replays the
+  /// changes since then instead of walking the whole tree again.
+  public func scanJournalFile(id workspaceId: String) -> URL {
+    workspacesDirectory.appendingPathComponent("\(workspaceId).scan")
   }
 
   /// `workspaces/<id>.hashes`: the file-hash cache the scanner reuses while

@@ -1132,6 +1132,17 @@ public actor Workspace {
   /// coverage that answer is known to describe. Coverage is hierarchical:
   /// scanning `a` also covers `a/b`, while scanning only `a/b` says nothing
   /// about its parent or siblings.
+  /// A whole-workspace scan as stored on disk (`LocalStore.scanJournalFile`)
+  /// with the FSEvents id of the moment it started. Valid only for the same
+  /// base and the same volume event history; anything else is a full walk.
+  struct ScanJournal: Codable, Sendable {
+    var base: UInt64
+    var eventId: UInt64
+    var volume: String
+    var changes: [String: Change]
+    var ignored: [String]
+  }
+
   struct ScanObservation: Sendable {
     var base: UInt64
     var changes: [String: Change]
@@ -2177,10 +2188,29 @@ public actor Workspace {
       guard !directoryWatchFailed else { return nil }
       if let directoryWatch { return directoryWatch }
       let rootPath = st.filesRootURL.path(percentEncoded: false)
-      guard let watch = WorkspaceDirectoryWatch(rootPath: rootPath) else {
-        directoryWatchFailed = true
-        return nil
-      }
+      #if os(macOS)
+        // Resume the journal a previous daemon stored: its scan plus every
+        // change since, replayed by FSEvents, is this tree now.
+        let journal = await loadScanJournal(st)
+        guard let watch = WorkspaceDirectoryWatch(rootPath: rootPath, since: journal?.eventId)
+        else {
+          directoryWatchFailed = true
+          return nil
+        }
+        if let journal, journal.volume == watch.volumeIdentity {
+          let ignored = Set(journal.ignored)
+          await IdleObservations.shared.park(
+            ScanObservation(
+              base: journal.base, changes: journal.changes, ignored: ignored, coverage: [""],
+              sortedChangePaths: journal.changes.keys.sorted(), sortedIgnored: ignored.sorted()),
+            for: hashTableKey)
+        }
+      #else
+        guard let watch = WorkspaceDirectoryWatch(rootPath: rootPath) else {
+          directoryWatchFailed = true
+          return nil
+        }
+      #endif
       do {
         try await watch.install()
       } catch {
@@ -2205,6 +2235,11 @@ public actor Workspace {
       }
       var observation = await IdleObservations.shared.take(hashTableKey)
       if observation?.base != st.base { observation = nil }
+      #if os(macOS)
+        // Every change after this id is replayed to the next daemon; the
+        // scan below starts after it, so it covers everything before.
+        let eventIdBeforeScan = WorkspaceDirectoryWatch.currentEventId()
+      #endif
       let invalidation = await watch.drain(synchronize: observation != nil)
       if invalidation.failed {
         directoryWatchFailed = true
@@ -2271,8 +2306,42 @@ public actor Workspace {
       }
       await watch.clearScanned(scanGeneration: scanGeneration)
       await IdleObservations.shared.park(result, for: hashTableKey)
+      #if os(macOS)
+        if result.coverage.contains(""), !afterScan.overflowed, let volume = watch.volumeIdentity {
+          await saveScanJournal(
+            ScanJournal(
+              base: result.base, eventId: eventIdBeforeScan, volume: volume,
+              changes: result.changes, ignored: result.sortedIgnored))
+        }
+      #endif
       return Self.filteredObservation(result, only: only)
     }
+
+    #if os(macOS)
+      /// The stored scan for this base, decoded off the actor's hot path on
+      /// the scan lane; nil when there is none or it is for another base.
+      private func loadScanJournal(_ st: WorkspaceState) async -> ScanJournal? {
+        let store = store
+        let url = store.scanJournalFile(id: st.id)
+        let journal = try? await WorkspaceScanBudget.shared.withBlockingPermit {
+          store.load(ScanJournal.self, from: url)
+        }
+        guard let journal = journal ?? nil, journal.base == st.base else { return nil }
+        return journal
+      }
+
+      private func saveScanJournal(_ journal: ScanJournal) async {
+        let store = store
+        let url = store.scanJournalFile(id: workspaceState.id)
+        do {
+          try await WorkspaceScanBudget.shared.withBlockingPermit {
+            try store.save(journal, to: url)
+          }
+        } catch {
+          noteFailure("save the status journal", error)
+        }
+      }
+    #endif
   #endif
 
   /// One file whose contents must be read: the cache did not match its
@@ -3220,7 +3289,13 @@ public actor Workspace {
               var buffer = [UInt8](repeating: 0, count: 1024 * 1024)
               for request in batch {
                 try checkWorkspaceCancellation()
-                let blob = try Self.streamedBlobId(of: request.readPath, buffer: &buffer)
+                var blob: String? = nil
+                if let read = try Self.streamedFile(of: request.readPath, buffer: &buffer) {
+                  blob = read.blob
+                  if read.allZero, let placeholder = Self.neverFilledPlaceholderBlob(request, read) {
+                    blob = placeholder
+                  }
+                }
                 computedBatch.append(ComputedFileHash(key: request.key, blob: blob))
               }
               return computedBatch
@@ -3244,9 +3319,56 @@ public actor Workspace {
   /// produced before. POSIX IO keeps tiny-file hashing metadata-bound:
   /// `FileHandle` performs extra `fstat` calls and object allocations for
   /// every file even when the whole contents fit in one read.
-  private nonisolated static func streamedBlobId(
+  /// A file as one scan read found it: its blob, whether every byte was
+  /// NUL, and the inode that was read.
+  private struct StreamedFile: Sendable {
+    var blob: String
+    var allZero: Bool
+    var inode: UInt64
+    var size: UInt64
+  }
+
+  /// The blob a file stands for when it is a placeholder that was never
+  /// filled: NUL bytes only, carrying a marker that names another blob.
+  /// Such a file holds nothing of anyone's: placeholders lost their
+  /// sparseness when a copy across file systems wrote them out as zeros and
+  /// carried the marker along (2026-12-14), and every scan then reported
+  /// them as edits with a blob that was not the bytes' (thousands of them in
+  /// one workspace). It is unchanged, standing for the base entry (or, for
+  /// a path the base lacks, the marker's blob), and it is turned back into
+  /// a sparse placeholder so it downloads when opened and the next scan
+  /// needs no read.
+  private nonisolated static func neverFilledPlaceholderBlob(
+    _ request: PendingFileHash, _ read: StreamedFile
+  ) -> String? {
+    guard read.size > 0, !request.baseIsLink,
+      let marker = getXattr(request.full, BackingAttributes.blob)
+        .flatMap({ String(data: $0, encoding: .utf8) }),
+      isBlobId(marker), marker != read.blob
+    else { return nil }
+    restoreSparsePlaceholder(request.readPath, inode: read.inode, size: read.size)
+    return request.baseBlob ?? marker
+  }
+
+  /// Gives back a zero-filled placeholder's blocks: truncated to nothing and
+  /// sized again, its marker and mode kept. Only the inode that was read is
+  /// touched, so a download renamed over it meanwhile is never emptied.
+  nonisolated static func restoreSparsePlaceholder(_ path: String, inode: UInt64, size: UInt64) {
+    let descriptor = path.withCString { open($0, O_WRONLY | O_CLOEXEC | O_NOFOLLOW) }
+    guard descriptor >= 0 else { return }
+    defer { close(descriptor) }
+    var info = stat()
+    guard fstat(descriptor, &info) == 0, UInt64(info.st_ino) == inode,
+      UInt64(info.st_size) == size
+    else { return }
+    if ftruncate(descriptor, 0) != 0 || ftruncate(descriptor, off_t(size)) != 0 {
+      noteFailure("restore the placeholder \(path)", ClientError(String(cString: strerror(errno))))
+    }
+  }
+
+  private nonisolated static func streamedFile(
     of path: String, buffer: inout [UInt8]
-  ) throws -> String? {
+  ) throws -> StreamedFile? {
     let descriptor = path.withCString { open($0, O_RDONLY | O_CLOEXEC) }
     guard descriptor >= 0 else {
       let failure = errno
@@ -3259,6 +3381,8 @@ public actor Workspace {
       }
     }
     let hasher = BLAKE3()
+    var allZero = true
+    var size: UInt64 = 0
     while true {
       // A multi-gigabyte edit is one file of the scan, so the per-file check
       // outside this loop is not enough: cancellation has to arrive inside
@@ -3276,10 +3400,16 @@ public actor Workspace {
         throw posixFailure("read", path: path)
       }
       buffer.withUnsafeBytes { bytes in
-        hasher.update(bytes: UnsafeRawBufferPointer(rebasing: bytes[..<count]))
+        let chunk = UnsafeRawBufferPointer(rebasing: bytes[..<count])
+        hasher.update(bytes: chunk)
+        if allZero { allZero = !chunk.contains(where: { $0 != 0 }) }
       }
+      size += UInt64(count)
     }
-    return hexString(hasher.finalizeData())
+    var info = stat()
+    let inode = fstat(descriptor, &info) == 0 ? UInt64(info.st_ino) : 0
+    return StreamedFile(
+      blob: hexString(hasher.finalizeData()), allZero: allZero, inode: inode, size: size)
   }
 
   /// One ignore file as the blocking filesystem half of the scan found it.

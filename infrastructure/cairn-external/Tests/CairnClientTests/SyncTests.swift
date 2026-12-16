@@ -136,6 +136,10 @@ actor HistoryApi: WorkspaceApi {
           })
       ])
     }
+    if path.contains("/trees/") {
+      // A server without listing by tree id: the workspace lists by path.
+      throw ClientError("tree not found", httpStatus: 404)
+    }
     return .null
   }
 
