@@ -29,6 +29,10 @@ import MeshScaleWireGuard
 ///   MESH_TUNNEL_NAME   linux interface name (default meshscale0)
 ///   MESH_RESOLVER      system (default) or none — whether to point the
 ///                       system resolver at magic dns
+///   MESH_ACS_AUTHORITY the ACS key authority this device enrolls and
+///                       rotates pair keys through; wins over the one the
+///                       enrollment answers (ACS machines: their region's
+///                       control plane over the private network)
 ///   MESH_LOG_LEVEL     trace, debug, info (default), notice, warning, error
 ///   MESH_LOG_URL       a log service to send entries to as well as standard
 ///                       error (ACS: https://control-plane/v1/logs/system/…)
@@ -105,7 +109,8 @@ var configuration = AgentConfiguration(
   socketPath: env["MESH_SOCKET"] ?? DaemonProtocol.defaultSocketPath,
   socketGroup: env["MESH_SOCKET_GROUP"],
   dnsName: env["MESH_DNS_NAME"],
-  publicEndpoints: parseEndpoints(env["MESH_ENDPOINTS"] ?? ""))
+  publicEndpoints: parseEndpoints(env["MESH_ENDPOINTS"] ?? ""),
+  acsAuthorityURL: env["MESH_ACS_AUTHORITY"].flatMap { $0.isEmpty ? nil : URL(string: $0) })
 configuration.fallbackUpstreams = originalResolvers()
 
 let tunnel: any TunnelDevice

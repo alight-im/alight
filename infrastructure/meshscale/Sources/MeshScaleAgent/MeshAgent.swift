@@ -790,9 +790,13 @@ public actor MeshAgent {
     do {
       let bootstrap = try String(contentsOf: bootstrapPath, encoding: .utf8)
       let authority = try String(contentsOf: authorityPath, encoding: .utf8)
-      guard let authorityURL = URL(string: authority) else {
+      guard let answered = URL(string: authority) else {
         throw MeshScaleError.malformed("acs authority url is invalid")
       }
+      // A configured authority (a fleet machine's own region's control
+      // plane, over its private network) wins over the enrollment's answer,
+      // which is the public name meant for devices outside the fleet.
+      let authorityURL = configuration.acsAuthorityURL ?? answered
       let acsEnrollment = try await ACSKeyClient(baseURL: authorityURL).enroll(bootstrap: bootstrap)
       guard try String(contentsOf: bootstrapPath, encoding: .utf8) == bootstrap else { return }
       let state = ACSDeviceState(
