@@ -21,8 +21,13 @@ public enum SyncLinkEvent: Sendable {
 /// replica: `hello`, then every subscription and every pending mutation.
 /// Server messages go to the replica and the resulting `ReplicaEvent`s come
 /// out of `events`. After every server message the link writes whatever the
-/// replica queued. `run` returns when the session ends; cancelling its task
-/// closes the connection with code 0. To reconnect, call `run` again.
+/// replica queued. `run` returns when the session ends: the stream ended, a
+/// write failed, or the QUIC connection closed under it (an idle timeout once
+/// the host stops answering, a stateless reset, a dead socket). Cancelling its
+/// task closes the connection with code 0. To reconnect, call `run` again
+/// after ``SyncBackoff``'s next wait; the new session's `hello` resends every
+/// subscription and pending mutation, so live queries pick up what changed
+/// meanwhile. The link logs each failed dial and each session's start and end.
 ///
 /// The program calls `send()` after its own `subscribe`, `unsubscribe` or
 /// `mutate` on the replica, online or not; see `send()`.
@@ -82,9 +87,11 @@ public actor SyncLink {
     authenticated = false
 
     let opened: SyncLinkSession
+    let place: Logger.Metadata = ["host": "\(host)", "port": "\(port)"]
     do {
       opened = try await SyncLinkSession.open(host: host, port: port, trust: trust, logger: logger)
     } catch {
+      logger.warning("sync connection failed", metadata: place.merging(["error": "\(error)"]) { $1 })
       eventSink.yield(.disconnected(String(describing: error)))
       return
     }
@@ -98,6 +105,7 @@ public actor SyncLink {
       // while `connect` runs cannot put another frame ahead of hello.
       opened.write(try SyncFrameCodec.buffer(try await replica.connect(credentials: credentials)))
       session = opened
+      logger.info("sync session opened", metadata: place)
       eventSink.yield(.connected)
       await send()
     } catch {
@@ -125,6 +133,11 @@ public actor SyncLink {
     await opened.close(close)
     do { try await replica.disconnect() } catch {
       logger.warning("disconnecting replica failed", metadata: ["error": "\(error)"])
+    }
+    if let reason = close.reason {
+      logger.notice("sync session ended", metadata: place.merging(["reason": "\(reason)"]) { $1 })
+    } else {
+      logger.info("sync session ended cleanly", metadata: place)
     }
     eventSink.yield(.disconnected(close.reason))
   }

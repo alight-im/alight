@@ -16,7 +16,8 @@ final class SyncLinkSession: Sendable {
   private typealias Multiplexer = QUICHandler<QUICStreamChannels>.ConnectionMultiplexer<Never>
 
   /// How long a closing session waits for CONNECTION_CLOSE to go out before
-  /// it closes the socket anyway.
+  /// it closes the socket anyway, and how long a session whose connection
+  /// closed waits for its stream to report why before closing the stream.
   private static let closeGrace: Duration = .seconds(2)
 
   private let datagram: any Channel
@@ -111,22 +112,88 @@ final class SyncLinkSession: Sendable {
     }
   }
 
-  /// Runs the stream until it ends, passing each chunk read to `receive`.
+  /// Runs the stream until the session ends, passing each chunk read to
+  /// `receive`.
   ///
-  /// `receive` returns false to stop reading. Returns how the stream ended:
-  /// clean when the host finished it or closed with code 0, a failure
-  /// otherwise.
-  func read(_ receive: @Sendable (ByteBuffer) async -> Bool) async -> SyncClose {
+  /// `receive` returns false to stop reading. The session also ends when a
+  /// write fails, and when the QUIC connection or the socket under it closes
+  /// even though the stream did not end: an idle timeout, a stateless reset
+  /// or a dead socket close the connection, and the link has to disconnect
+  /// then (spec section 8.6) rather than wait on a stream nothing will ever
+  /// end. Returns how the session ended: clean when the host finished the
+  /// stream or closed with code 0, a failure otherwise.
+  func read(_ receive: @escaping @Sendable (ByteBuffer) async -> Bool) async -> SyncClose {
+    let transport = Self.closings(of: [datagram] + (stream.channel.parent.map { [$0] } ?? []))
+    return await withTaskGroup(of: Ending.self) { group in
+      group.addTask { .stream(await self.exchange(receive)) }
+      group.addTask {
+        for await _ in transport { return .transportClosed }
+        return .watchEnded
+      }
+      var forced = false
+      for await ending in group {
+        switch ending {
+        case .stream(let close):
+          group.cancelAll()
+          // A stream that ended only because it was closed under it says
+          // nothing about why; the connection is what went away.
+          return forced && close == .clean ? .failure(Self.connectionLost) : close
+        case .transportClosed:
+          // The stream normally reports the end itself, with the peer's
+          // code. If it has not after a moment, it never will.
+          group.addTask {
+            do { try await Task.sleep(for: Self.closeGrace) } catch { return .watchEnded }
+            return .stalled
+          }
+        case .stalled:
+          logger.notice("sync connection closed under its stream; ending the session")
+          forced = true
+          stream.channel.close(promise: nil)
+        case .watchEnded:
+          continue
+        }
+      }
+      return .failure(Self.connectionLost)
+    }
+  }
+
+  /// What a session task of ``read(_:)`` reports.
+  private enum Ending: Sendable {
+    /// The stream ended, and how.
+    case stream(SyncClose)
+    /// The connection or the socket closed.
+    case transportClosed
+    /// The stream had not ended a moment after the connection closed.
+    case stalled
+    /// A watch ended without news.
+    case watchEnded
+  }
+
+  /// The failure a session reports when its connection went away without
+  /// the stream saying how.
+  static let connectionLost = "the sync connection closed"
+
+  /// Writes queued frames and passes what arrives to `receive` until the
+  /// stream ends, `receive` returns false or a write fails.
+  private func exchange(_ receive: @escaping @Sendable (ByteBuffer) async -> Bool) async -> SyncClose {
     let outgoing = outgoing
     do {
       return try await stream.executeThenClose { inbound, outbound in
-        try await withThrowingTaskGroup(of: Void.self, returning: SyncClose.self) { group in
+        try await withThrowingTaskGroup(of: SyncClose?.self, returning: SyncClose.self) { group in
+          // A failed write ends the session: its error comes out of `next()`.
           group.addTask {
             for await bytes in outgoing { try await outbound.write(bytes) }
+            return nil
+          }
+          group.addTask {
+            for try await bytes in inbound {
+              guard await receive(bytes) else { return .clean }
+            }
+            return .clean
           }
           defer { group.cancelAll() }
-          for try await bytes in inbound {
-            guard await receive(bytes) else { return .clean }
+          while let ended = try await group.next() {
+            if let ended { return ended }
           }
           return .clean
         }
@@ -134,6 +201,19 @@ final class SyncLinkSession: Sendable {
     } catch {
       return SyncClose(ending: error)
     }
+  }
+
+  /// One element when the first of `channels` closes, then the end; ending
+  /// early when the reading task is cancelled.
+  private static func closings(of channels: [any Channel]) -> AsyncStream<Void> {
+    let (closed, signal) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    for channel in channels {
+      channel.closeFuture.whenComplete { _ in
+        signal.yield()
+        signal.finish()
+      }
+    }
+    return closed
   }
 
   /// Closes the QUIC connection with `close`, then the socket.
@@ -145,12 +225,11 @@ final class SyncLinkSession: Sendable {
     outgoingSink.finish()
     if let connection = stream.channel.parent {
       stream.channel.closeConnection(close)
+      // Both waits stop when cancelled; a future's `get()` would not, and a
+      // connection whose close never completes would hold the session forever.
+      let gone = Self.closings(of: [connection])
       await withTaskGroup(of: Void.self) { group in
-        group.addTask {
-          do { try await connection.closeFuture.get() } catch {
-            self.logger.warning("waiting for sync connection close failed", metadata: ["error": "\(error)"])
-          }
-        }
+        group.addTask { for await _ in gone { return } }
         group.addTask {
           do { try await Task.sleep(for: Self.closeGrace) } catch let cancellation as CancellationError {
             self.logger.debug("sync close grace cancelled", metadata: ["error": "\(cancellation)"])
@@ -162,7 +241,9 @@ final class SyncLinkSession: Sendable {
         group.cancelAll()
       }
     }
-    do { try await datagram.close() } catch {
+    do { try await datagram.close() } catch ChannelError.alreadyClosed {
+      logger.debug("sync link socket was already closed")
+    } catch {
       logger.warning("closing sync link socket failed", metadata: ["error": "\(error)"])
     }
   }
