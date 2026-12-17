@@ -93,7 +93,7 @@ struct RewriteProducer {
     let snapshot = snapshot
     func scan() -> MergedScan {
       MergedScan(
-        arrays: memories.map { $0.entries(from: range.start, to: range.end, at: snapshot) }, tables: tables,
+        memories: memories.map { $0.cursor(from: range.start, below: range.end, at: snapshot) }, tables: tables,
         from: range.start, to: range.end, snapshot: snapshot)
     }
     guard segment.rewritten else {

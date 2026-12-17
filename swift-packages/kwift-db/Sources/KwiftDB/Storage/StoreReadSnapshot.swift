@@ -100,10 +100,10 @@ final class StoreReadSnapshot: @unchecked Sendable {
   /// The shared bounded-or-unbounded scan implementation.
   private func scan(from start: [UInt8], below end: [UInt8]?, visitingWhile visit: (KeyValue) throws -> Bool) throws {
     if let end, !KeyOrder.precedes(start, end) { return }
-    var arrays: [[Entry]] = [memory.entries(from: start, below: end, at: sequence)]
-    for held in frozen { arrays.append(held.memory.entries(from: start, below: end, at: sequence)) }
+    var memories = [memory.cursor(from: start, below: end, at: sequence)]
+    for held in frozen { memories.append(held.memory.cursor(from: start, below: end, at: sequence)) }
     let cache = scanCache
-    var merge = MergedScan(arrays: arrays, tables: tables, from: start, to: end, snapshot: sequence)
+    var merge = MergedScan(memories: memories, tables: tables, from: start, to: end, snapshot: sequence)
     while let pair = try merge.next(cache: cache) {
       guard try visit(pair) else { return }
     }

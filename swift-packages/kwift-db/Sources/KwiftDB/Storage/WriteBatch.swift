@@ -8,8 +8,10 @@ public struct WriteBatch: Sendable, Equatable {
   /// Mutations in their stable batch order.
   public private(set) var operations: [WriteOperation]
   /// Where each key's operation sits in ``operations``, so replacing or
-  /// finding one does not scan the batch.
+  /// finding one does not scan the batch. Built on first need for a batch
+  /// made from distinct operations (``init(distinct:)``).
   private var positions: [[UInt8]: Int] = [:]
+  private var indexed = true
 
   /// Creates an empty batch.
   public init() { operations = [] }
@@ -24,6 +26,14 @@ public struct WriteBatch: Sendable, Equatable {
       case .delete(let key): delete(key)
       }
     }
+  }
+
+  /// Creates a batch from operations whose keys are all different, as a
+  /// caller that already merged its writes holds them: no key is looked up
+  /// while the batch is built, so a large batch costs only its array.
+  public init(distinct operations: [WriteOperation]) {
+    self.operations = operations
+    indexed = operations.isEmpty
   }
 
   /// Whether this batch contains no mutations.
@@ -47,7 +57,14 @@ public struct WriteBatch: Sendable, Equatable {
 
   /// The batch's operation on `key`, or nil when it has none.
   public func operation(for key: [UInt8]) -> WriteOperation? {
-    positions[key].map { operations[$0] }
+    guard indexed else {
+      return operations.last { operation in
+        switch operation {
+        case .put(let candidate, _), .delete(let candidate): candidate == key
+        }
+      }
+    }
+    return positions[key].map { operations[$0] }
   }
 
   public static func == (lhs: WriteBatch, rhs: WriteBatch) -> Bool {
@@ -55,6 +72,14 @@ public struct WriteBatch: Sendable, Equatable {
   }
 
   private mutating func replace(_ operation: WriteOperation, for key: [UInt8]) {
+    if !indexed {
+      for (index, existing) in operations.enumerated() {
+        switch existing {
+        case .put(let candidate, _), .delete(let candidate): positions[candidate] = index
+        }
+      }
+      indexed = true
+    }
     if let index = positions[key] {
       operations[index] = operation
     } else {

@@ -74,10 +74,55 @@ struct MemoryTableTests {
       }
       #expect(entries.count == inRange.count)
       #expect(table.entries.count == reference.versions.count)
+      // A cursor reads the same versions one at a time, at either snapshot
+      // and with an open end.
+      for snapshot in [last / 3, last] {
+        let sequence = try DatabaseUInt("\(snapshot)")
+        let ranges: [(start: [UInt8], end: [UInt8]?)] = [(Self.key(100), Self.key(200)), (Self.key(1_900), nil)]
+        for (start, end) in ranges {
+          var cursor = table.cursor(from: start, below: end, at: sequence)
+          var read: [Entry] = []
+          while let entry = cursor.next() { read.append(entry) }
+          #expect(read == table.entries(from: start, below: end, at: sequence))
+        }
+      }
     }
 
     try check(table, reference, upTo: 3_000)
     // Each earlier copy still answers as of when it was taken.
     for copy in copies { try check(copy.table, copy.reference, upTo: copy.sequence) }
+  }
+}
+
+/// A batch made from operations already merged per key answers as one built
+/// key by key.
+@Suite("Write batch")
+struct WriteBatchDistinctTests {
+  @Test("a batch of distinct operations equals one built key by key")
+  func distinctBatchesMatch() {
+    var operations: [WriteOperation] = []
+    for index in 0..<50 {
+      let key: [UInt8] = [UInt8(index)]
+      if index % 3 == 0 {
+        operations.append(.delete(key: key))
+      } else {
+        operations.append(.put(key: key, value: [UInt8(index), 1]))
+      }
+    }
+    var built = WriteBatch()
+    for operation in operations {
+      switch operation {
+      case .put(let key, let value): built.put(value, for: key)
+      case .delete(let key): built.delete(key)
+      }
+    }
+    var distinct = WriteBatch(distinct: operations)
+    #expect(distinct == built)
+    #expect(distinct.operation(for: [4]) == .put(key: [4], value: [4, 1]))
+    // Adding to it afterwards still replaces by key.
+    distinct.put([9], for: [4])
+    built.put([9], for: [4])
+    #expect(distinct == built)
+    #expect(distinct.operations.count == 50)
   }
 }

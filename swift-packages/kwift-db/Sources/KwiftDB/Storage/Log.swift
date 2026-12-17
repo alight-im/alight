@@ -26,6 +26,8 @@ internal final class LogWriter {
   private var end: UInt64
   /// A failed write or sync can leave an unacknowledged suffix on disk.
   private var requiresTailRepair = false
+  /// Whether records were appended since the last sync.
+  private(set) var hasUnsynchronizedRecords = false
 
   init(file: any LogWritableFile, end: UInt64) {
     self.file = file
@@ -44,11 +46,16 @@ internal final class LogWriter {
     return LogWriter(file: file, end: validByteCount)
   }
 
-  /// Synchronizes the log file as it stands (a new, empty log's creation).
-  func synchronize() throws { try file.synchronize() }
+  /// Synchronizes the log file as it stands.
+  func synchronize() throws {
+    try file.synchronize()
+    hasUnsynchronizedRecords = false
+  }
 
-  /// Appends a checksummed record and waits for the file sync to finish.
-  func append(_ batch: SequencedBatch) throws {
+  /// Appends a checksummed record and, unless `synchronize` is false,
+  /// waits for the file sync to finish. An unsynchronized record is durable
+  /// only after a later sync of this log.
+  func append(_ batch: SequencedBatch, synchronize: Bool = true) throws {
     let payload = batch.encodePayload()
     guard UInt32(exactly: payload.count) != nil else {
       throw KwiftDBError.io("write batch exceeds the four-byte WAL length")
@@ -69,7 +76,12 @@ internal final class LogWriter {
     requiresTailRepair = true
     let offset = try file.append(record)
     guard offset == end else { throw KwiftDBError.io("write-ahead log end changed unexpectedly") }
-    try file.synchronize()
+    if synchronize {
+      try file.synchronize()
+      hasUnsynchronizedRecords = false
+    } else {
+      hasUnsynchronizedRecords = true
+    }
     end += UInt64(record.count)
     requiresTailRepair = false
   }

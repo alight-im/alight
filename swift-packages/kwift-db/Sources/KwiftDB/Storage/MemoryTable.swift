@@ -51,7 +51,10 @@ internal struct MemoryTable: Sendable {
         (position, Entry(key: key, sequence: batch.sequence, version: .delete))
       }
     }
-    guard incoming.count > Self.runLimit else {
+    // Entry by entry, each insert moves at most one run's tail; a batch
+    // large against the table (a bulk rewrite's) is merged in one pass
+    // instead, which rebuilds every run.
+    guard incoming.count > max(Self.runLimit, count / 8) else {
       // Inserting in batch order puts a later operation on the same key
       // first, as its own sequence rule requires: equal sequences go before
       // the ones already there.
@@ -166,6 +169,44 @@ internal struct MemoryTable: Sendable {
       index = 0
     }
     return result
+  }
+
+  /// A cursor over the entries in `[start, end)` visible at `snapshot`,
+  /// read one at a time: a bounded page of a long range reads only the
+  /// entries it returns, where ``entries(from:below:at:)`` copies the whole
+  /// range first. The cursor holds its own copy of the table (the runs are
+  /// shared until the table next changes), so later writes do not move it.
+  func cursor(from start: [UInt8], below end: [UInt8]?, at snapshot: DatabaseUInt) -> Cursor {
+    let (run, index) = lowerBound(for: start)
+    return Cursor(table: self, run: run, index: index, end: end, snapshot: snapshot)
+  }
+
+  /// See ``cursor(from:below:at:)``.
+  struct Cursor: Sendable {
+    fileprivate let table: MemoryTable
+    fileprivate var run: Int
+    fileprivate var index: Int
+    fileprivate let end: [UInt8]?
+    fileprivate let snapshot: DatabaseUInt
+
+    /// The next visible entry in range, or nil past its end.
+    mutating func next() -> Entry? {
+      while run < table.runs.count {
+        let entries = table.runs[run]
+        while index < entries.count {
+          let entry = entries[index]
+          if let end, !KeyOrder.precedes(entry.key, end) {
+            run = table.runs.count
+            return nil
+          }
+          index += 1
+          if entry.sequence <= snapshot { return entry }
+        }
+        run += 1
+        index = 0
+      }
+      return nil
+    }
   }
 
   /// Resets the table after its entries have been durably written as a table.

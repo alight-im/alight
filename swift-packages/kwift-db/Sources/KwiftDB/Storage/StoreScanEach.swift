@@ -46,10 +46,10 @@ extension Store {
     if let end, !start.lexicographicallyPrecedes(end) { return }
     let snapshot = manifest.lastSequence
 
-    var arrays: [[Entry]] = [memory.entries(from: start, below: end, at: snapshot)]
-    for held in frozen { arrays.append(held.memory.entries(from: start, below: end, at: snapshot)) }
+    var memories = [memory.cursor(from: start, below: end, at: snapshot)]
+    for held in frozen { memories.append(held.memory.cursor(from: start, below: end, at: snapshot)) }
     var merge = MergedScan(
-      arrays: arrays, tables: tables, from: start, to: end, snapshot: snapshot)
+      memories: memories, tables: tables, from: start, to: end, snapshot: snapshot)
     while let pair = try merge.next(cache: scanCache) {
       guard try visit(pair) else { return }
     }

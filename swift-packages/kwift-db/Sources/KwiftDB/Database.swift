@@ -150,6 +150,17 @@ public actor Database: DatabaseSession {
     try await store.write(batch)
   }
 
+  /// Commits `batch`, syncing the log only when `synchronize` is true
+  /// (``Store/write(_:synchronize:)``).
+  public func writeBatch(_ batch: WriteBatch, synchronize: Bool) async throws {
+    try await store.write(batch, synchronize: synchronize)
+  }
+
+  /// Makes every write so far durable (``Store/synchronize()``).
+  public func synchronize() async throws {
+    try await store.synchronize()
+  }
+
   /// Returns the sequence number of the latest committed storage batch.
   public func version() async throws -> Number { try await store.version() }
 

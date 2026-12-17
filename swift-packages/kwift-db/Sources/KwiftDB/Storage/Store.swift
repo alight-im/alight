@@ -349,6 +349,15 @@ public actor Store {
   /// - Throws: `KwiftDBError.io` if the batch cannot be committed. Upkeep
   ///   failures after the log is synchronized are reported separately.
   public func write(_ batch: WriteBatch) async throws {
+    try await write(batch, synchronize: true)
+  }
+
+  /// Commits `batch`; with `synchronize` false its log record is not synced
+  /// before it becomes visible, and is durable only after a later
+  /// ``synchronize()`` (or synced write) of this store. A partitioned
+  /// database with a shared log writes its partitions this way: the shared
+  /// log already holds the batch durably (KiraDB specification, 5.8).
+  public func write(_ batch: WriteBatch, synchronize: Bool) async throws {
     try ensureOpen()
     try ensureNotRewriting()
     guard !batch.isEmpty else { return }
@@ -363,7 +372,7 @@ public actor Store {
       sequence: manifest.lastSequence.incremented(),
       operations: batch.operations
     )
-    try log.append(sequenced)
+    try log.append(sequenced, synchronize: synchronize)
     memory.insert(sequenced)
     manifest.lastSequence = sequenced.sequence
     if memory.bytes > writeTuning.memoryTableBytes {
@@ -395,7 +404,16 @@ public actor Store {
 
   /// Moves the memory table to the frozen list and starts a new log for the
   /// writes after it.
+  /// Makes every record written so far durable: syncs the active log when
+  /// unsynchronized writes went to it.
+  public func synchronize() throws {
+    try ensureOpen()
+    if log.hasUnsynchronizedRecords { try log.synchronize() }
+  }
+
   func freeze() throws {
+    // A log is closed only once everything written to it is durable.
+    if log.hasUnsynchronizedRecords { try log.synchronize() }
     let (number, newLog) = try takeRotationLog()
     let previousLog = log
     frozen.append(FrozenMemory(memory: memory, logs: memoryLogs))
@@ -483,8 +501,10 @@ public actor Store {
       do { try table.close() }
       catch { if firstError == nil { firstError = error } }
     }
-    do { try log.close() }
-    catch { if firstError == nil { firstError = error } }
+    do {
+      if log.hasUnsynchronizedRecords { try log.synchronize() }
+      try log.close()
+    } catch { if firstError == nil { firstError = error } }
     do { try directoryLock.close() }
     catch { if firstError == nil { firstError = error } }
     if let firstError { throw firstError }

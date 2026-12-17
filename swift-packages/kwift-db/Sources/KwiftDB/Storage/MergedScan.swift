@@ -1,8 +1,9 @@
 /// The visible key-value pairs of a key range, one at a time, in key order:
 /// the merge every streaming read of the store performs.
 ///
-/// Its sources are sorted entry arrays (memory tables) and chains of sorted
-/// tables (``TableChainCursor``), each yielding entries by key ascending and
+/// Its sources are memory-table cursors (``MemoryTable/Cursor``), read
+/// lazily so a bounded page of a long range never copies the range, and
+/// chains of sorted tables (``TableChainCursor``), each yielding entries by key ascending and
 /// sequence descending. A binary heap of the sources' current entries emits
 /// every version of one key newest first, and the visibility walk keeps the
 /// first version at or before the snapshot. Memory holds one decoded block
@@ -16,24 +17,22 @@ struct MergedScan {
   private let start: [UInt8]
   private let end: [UInt8]?
   private let snapshot: DatabaseUInt
-  private let arrays: [[Entry]]
-  private var arrayPositions: [Int]
+  private var memories: [MemoryTable.Cursor]
   private var cursors: [TableChainCursor]
   private var heads: [Head] = []
   private var lastKey: [UInt8]?
   private var pending = false
   private var started = false
 
-  /// A scan of `[start, end)` over `arrays` (each sorted, versions already
-  /// limited to the snapshot) and `tables`, as of `snapshot`. A nil end scans
-  /// the unbounded byte keyspace rather than treating any byte string as its
-  /// highest key.
-  init(arrays: [[Entry]], tables: [SortedTable], from start: [UInt8], to end: [UInt8]?, snapshot: DatabaseUInt) {
+  /// A scan of `[start, end)` over `memories` (each positioned at `start`,
+  /// versions limited to the snapshot) and `tables`, as of `snapshot`. A
+  /// nil end scans the unbounded byte keyspace rather than treating any
+  /// byte string as its highest key.
+  init(memories: [MemoryTable.Cursor], tables: [SortedTable], from start: [UInt8], to end: [UInt8]?, snapshot: DatabaseUInt) {
     self.start = start
     self.end = end
     self.snapshot = snapshot
-    self.arrays = arrays
-    arrayPositions = Array(repeating: 0, count: arrays.count)
+    self.memories = memories
     cursors = TableChainCursor.chains(of: tables.filter { $0.record.overlaps(start, below: end) })
       .map { TableChainCursor($0, from: start) }
   }
@@ -45,7 +44,7 @@ struct MergedScan {
     if let end, KeyOrder.compare(start, end) >= 0 { return nil }
     if !started {
       started = true
-      for source in 0..<(arrays.count + cursors.count) {
+      for source in 0..<(memories.count + cursors.count) {
         if let entry = try advance(source, cache: cache) {
           heads.append(Head(entry: entry, source: source))
           siftUp(heads.count - 1)
@@ -83,15 +82,10 @@ struct MergedScan {
   }
 
   /// The source's next entry in range order, or nil at its end. Sources are
-  /// the arrays first, then the cursors.
+  /// the memory tables first, then the table chains.
   private mutating func advance(_ source: Int, cache: KeptBlocks) throws -> Entry? {
-    if source < arrays.count {
-      let position = arrayPositions[source]
-      guard position < arrays[source].count else { return nil }
-      arrayPositions[source] = position + 1
-      return arrays[source][position]
-    }
-    let index = source - arrays.count
+    if source < memories.count { return memories[source].next() }
+    let index = source - memories.count
     while true {
       guard let entry = try cursors[index].current(cache: cache) else { return nil }
       cursors[index].advance()
