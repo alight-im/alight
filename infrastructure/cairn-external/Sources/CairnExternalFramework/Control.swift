@@ -1318,10 +1318,17 @@ public actor Daemon {
   /// Open FUSE sessions by workspace id. They must outlive `connect`:
   /// releasing one unmounts the projection.
   private var connections: [String: any ProjectionConnection] = [:]
-  /// Whether the workspaces mounted before are still being reconnected.
-  private var restoring = true {
+  /// Whether the workspaces mounted before are not reconnected yet: true
+  /// until the first reconnect pass ends, so an idle exit never mistakes a
+  /// daemon that has not restored for one with nothing to serve.
+  private var restoring = true
+  /// Whether a restore is running right now, from `startRestore` (or
+  /// `restore`) until its reconnect pass ends. `ping`, the heartbeat and
+  /// `workspaces` report this one: a daemon driven without a restore (as
+  /// tests do) is not reconnecting anything.
+  private var restoreInProgress = false {
     didSet {
-      let value = restoring
+      let value = restoreInProgress
       board.update { $0.restoring = value }
     }
   }
@@ -1498,6 +1505,7 @@ public actor Daemon {
   /// Commands arriving while records decode wait for a definitive lookup.
   package func startRestore() {
     loadingRoots = true
+    restoreInProgress = true
     Task { await self.restore() }
   }
 
@@ -1579,6 +1587,7 @@ public actor Daemon {
   /// Reconnects every workspace mounted before.
   public func restore() async {
     restoring = true
+    restoreInProgress = true
     loadingRoots = true
     // Workspace records at fleet scale hold large populated and fetched sets;
     // decoding them on the daemon actor would starve even `ping` for the whole
@@ -1605,6 +1614,7 @@ public actor Daemon {
     // wait only while an attempt is actually in flight; one permanent
     // failure holds neither the restore phase nor a later command open.
     restoring = false
+    restoreInProgress = false
   }
 
   /// File Provider is off: a workspace still rooted inside a Cairn domain
@@ -2686,10 +2696,10 @@ public actor Daemon {
       // then read as a lost registry (2026-12-16): wait a little for the
       // restore, and if it is still going, say so instead of answering.
       let deadline = ContinuousClock.now + workspaceListRestoreWait
-      while restoring && ContinuousClock.now < deadline {
+      while restoreInProgress && ContinuousClock.now < deadline {
         try await Task.sleep(nanoseconds: 100_000_000)
       }
-      if restoring {
+      if restoreInProgress {
         let progress = board.snapshot
         throw ClientError(
           loadingRoots

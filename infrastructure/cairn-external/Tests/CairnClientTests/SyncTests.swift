@@ -515,6 +515,27 @@ struct DriftTests {
     #expect(try read(fixture.root.appendingPathComponent("a.txt")) == "ours\n")
   }
 
+  /// The conflict check carried between upkeeps stays out of the workspace
+  /// record, which every daemon start decodes, and still carries: a second
+  /// upkeep reaches the same answer from it.
+  @Test func theCarriedConflictCheckStaysOutOfTheRecord() async throws {
+    let api = HistoryApi([1: ["a.txt": text("1\n")], 2: ["a.txt": text("main\n")]])
+    let fixture = try makeWorkspace(api, base: 1, filled: ["a.txt": text("ours\n")])
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    let store = LocalStore(home: fixture.scratch.appendingPathComponent("home", isDirectory: true))
+    _ = await fixture.workspace.keepCurrent()
+    let id = await fixture.workspace.state().id
+
+    let record = try #require(store.loadWorkspace(id: id))
+    #expect(record.drift?.wouldConflict == ["a.txt"])
+    #expect(record.drift?.check == nil)
+    let carried = try #require(store.load(DriftCheck.self, from: store.driftCheckFile(id: id)))
+    #expect(carried.conflicting == ["a.txt"])
+
+    _ = await fixture.workspace.keepCurrent()
+    #expect(await fixture.workspace.state().drift?.wouldConflict == ["a.txt"])
+  }
+
   @Test func testOldUnlandedChangesAndFarBehindWarn() {
     var state = WorkspaceState(id: "w", repo: "r", root: "/r", base: 10)
     state.drift = Drift(changesSince: Date(timeIntervalSinceNow: -3 * 24 * 3600))

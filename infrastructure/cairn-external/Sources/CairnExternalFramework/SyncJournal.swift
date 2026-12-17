@@ -94,8 +94,15 @@ struct SyncJournal: Sendable {
           case .file, .absent:
             if let current = try FileStat.lookup(full) {
               if current.isDirectory {
-                guard rmdir(full.path(percentEncoded: false)) == 0 else {
-                  throw posixFailure("remove sync-created directory", path: full)
+                // A folder the sync created may have been filled since, by
+                // the projection or a later sync: placeholders hold nothing
+                // of anyone's and go with it. Only real files stop the
+                // rollback (a folder filled with placeholders after an
+                // interrupted sync left a workspace unrecoverable,
+                // 2026-12-14).
+                guard try Self.removeTreeOfPlaceholders(full) else {
+                  throw ClientError(
+                    "cannot roll back the folder \(record.path) the interrupted sync created: it now holds files that are not placeholders")
                 }
               } else {
                 try manager.removeItem(at: full)
@@ -121,6 +128,31 @@ struct SyncJournal: Sendable {
       }
     }
     try manager.removeItem(at: directory)
+  }
+
+  /// Removes `directory` if everything in it is a placeholder or a folder
+  /// of them, and answers whether it is gone. Real files and whatever holds
+  /// them stay.
+  static func removeTreeOfPlaceholders(_ directory: URL) throws -> Bool {
+    var empty = true
+    for name in listDirectory(directory) ?? [] {
+      let child = directory.appendingPathComponent(name)
+      guard let metadata = try FileStat.lookup(child) else { continue }
+      if metadata.isDirectory {
+        if try !removeTreeOfPlaceholders(child) { empty = false }
+      } else if metadata.isFile && isPlaceholder(child, metadata) {
+        if unlink(child.path(percentEncoded: false)) != 0 && errno != ENOENT {
+          throw posixFailure("remove placeholder", path: child)
+        }
+      } else {
+        empty = false
+      }
+    }
+    guard empty else { return false }
+    if rmdir(directory.path(percentEncoded: false)) != 0 && errno != ENOENT {
+      throw posixFailure("remove sync-created directory", path: directory)
+    }
+    return true
   }
 
   /// Records a regular file, symbolic link, or absent path immediately

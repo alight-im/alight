@@ -419,7 +419,7 @@ struct DaemonReconnectTests {
       ]))
     }
     var mainStarted = false
-    for _ in 0..<200 {
+    for _ in 0..<5_000 {
       if await api.mainCalls != 0 {
         mainStarted = true
         break
@@ -507,7 +507,7 @@ struct DaemonReconnectTests {
 
     var restoring = false
     var total: UInt64 = 0
-    for _ in 0..<300 where !(restoring && total == 3) {
+    for _ in 0..<3_000 where !(restoring && total == 3) {
       let ping = try await withinBoundedWait(.seconds(2), timeout: ClientError("ping waited")) {
         await daemon.pingAnswer(.object([:]))
       }

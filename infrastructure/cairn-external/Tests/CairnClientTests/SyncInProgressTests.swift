@@ -30,6 +30,38 @@ struct SyncInProgressTests {
     #expect(try await status.value.changes.isEmpty)
   }
 
+  /// Rolling back a folder the interrupted sync created removes the
+  /// placeholders filled into it since; real files stop the rollback and
+  /// stay where they are.
+  @Test func rollbackRemovesPlaceholdersButNeverRealFiles() async throws {
+    let api = HistoryApi([1: ["a.txt": text("a\n")]])
+    let fixture = try makeWorkspace(api, base: 1, filled: ["a.txt": text("a\n")])
+    defer { try? FileManager.default.removeItem(at: fixture.scratch) }
+    let state = await fixture.workspace.state()
+    let store = LocalStore(home: fixture.scratch.appendingPathComponent("home", isDirectory: true))
+    let created = fixture.root.appendingPathComponent("new", isDirectory: true)
+
+    var journal = try SyncJournal(state: state, store: store)
+    try journal.createDirectory("new")
+    let nested = created.appendingPathComponent("deeper", isDirectory: true)
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    for (folder, name) in [(created, "one.swift"), (nested, "two.swift")] {
+      try writeSparsePlaceholder(
+        folder.appendingPathComponent(name), blob: blobId(of: Data(name.utf8)), size: 100,
+        executable: false)
+    }
+    try SyncJournal.recover(state: state, store: store)
+    #expect(!FileManager.default.fileExists(atPath: created.path(percentEncoded: false)))
+    #expect(!SyncJournal.requiresRecovery(for: state, store: store))
+
+    var second = try SyncJournal(state: state, store: store)
+    try second.createDirectory("new")
+    let work = created.appendingPathComponent("mine.txt")
+    try Data("work\n".utf8).write(to: work)
+    #expect(throws: ClientError.self) { try SyncJournal.recover(state: state, store: store) }
+    #expect(try Data(contentsOf: work) == Data("work\n".utf8))
+  }
+
   @Test func aJournalNoSyncHoldsIsReported() async throws {
     let api = HistoryApi([1: ["a.txt": text("a\n")]])
     let fixture = try makeWorkspace(api, base: 1, filled: ["a.txt": text("a\n")])

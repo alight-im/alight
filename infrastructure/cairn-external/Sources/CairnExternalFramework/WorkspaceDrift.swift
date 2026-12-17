@@ -28,8 +28,17 @@ public struct Drift: Codable, Sendable, Equatable {
   public var wouldConflict: [String]
   /// When the daemon last synced the workspace by itself.
   public var lastBackgroundSync: Date?
-  /// The last conflict check, carried into the next (``DriftCheck``).
+  /// The last conflict check, carried into the next (``DriftCheck``). Never
+  /// part of the workspace record: it holds every changed path and main's
+  /// side of each, which made records of tens of megabytes that every daemon
+  /// start decoded before reconnecting anything (196 MB for 73 workspaces on
+  /// 2026-12-17). It lives in `LocalStore.driftCheckFile`, read only by the
+  /// check itself.
   public var check: DriftCheck?
+
+  private enum CodingKeys: String, CodingKey {
+    case changesSince, checkedMain, wouldConflict, lastBackgroundSync
+  }
 
   public init(
     changesSince: Date? = nil, checkedMain: UInt64? = nil, wouldConflict: [String] = [],
@@ -111,8 +120,11 @@ extension Workspace {
     }
     let conflicting: [String]
     do {
-      (conflicting, drift.check) = try await pathsThatWouldConflict(
-        st, to: main, local: local, previous: drift.check)
+      let previous = await loadDriftCheck(st)
+      let check: DriftCheck?
+      (conflicting, check) = try await pathsThatWouldConflict(
+        st, to: main, local: local, previous: previous)
+      await saveDriftCheck(check, for: st)
     } catch {
       noteFailure("preview a sync of \(st.root)", error)
       await saveDrift(drift)
@@ -131,13 +143,41 @@ extension Workspace {
       var after = state().drift ?? drift
       after.lastBackgroundSync = Date()
       after.wouldConflict = []
-      after.check = nil
+      await saveDriftCheck(nil, for: st)
       await saveDrift(after)
       return "synced \(st.root) from \(st.base) to \(main) in the background"
         + (left.isEmpty ? "" : "; it left conflicts in \(left.joined(separator: ", "))")
     } catch {
       noteFailure("sync \(st.root) in the background", error)
       return nil
+    }
+  }
+
+  /// The conflict check carried from the last upkeep, read on a scan lane.
+  private func loadDriftCheck(_ st: WorkspaceState) async -> DriftCheck? {
+    let store = store
+    let url = store.driftCheckFile(id: st.id)
+    let check = try? await WorkspaceScanBudget.shared.withBlockingPermit {
+      store.load(DriftCheck.self, from: url)
+    }
+    return check ?? nil
+  }
+
+  /// Keeps `check` for the next upkeep, or removes the file when there is
+  /// nothing to carry.
+  private func saveDriftCheck(_ check: DriftCheck?, for st: WorkspaceState) async {
+    let store = store
+    let url = store.driftCheckFile(id: st.id)
+    do {
+      try await WorkspaceScanBudget.shared.withBlockingPermit {
+        if let check {
+          try store.save(check, to: url)
+        } else {
+          _ = unlink(url.path(percentEncoded: false))
+        }
+      }
+    } catch {
+      noteFailure("keep the conflict check of \(st.root)", error)
     }
   }
 

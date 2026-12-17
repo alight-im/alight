@@ -23,7 +23,7 @@ final class ControlBoard: @unchecked Sendable {
 
   private let lock = NSLock()
   private var snapshotValue = Snapshot(
-    liveWorkspaces: 0, stopping: false, restoring: true, loadingRegistry: false,
+    liveWorkspaces: 0, stopping: false, restoring: false, loadingRegistry: false,
     restoreTotal: 0, restoreDone: 0)
   private var syncPhases: [String: String] = [:]
   private var lastRequest: UInt64

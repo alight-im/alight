@@ -224,7 +224,9 @@ public struct LocalStore: Sendable {
   /// touched.
   @discardableResult
   public func removeDerivedState(id workspaceId: String, includingLock: Bool) -> UInt64 {
-    var files = [hashesFile(id: workspaceId), scanJournalFile(id: workspaceId)]
+    var files = [
+      hashesFile(id: workspaceId), scanJournalFile(id: workspaceId), driftCheckFile(id: workspaceId),
+    ]
     if includingLock { files.append(workspaceLockFile(id: workspaceId)) }
     var freed: UInt64 = 0
     for file in files {
@@ -296,6 +298,13 @@ public struct LocalStore: Sendable {
   public func saveWorkspace(_ state: WorkspaceState) throws {
     let bytes = try KtenEncoder().encode(state)
     try writePrivateFile(bytes, to: workspaceFile(id: state.id))
+  }
+
+  /// `workspaces/<id>.drift`: the last conflict check of the daemon's
+  /// upkeep, carried into the next one (``DriftCheck``). Kept out of the
+  /// workspace record, which every daemon start decodes.
+  public func driftCheckFile(id workspaceId: String) -> URL {
+    workspacesDirectory.appendingPathComponent("\(workspaceId).drift")
   }
 
   /// `workspaces/<id>.scan`: the last whole-workspace status scan and the
