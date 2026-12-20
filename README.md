@@ -4,11 +4,16 @@
 control system it lives in. Built by a very small team working with a lot of
 agents.**
 
-This is the open-source part of the [Alight](https://alight.im) monorepo. The
+This is the public mirror of the [Alight](https://alight.im) monorepo. The
 repository itself doesn't live in git: it lives in **Cairn**, our own version
 control and review system, which mirrors these folders here. What's published
 is exactly what [`GITHUB_MIRROR_ALLOW_LIST.txt`](GITHUB_MIRROR_ALLOW_LIST.txt)
 lists.
+
+Projects carry the Library or Platform tier of the Alight Public Source
+License unless their own notices say otherwise. The Platform tier restricts
+certain commercial hosting and device distribution; see each project's
+license and third-party notices for its terms.
 
 ## What's here
 

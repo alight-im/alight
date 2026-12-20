@@ -54,12 +54,16 @@ function parseDigestRefusesWrongLengthAndNonHexText() {
 // none.
 @Test
 function digestOfAFileIsTheDigestOfItsBytes() {
-    let path = "/Users/priamc/Code/kira-projects/karc-work/knvm-core-digest-scratch.bin"
+    var scratch = environmentValue("TMPDIR")
+    if scratch.count == 0 { scratch = environmentValue("TEMP") }
+    if scratch.count == 0 { scratch = environmentValue("HOME") }
+    if scratch.count == 0 { abort("TMPDIR, TEMP or HOME is required for digest tests") }
+    let path = scratch + "/knvm-core-digest-scratch.bin"
     absorb writeFileBytes(path, "abc".utf8())
     let outcome = match digestOfFile(path) {
         Some(digest) -> digestHex(digest)
         None -> "missing"
     }
     expect!((outcome) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-    expect!((digestOfFile("/Users/priamc/Code/kira-projects/karc-work/knvm-core-no-such-file.bin").isNone()) == (true))
+    expect!((digestOfFile(scratch + "/knvm-core-no-such-file.bin").isNone()) == (true))
 }

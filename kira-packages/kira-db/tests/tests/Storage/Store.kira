@@ -4,19 +4,27 @@ import KiraDB
 
 // The store alone: writes and deletes through batches, reads, ordered scans,
 // reopening from the log, and flushing and compacting past the memory limit.
-// Stores live under karc-work: work state is never kept in /tmp.
+// Store directories live under the configured temporary directory.
 
 /// Where the store tests keep their directories, and how large a value a big write holds.
 namespace StoreTest {
-    let root: String = "/Users/priamc/Code/kira-projects/karc-work/kiradb-tests"
     // Large enough that a few hundred puts fill a memory table.
     let bigValueBytes: UNumber = 65536
 }
 
+function storeTestRoot() -> String {
+    var scratch = environmentValue("TMPDIR")
+    if scratch.count == 0 { scratch = environmentValue("TEMP") }
+    if scratch.count == 0 { scratch = environmentValue("HOME") }
+    if scratch.count == 0 { abort("TMPDIR, TEMP or HOME is required for store tests") }
+    return scratch + "/kiradb-tests"
+}
+
 /// An empty directory for one test's store, cleaned of an earlier run.
 function emptyDirectory(name: borrow String) -> Result<String, FileFailure> {
-    let path = StoreTest.root + "/" + name
-    for directory in [StoreTest.root, path] {
+    let root = storeTestRoot()
+    let path = root + "/" + name
+    for directory in [root, path] {
         if isDirectory(directory) { continue }
         match makeDirectory(directory) {
             Ok -> {}

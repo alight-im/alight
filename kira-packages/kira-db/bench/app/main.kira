@@ -2,11 +2,8 @@
 import Foundation
 import KiraDB
 
-/// The benchmark sizes and the directory the benchmark writes its databases into.
-///
-/// The root is under the karc-work directory, not under `/tmp`, so a reboot does not discard the work.
+/// The benchmark's operation counts.
 namespace Bench {
-    let root: String = "/Users/priamc/Code/kira-projects/karc-work/kiradb-bench"
     // Each durable write syncs the log, so fewer of them.
     let durable: Number = 2000
     let bulk: Number = 100000
@@ -42,12 +39,17 @@ struct Timer {
 ///
 /// Returns a message naming the path when the directory cannot be cleared or made.
 function freshDirectory(name: String) -> Result<String, String> {
-    let path = Bench.root + "/" + name
+    var scratch = environmentValue("TMPDIR")
+    if scratch.count == 0 { scratch = environmentValue("TEMP") }
+    if scratch.count == 0 { scratch = environmentValue("HOME") }
+    if scratch.count == 0 { return .Error("TMPDIR, TEMP or HOME is required for the benchmark") }
+    let root = scratch + "/kiradb-bench"
+    let path = root + "/" + name
     if pathExists(path) {
         try removePath(path) otherwise return .Error("cannot clear \(path)")
     }
-    if !isDirectory(Bench.root) {
-        try makeDirectory(Bench.root) otherwise return .Error("cannot make \(Bench.root)")
+    if !isDirectory(root) {
+        try makeDirectory(root) otherwise return .Error("cannot make \(root)")
     }
     try makeDirectory(path) otherwise return .Error("cannot make \(path)")
     return .Ok(path)

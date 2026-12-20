@@ -40,7 +40,7 @@ still works.
 
 ## The harness next door
 
-`/root/Dev/kira-projects/kira/tests-kik/harness` is a second suite: a copy of
+The harness is a second suite: a copy of
 the original Kira harness, kept so the reimplementation is checked against the
 one it replaces rather than against itself. It is a separate repository and
 its own test count moves independently of this one.

@@ -2,9 +2,9 @@
 
 What this mirror of the Alight monorepo holds. The monorepo lives in Cairn;
 this mirror publishes the folders in `GITHUB_MIRROR_ALLOW_LIST.txt`.
-Harmony, the Swift AI assistant, is open source as well but published in
-its own repository, [alight-im/harmony](https://github.com/alight-im/harmony);
-it is not part of this mirror.
+Harmony, the Swift AI assistant, is published in its own repository,
+[alight-im/harmony](https://github.com/alight-im/harmony); it is not part of
+this mirror.
 
 The mirror is an export, not the canonical history. Cairn can force-replace
 the branch when correcting or regenerating that export, so mirror commit
@@ -17,8 +17,7 @@ identification.
 | --- | --- |
 | [`apps/`](apps/MAP.md) | KCode (the KiOS Xcode) and Kira Live |
 | [`infrastructure/`](infrastructure/MAP.md) | The Cairn client (`cairn-external`), including the CLI, workspace daemon, file-system mounts and the iPhone and iPad app, and MeshScale, the WireGuard mesh |
-| [`kios/`](kios/MAP.md) | `KCompression`, Apple's Compression framework for Linux and Windows |
-| [`kira-packages/`](kira-packages/MAP.md) | Kira libraries: UI, layout, rendering, the database, IPC, the AI SDK, the system packages, argument parsing, KiraCode and the skill bench |
+| [`kira-packages/`](kira-packages/MAP.md) | Kira libraries: rendering, the database, IPC, the AI SDK, the system packages, argument parsing, KiraCode and the skill bench |
 | [`languages/`](languages/MAP.md) | The Kira Language Framework (KLF) and the languages hosted on it: Kira, KArc |
 | [`swift-packages/`](swift-packages/MAP.md) | Swift libraries: the AI SDK, ModelBoard, ChatGPT subscriptions, AlightKeys, KwiftDB, Kten, Klist, KwiftLog, SwallowedErrorCheck |
 | [`tessera-packages/`](tessera-packages/MAP.md) | Tessera OS itself, as packages: the Tarwin kernel, boot loader, architecture ports, drivers and conformance suite under `tarwin/`, and the Linux-based system build with its services, command-line tools and system apps |

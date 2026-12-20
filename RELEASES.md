@@ -1,6 +1,6 @@
 # Weekly release notes
 
-This file is published in the open-source mirror. It documents the public
+This file is published in the public mirror. It documents the public
 release contract and the monorepo's release-note rotation without naming
 unpublished projects; keep that boundary when editing it. The rotation
 commands near the end require the full monorepo and are maintenance
@@ -593,7 +593,7 @@ matrices rather than passing green as no work. Package changes outside
 `.github` keep their normal dirty closure alongside a smoke package, so a
 range carrying both infrastructure and source validates both.
 
-The open-source mirror publishes binary releases only through the manual
+The public mirror publishes binary releases only through the manual
 `.github/workflows/release.yml` workflow. The person running it supplies a
 package path registered in `.github/scripts/detect_dirty.swift`'s
 `releaseProducts` and a tag of the form
@@ -760,8 +760,8 @@ when one exists; otherwise the GitHub release uses generated notes.
 SwiftPM has no version field, so Swift projects with their own versioned
 release automation declare `let version: String = "…"` at the top of every
 `Package.swift` in the project. That variable feeds those project-specific
-workflows; it is not what the open-source mirror workflow uses to choose or
-validate a tag. MeshScale is pre-1.0 at `0.1.0`; the open Swift libraries that
+workflows; it is not what the public mirror workflow uses to choose or
+validate a tag. MeshScale is pre-1.0 at `0.1.0`; the Swift libraries that
 follow the repository release train remain at `26.10.4` until a release is
 explicitly authorised. Projects published through their own mirrors keep their
 own release automation. Changing any manifest version is an explicit release

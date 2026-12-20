@@ -1,18 +1,18 @@
 //! `klf ffi gen` over the Vulkan `vulkan_core.h`, the header preprocessing
 //! exists for: `VKAPI_ATTR` and the handle macros come from `vk_platform.h`,
 //! and array lengths are `#define` constants. The test reads the header from
-//! the Ember checkout and skips when it is absent.
+//! the `VULKAN_INCLUDE_DIR` directory and skips when it is absent.
 
 use std::path::{Path, PathBuf};
 
 use klf_klffi::{Environment, Predefined, emit, generate};
 
-const VULKAN_INCLUDE: &str =
-    "/Users/priamc/Code/kira-projects/development/ember/NativeLibs/Vulkan/include/vulkan";
-
 #[test]
 fn vulkan_core_header_generates_its_functions_handles_and_arrays() {
-    let directory = PathBuf::from(VULKAN_INCLUDE);
+    let Some(directory) = std::env::var_os("VULKAN_INCLUDE_DIR").map(PathBuf::from) else {
+        eprintln!("skipped: VULKAN_INCLUDE_DIR is not set");
+        return;
+    };
     let header = directory.join("vulkan_core.h");
     let Ok(text) = std::fs::read_to_string(&header) else {
         eprintln!("skipped: {} is absent", header.display());
