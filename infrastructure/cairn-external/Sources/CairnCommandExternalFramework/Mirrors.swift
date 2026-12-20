@@ -21,6 +21,9 @@ func mirrorsCommand(api: ClientApi, _ arguments: Cli.Args, json: Bool) async thr
     if let allowList = arguments.value("allow-list") { body["allowList"] = .string(allowList) }
     if let from = arguments.value("from") { body["from"] = .string(from) }
     if let history = arguments.value("history") { body["history"] = .string(history) }
+    if let minutes = arguments.value("window-minutes") {
+      body["windowMinutes"] = .number(Double(try number(minutes, "window minutes")))
+    }
     if let pushAs = arguments.value("push-as") { body["pushAs"] = .string(pushAs) }
     let result = try await api.post(base, body: .object(body))
     if json { return try printJson(result) }
@@ -36,7 +39,12 @@ func mirrorsCommand(api: ClientApi, _ arguments: Cli.Args, json: Bool) async thr
     if let allowList = arguments.value("allow-list") { body["allowList"] = .string(allowList) }
     if arguments.has("whole") { body["allowList"] = .null }
     if let history = arguments.value("history") { body["history"] = .string(history) }
-    guard !body.isEmpty else { throw usage("set needs --enable, --disable, --allow-list, --whole or --history") }
+    if let minutes = arguments.value("window-minutes") {
+      body["windowMinutes"] = .number(Double(try number(minutes, "window minutes")))
+    }
+    guard !body.isEmpty else {
+      throw usage("set needs --enable, --disable, --allow-list, --whole, --history or --window-minutes")
+    }
     let result = try await api.post("\(base)/\(mirrorId)", body: .object(body))
     if json { return try printJson(result) }
     if let mirror = result["mirror"] { printMirror(mirror) }
