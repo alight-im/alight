@@ -25,8 +25,10 @@ public actor LogSpoolShipper {
     public var root: URL
     /// The log service's ingest URL (`…/v1/logs/events`).
     public var endpoint: URL
-    /// A file holding the bearer token, read before every batch.
-    public var tokenFile: URL?
+    /// Where each upload's bearer comes from; none sends no credential.
+    public var credentials: ShipperCredentials?
+    /// The machine's journal, when the shipper reads it.
+    public var journal: JournalSource.Configuration?
     /// The most records one batch holds.
     public var recordLimit: Int
     /// About the most bytes one batch holds.
@@ -40,12 +42,13 @@ public actor LogSpoolShipper {
 
     /// A configuration with the default bounds.
     public init(
-      root: URL, endpoint: URL, tokenFile: URL? = nil, recordLimit: Int = 2_000, byteLimit: Int = 256 << 10,
+      root: URL, endpoint: URL, credentials: ShipperCredentials? = nil, journal: JournalSource.Configuration? = nil, recordLimit: Int = 2_000, byteLimit: Int = 256 << 10,
       spoolLimit: Int = 256 << 20, interval: Duration = .seconds(1), heartbeatInterval: Duration = .seconds(60)
     ) {
       self.root = root
       self.endpoint = endpoint
-      self.tokenFile = tokenFile
+      self.credentials = credentials
+      self.journal = journal
       self.recordLimit = recordLimit
       self.byteLimit = byteLimit
       self.spoolLimit = spoolLimit
@@ -86,6 +89,9 @@ public actor LogSpoolShipper {
   private var recordLimit: Int
   private var lastHeartbeat: ContinuousClock.Instant?
   private var failing: String?
+  private var lastJournalRead: ContinuousClock.Instant?
+  /// How often the journal is read: each read runs `journalctl`.
+  static let journalInterval: Duration = .seconds(10)
 
   /// A shipper posting with its own URL session.
   public init(configuration: Configuration, spool: LogSpool?) {
@@ -135,6 +141,13 @@ public actor LogSpoolShipper {
       }
       return result
     }
+    switch await shipJournal(now) {
+    case .stop:
+      result.failed += 1
+      return result
+    case .continue(let shipped):
+      result.shipped += shipped
+    }
     guard !folders.isEmpty else { return result }
     start = (start + 1) % folders.count
     for folder in folders[start...] + folders[..<start] {
@@ -159,6 +172,37 @@ public actor LogSpoolShipper {
   private enum Step {
     case `continue`(Int)
     case stop
+  }
+
+  /// Ships what is new in the machine's journal, every
+  /// ``journalInterval``, and moves its cursor once every unit's batch is
+  /// accepted.
+  private func shipJournal(_ now: ContinuousClock.Instant) async -> Step {
+    guard let journal = configuration.journal else { return .continue(0) }
+    if let lastJournalRead, now - lastJournalRead < Self.journalInterval { return .continue(0) }
+    lastJournalRead = now
+    let source = JournalSource(configuration: journal)
+    do {
+      guard let (batches, cursor) = try await source.read() else { return .continue(0) }
+      var shipped = 0
+      for batch in batches {
+        switch await upload(batch) {
+        case .accepted:
+          shipped += batch.records.count
+        case .refused(let status):
+          note(LogEvent.shipper(.error, "the log service refused a journal batch; its records were dropped", [
+            LogField("service", batch.source.service), LogField("records", batch.records.count), LogField("status", status),
+          ]), kind: .loss)
+        case .retry:
+          return .stop
+        }
+      }
+      try source.commit(cursor)
+      return .continue(shipped)
+    } catch {
+      #log(.error, "the journal could not be read", in: "kwiftlog.shipper") { "error" => error }
+      return .continue(0)
+    }
   }
 
   private func serviceFolders() throws -> [URL] {
@@ -253,8 +297,7 @@ public actor LogSpoolShipper {
     request.timeoutInterval = 30
     request.setValue("application/x-kten", forHTTPHeaderField: "content-type")
     do {
-      if let tokenFile = configuration.tokenFile {
-        let token = try String(contentsOf: tokenFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+      if let token = try await configuration.credentials?.bearer() {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
       }
       request.httpBody = try KtenEncoder().encode(batch)
@@ -279,6 +322,7 @@ public actor LogSpoolShipper {
       nextAttempt = nil
       return .accepted
     case 401, 403:
+      await configuration.credentials?.invalidate()
       fail("the log service refused the credential (HTTP \(reply.status))", after: .seconds(300))
       return .retry
     case 413:
