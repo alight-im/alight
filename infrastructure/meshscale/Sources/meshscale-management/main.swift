@@ -1,6 +1,5 @@
 import Foundation
 import KwiftLog
-import KwiftLogShipping
 import MeshScaleCore
 import MeshScaleManagement
 import NIOPosix
@@ -52,10 +51,20 @@ if CommandLine.arguments.dropFirst().elementsEqual([bootProbe.description]) {
 ///                        they are outside the fleet, so it must be the
 ///                        public name. Defaults to MESH_ACS_AUTHORITY,
 ///                        right only when devices share the machine.
-///   MESH_LOG_URL         a log service to send entries to as well as
-///                        standard error; MESH_LOG_TOKEN its bearer token
+///   KWIFTLOG_SPOOL       the spool root its events and crashes are written
+///                        to for the machine's shipper (docs: Logging)
 let env = ProcessInfo.processInfo.environment
-let logShipper = HTTPLogShipper.install(endpoint: env["MESH_LOG_URL"], token: env["MESH_LOG_TOKEN"])
+do {
+  let source = LogSource(service: "meshscale-management", machine: env["KWIFTLOG_MACHINE"] ?? ProcessInfo.processInfo.hostName)
+  let spool = try LogSpool.open(source: source, environment: env)
+  try LogCrashHandler.install(spool: spool)
+  LogRuntime.configure { configuration in
+    configuration.backends.append(spool.backend)
+  }
+} catch {
+  #log(.error, "the log spool could not be opened; crashes will not be recorded", in: "meshscale.mgmt") { "error" => error }
+}
+#log(.notice, "the process started", in: "meshscale.mgmt") { "pid" => Int(ProcessInfo.processInfo.processIdentifier) }
 
 guard (env["MESH_TLS_CERT"] == nil) == (env["MESH_TLS_KEY"] == nil) else {
   #log(.error, "TLS needs both MESH_TLS_CERT and MESH_TLS_KEY", in: "meshscale.mgmt")
@@ -134,8 +143,4 @@ let service = ManagementService(
     alightAccountURL: tcsBridge == nil ? nil : env["MESH_ALIGHT_ACCOUNT_URL"],
     acsBridge: acsBridge, acsAuthorityURL: env["MESH_ACS_PUBLIC_URL"] ?? env["MESH_ACS_AUTHORITY"]))
 
-if let logShipper {
-  try await logShipper.sending { try await service.run() }
-} else {
-  try await service.run()
-}
+try await service.run()

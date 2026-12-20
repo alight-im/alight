@@ -1,12 +1,10 @@
 import Foundation
 import KwiftLog
-import KwiftLogShipping
 import MeshScaleAgent
 import MeshScaleCore
 import MeshScaleDNS
 import MeshScaleKit
 import MeshScaleWireGuard
-import Synchronization
 #if canImport(Dispatch)
 import Dispatch
 #endif
@@ -38,15 +36,11 @@ import Dispatch
 ///                       enrollment answers (ACS machines: their region's
 ///                       control plane over the private network)
 ///   MESH_LOG_LEVEL     trace, debug, info (default), notice, warning, error
-///   MESH_LOG_URL       a log service to send entries to as well as standard
-///                       error (ACS: https://control-plane/v1/logs/system/…)
-///   MESH_LOG_TOKEN     bearer token for MESH_LOG_URL
 ///   KWIFTLOG_SPOOL     the spool root its events and crashes are written to
 ///                       for the machine's shipper (docs: Logging)
 ///   KWIFTLOG_MACHINE   the machine name its events carry (default hostname)
 let env = ProcessInfo.processInfo.environment
 
-let logShipper = HTTPLogShipper.install(endpoint: env["MESH_LOG_URL"], token: env["MESH_LOG_TOKEN"])
 // Every event also goes to the spool, written before anything can lose it,
 // and a crash is recorded there as the process dies: 1,225 silent restarts
 // in a day left nothing behind before.
@@ -195,19 +189,4 @@ func serve() async -> Int32 {
   }
 }
 
-let exitStatus = Mutex<Int32>(0)
-if let logShipper {
-  do {
-    try await logShipper.sending {
-      let status = await serve()
-      exitStatus.withLock { $0 = status }
-    }
-  } catch {
-    #log(.critical, "log shipping failed", in: "meshscale.agent") { "error" => "\(error)" }
-    exitStatus.withLock { $0 = 1 }
-  }
-} else {
-  let status = await serve()
-  exitStatus.withLock { $0 = status }
-}
-exit(exitStatus.withLock { $0 })
+exit(await serve())
