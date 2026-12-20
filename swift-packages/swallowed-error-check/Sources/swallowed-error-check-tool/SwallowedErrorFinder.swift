@@ -1,8 +1,8 @@
 import SwiftSyntax
 
 /// Finds every place in one file where an error is swallowed (AGENTS.md,
-/// Errors): `try?`, which turns any error into nil, and a `catch` whose body
-/// does nothing with what it caught.
+/// Errors): `try?`, which turns any error into nil, `try!`, which crashes on
+/// it, and a `catch` whose body does nothing with what it caught.
 final class SwallowedErrorFinder: SyntaxVisitor {
   /// One swallowed error: where it is and what is wrong.
   struct Finding {
@@ -20,10 +20,17 @@ final class SwallowedErrorFinder: SyntaxVisitor {
   }
 
   override func visit(_ node: TryExprSyntax) -> SyntaxVisitorContinueKind {
-    if node.questionOrExclamationMark?.tokenKind == .postfixQuestionMark {
+    switch node.questionOrExclamationMark?.tokenKind {
+    case .postfixQuestionMark:
       report(
         node,
         "'try?' swallows the error: use 'try' and let it throw, or 'do'/'catch' and handle it (AGENTS.md, Errors)")
+    case .exclamationMark:
+      report(
+        node,
+        "'try!' crashes on the error: use 'try' and let it throw, or 'do'/'catch' and handle it; tests throw too (AGENTS.md, Errors)")
+    default:
+      break
     }
     return .visitChildren
   }

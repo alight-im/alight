@@ -5,8 +5,8 @@ import PackageDescription
 /// release week (RELEASES.md).
 let version: String = "26.12.1"
 
-/// A build plugin that fails a build on a swallowed error: every `try?` and
-/// every empty `catch`. The AI SDK and ModelBoard apply it to all their
+/// A build plugin that fails a build on a swallowed or forced error: every
+/// `try?`, every `try!` and every empty `catch`. The AI SDK and ModelBoard apply it to all their
 /// targets. It stands alone so open-source packages need nothing from an app.
 let package = Package(
   name: "swallowed-error-check",
