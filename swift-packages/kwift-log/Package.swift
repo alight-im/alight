@@ -16,7 +16,7 @@ let package = Package(
     .library(name: "KwiftLog", targets: ["KwiftLog"]),
     // swift-log `Logger` calls routed into KwiftLog's backends.
     .library(name: "KwiftLogSwiftLog", targets: ["KwiftLogSwiftLog"]),
-    // The spool shipper, and the in-process HTTP shipper it replaces.
+    // The spool shipper: spools, crash reports and the journal to the log service.
     .library(name: "KwiftLogShipping", targets: ["KwiftLogShipping"]),
     // The machine's shipper: every spool under a root to the log service.
     .executable(name: "kwift-log-shipper", targets: ["kwift-log-shipper"]),

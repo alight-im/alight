@@ -86,6 +86,9 @@ public final class LogSpool: @unchecked Sendable {
       self.source = source
       self.limits = limits
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      // Where the Swift backtracer writes this process's crash reports
+      // (`SWIFT_BACKTRACE=…,output-to=<spool>/crashes`), for the shipper.
+      try FileManager.default.createDirectory(at: directory.appending(path: "crashes", directoryHint: .isDirectory), withIntermediateDirectories: true)
       let name = Self.segmentName(source, firstSequence: 1)
       let (opened, header) = try openSegment(name)
       descriptor = opened
