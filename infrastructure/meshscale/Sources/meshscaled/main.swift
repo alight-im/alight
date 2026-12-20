@@ -37,9 +37,26 @@ import MeshScaleWireGuard
 ///   MESH_LOG_URL       a log service to send entries to as well as standard
 ///                       error (ACS: https://control-plane/v1/logs/system/…)
 ///   MESH_LOG_TOKEN     bearer token for MESH_LOG_URL
+///   KWIFTLOG_SPOOL     the spool root its events and crashes are written to
+///                       for the machine's shipper (docs: Logging)
+///   KWIFTLOG_MACHINE   the machine name its events carry (default hostname)
 let env = ProcessInfo.processInfo.environment
 
 let logShipper = HTTPLogShipper.install(endpoint: env["MESH_LOG_URL"], token: env["MESH_LOG_TOKEN"])
+// Every event also goes to the spool, written before anything can lose it,
+// and a crash is recorded there as the process dies: 1,225 silent restarts
+// in a day left nothing behind before.
+do {
+  let source = LogSource(service: "meshscaled", machine: env["KWIFTLOG_MACHINE"] ?? env["MESH_NAME"] ?? ProcessInfo.processInfo.hostName)
+  let spool = try LogSpool.open(source: source, environment: env)
+  try LogCrashHandler.install(spool: spool)
+  LogRuntime.configure { configuration in
+    configuration.backends.append(spool.backend)
+  }
+} catch {
+  #log(.error, "the log spool could not be opened; crashes will not be recorded", in: "meshscale.agent") { "error" => error }
+}
+#log(.notice, "the process started", in: "meshscale.agent") { "pid" => Int(ProcessInfo.processInfo.processIdentifier) }
 
 // MESH_LOG_LEVEL lowers (or raises) the runtime threshold; trace and debug
 // lines exist only in builds compiled with KWIFTLOG_ENABLE_LOW_LEVELS.

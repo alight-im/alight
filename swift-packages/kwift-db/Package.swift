@@ -32,7 +32,8 @@ let package = Package(
   ],
   dependencies: [
     .package(url: "https://github.com/apple/swift-nio.git", from: "2.104.0"),
-    .package(url: "https://github.com/apple/swift-nio-quic.git", .upToNextMinor(from: "0.6.0")),
+    // 0.7 brings swift-network-evolution 0.5, which stops trapping when a peer's address changes mid-send (unfinalized frames dropped on a non-current path).
+    .package(url: "https://github.com/apple/swift-nio-quic.git", .upToNextMinor(from: "0.7.0")),
     .package(url: "https://github.com/apple/swift-nio-quic-helpers.git", .upToNextMinor(from: "0.1.1")),
     .package(url: "https://github.com/apple/swift-log.git", from: "1.12.1"),
     // Test-only certificate generation uses the same X.509 stack SwiftNIO
