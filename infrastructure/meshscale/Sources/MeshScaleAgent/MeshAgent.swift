@@ -163,6 +163,8 @@ public actor MeshAgent {
   private var tunnelConfiguration: (address: MeshAddress, routes: [IPPrefix])?
   /// The endpoints last reported to the control plane.
   private var reportedEndpoints: [Endpoint] = []
+  /// The control socket while ``run()`` serves it.
+  private var ipcServer: IPCServer?
 
   public init(
     configuration: AgentConfiguration, tunnel: any TunnelDevice,
@@ -265,12 +267,18 @@ public actor MeshAgent {
       guard let self else { return .failure("agent stopped") }
       return await self.handle(request)
     }
+    ipcServer = ipc
+    defer { ipcServer = nil }
     try await ipc.run(on: group)
   }
 
-  /// Graceful stop — the daemon calls this on SIGTERM.
+  /// Graceful stop — the daemon calls this on SIGTERM: the mesh comes down
+  /// (the system resolver goes back to the host's own), then the control
+  /// socket closes and its file is removed, so ``run()`` returns and the
+  /// next start binds cleanly.
   public func stop() async {
     await bringDown()
+    await ipcServer?.close()
   }
 
   // MARK: - Lifecycle

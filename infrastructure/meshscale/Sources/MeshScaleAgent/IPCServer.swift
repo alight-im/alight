@@ -13,7 +13,7 @@ import Darwin
 /// The daemon's unix-domain control socket: newline-delimited
 /// ``DaemonRequest`` in, ``DaemonResponse`` out. One handler instance per
 /// connection; requests dispatch into the agent's isolation.
-final class IPCServer {
+actor IPCServer {
   private let path: String
   private let socketGroup: String?
   private let handle:
@@ -28,18 +28,32 @@ final class IPCServer {
     self.handle = handle
   }
 
+  /// The listening channel while ``run(on:)`` serves.
+  private var channel: (any Channel)?
+
   /// Binds the socket and serves until the channel closes. Mode `0600` —
   /// the daemon's surface is root/user-only — or `0660` owned by `group`
   /// when one is set. A group that does not exist fails the daemon rather
   /// than silently locking its users out.
+  ///
+  /// The path is claimed first (``IPCSocketPath/claim(_:)``): a socket file
+  /// an earlier run left behind is removed, one a live daemon serves is
+  /// refused. The file is removed again when serving ends, so a restart
+  /// always binds cleanly.
   func run(on group: any EventLoopGroup) async throws {
     let handle = self.handle
+    _ = try IPCSocketPath.claim(path)
     let channel = try await ServerBootstrap(group: group)
       .childChannelInitializer { child in
         child.pipeline.addHandler(RequestHandler(handle: handle))
       }
       .bind(unixDomainSocketPath: path)
       .get()
+    self.channel = channel
+    defer {
+      self.channel = nil
+      IPCSocketPath.release(path)
+    }
     #if !os(Windows)
     if let socketGroup {
       guard let entry = getgrnam(socketGroup) else {
@@ -58,6 +72,20 @@ final class IPCServer {
       "path" => path
     }
     try await channel.closeFuture.get()
+  }
+
+  /// Stops serving: ``run(on:)`` returns and removes the socket file.
+  func close() async {
+    guard let channel else { return }
+    do {
+      try await channel.close()
+    } catch ChannelError.alreadyClosed {
+      // Closed already; run(on:) is returning.
+    } catch {
+      #log(.warning, "ipc socket close failed", in: "meshscale.agent") {
+        "error" => "\(error)"
+      }
+    }
   }
 }
 

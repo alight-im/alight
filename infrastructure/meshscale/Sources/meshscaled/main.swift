@@ -6,6 +6,10 @@ import MeshScaleCore
 import MeshScaleDNS
 import MeshScaleKit
 import MeshScaleWireGuard
+import Synchronization
+#if canImport(Dispatch)
+import Dispatch
+#endif
 
 /// `meshscaled` — the MeshScale device agent.
 ///
@@ -164,8 +168,46 @@ let agent = MeshAgent(
   "management" => management.absoluteString
   "state" => usableStateDir.path()
 }
-if let logShipper {
-  try await logShipper.sending { try await agent.run() }
-} else {
-  try await agent.run()
+#if !os(Windows)
+// systemd stops the agent with SIGTERM (a restart, a rollout, a mesh sync):
+// bring the mesh down and close the control socket, so run() returns, the
+// socket file is removed and the next start binds cleanly.
+signal(SIGTERM, SIG_IGN)
+let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+termination.setEventHandler {
+  #log(.notice, "meshscaled stopping", in: "meshscale.agent")
+  Task { await agent.stop() }
 }
+termination.resume()
+#endif
+
+/// Serves until the agent stops and returns the process's exit status. A
+/// failure is logged with its error and exits 1: never a trap, whose core
+/// dump would turn a restart loop into one that holds the CPU.
+func serve() async -> Int32 {
+  do {
+    try await agent.run()
+    #log(.notice, "meshscaled stopped", in: "meshscale.agent")
+    return 0
+  } catch {
+    #log(.critical, "meshscaled failed", in: "meshscale.agent") { "error" => "\(error)" }
+    return 1
+  }
+}
+
+let exitStatus = Mutex<Int32>(0)
+if let logShipper {
+  do {
+    try await logShipper.sending {
+      let status = await serve()
+      exitStatus.withLock { $0 = status }
+    }
+  } catch {
+    #log(.critical, "log shipping failed", in: "meshscale.agent") { "error" => "\(error)" }
+    exitStatus.withLock { $0 = 1 }
+  }
+} else {
+  let status = await serve()
+  exitStatus.withLock { $0 = status }
+}
+exit(exitStatus.withLock { $0 })
