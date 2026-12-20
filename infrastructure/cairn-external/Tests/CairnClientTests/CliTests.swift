@@ -136,4 +136,19 @@ struct CliTests {
         shorts.count == Set(shorts).count, "\(spec.name)")
     }
   }
+
+  @Test func testMirrorRegenerateTakesTheRepositoryTheMirrorAndItsSafeguards() throws {
+    let mirror = try spec("mirror")
+    let args = try run(
+      mirror, ["regenerate", "tessera", "1", "--reason", "rules changed", "--history", "backported", "--dry-run"])
+    #expect(args.positional == ["regenerate", "tessera", "1"])
+    #expect(args.value("reason") == "rules changed")
+    #expect(args.value("history") == "backported")
+    #expect(args.has("dry-run"))
+    #expect(!args.has("confirm"))
+    #expect(try run(mirror, ["regenerate", "tessera", "1", "--reason=x", "--confirm"]).has("confirm"))
+    #expect(throws: UsageError.self) { try Cli.parse(mirror, ["regenerate", "tessera"]) }
+    // `--force` is not how a history is replaced.
+    #expect(throws: UsageError.self) { try Cli.parse(mirror, ["regenerate", "tessera", "1", "--force"]) }
+  }
 }

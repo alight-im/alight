@@ -697,6 +697,8 @@ func run(_ raw: [String], deviceLogin: CairnCommand.DeviceLogin?) async throws {
     }
   case "mirrors":
     try await mirrorsCommand(api: api, arguments, json: json)
+  case "mirror":
+    try await mirrorCommand(api: api, arguments, json: json)
   case "release":
     try await release(api: api, arguments)
   case "download":

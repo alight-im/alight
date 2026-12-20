@@ -143,7 +143,8 @@ public enum Cli {
     case "--all", "-a":
       return "Cairn has no staging area; every change is pushed unless you give paths"
     case "--force", "-f":
-      return "Cairn never rewrites history, so there is nothing to force"
+      return "Cairn never rewrites its own history, so there is nothing to force; "
+        + "a mirror's published history is replaced only by `cairn mirror regenerate … --confirm`"
     default:
       return nil
     }
@@ -744,7 +745,9 @@ public enum Cli {
         Without a subcommand, lists the mirrors and the public key each repository must take \
         as a deploy key with write access. `add` mirrors the whole repository (or --path) to \
         <remote> (`owner/name` on GitHub, or any git URL); --allow-list publishes only what \
-        that file lists. `set` changes one (--enable, --disable, --allow-list, --whole).
+        that file lists. `set` changes one (--enable, --disable, --allow-list, --whole). A changed \
+        rule file or history applies to commits made from then on; `cairn mirror regenerate` \
+        makes the commits already on the remote again.
         """,
       min: 1, max: 3,
       flags: [
@@ -759,6 +762,27 @@ public enum Cli {
         Flag(long: "push-as", value: "ACCOUNT", help: "add: push with this account's GitHub token (me: yours)"),
         Flag(long: "enable", help: "set: turn the mirror on"),
         Flag(long: "disable", help: "set: turn the mirror off"),
+      ]),
+    Spec(
+      name: "mirror", group: "Mirrors",
+      usage: "regenerate <repo> <id> --reason <text> [--history windowed|backported] [--dry-run | --confirm]",
+      summary: "(admin) regenerate a mirror's whole history under its rule file and replace its branch",
+      details: """
+        Makes the mirror's history again from its first sequence under its rule file as it is now, \
+        so a new exclude, publish, route or from-start rule reaches every past commit. --dry-run \
+        builds it and reports how many commits change, which paths lose versions and the new head, \
+        pushing nothing. Otherwise --confirm is required: the remote branch is force-replaced, \
+        leased on the head the server finds, and every clone of it must reset to the new history. \
+        Only repository admins may run it. Waits for the mirror's server to finish and prints its \
+        report; interrupting the command stops the waiting, not the regeneration.
+        """,
+      min: 3, max: 3,
+      flags: [
+        jsonFlag,
+        Flag(long: "reason", value: "TEXT", help: "why: recorded with the forced push (required)"),
+        Flag(long: "history", value: "windowed|backported", help: "switch the mirror's history as part of the run"),
+        Flag(long: "dry-run", help: "report what would change and push nothing"),
+        Flag(long: "confirm", help: "replace the remote branch's history"),
       ]),
     // -- accounts, servers, agents -------------------------------------------------------
     Spec(
