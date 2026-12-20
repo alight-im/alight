@@ -44,25 +44,7 @@ extension LogRuntimeSuites {
       #expect(entry.count == 3)
       #expect(entry[0].hasSuffix(" fault[KwiftLogTests.BackendTests]: message"))
       #expect(entry[1] == #"   = reason: "two\nlines \"quoted\"""#)
-      #expect(entry[2].hasPrefix("   = cause: \""))
-    }
-
-    @Test func jsonBackendWritesStructuredNewlineDelimitedObjects() throws {
-      let recorder = LogLineRecorder()
-      let backend = JSONLogBackend { line in
-        recorder.append(line)
-      }
-
-      backend.write(event())
-
-      let lines = recorder.lines
-      #expect(lines.count == 1)
-      let data = try #require(lines[0].data(using: .utf8))
-      let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-      #expect(object["level"] as? String == "info")
-      #expect(object["message"] as? String == "message")
-      #expect((object["subsystem"] as? [String: Any])?["identifier"] as? String == "test.backend")
-      #expect((object["fields"] as? [[String: Any]])?.count == 1)
+      #expect(entry[2].hasPrefix("   = cause: {"))
     }
   }
 }

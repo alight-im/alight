@@ -20,6 +20,9 @@ public struct LogEvent: Equatable, Codable, Sendable {
   /// Automatically captured source location.
   public var context: LogContext
 
+  /// The trace and span the emitting task belonged to, if any.
+  public var trace: LogTraceContext?
+
   /// Creates an event. Backends normally receive values rather than creating them.
   public init(
     timestamp: Date,
@@ -27,7 +30,8 @@ public struct LogEvent: Equatable, Codable, Sendable {
     subsystem: LogSubsystem,
     message: String,
     fields: [LogField],
-    context: LogContext
+    context: LogContext,
+    trace: LogTraceContext? = nil
   ) {
     self.timestamp = timestamp
     self.level = level
@@ -35,5 +39,6 @@ public struct LogEvent: Equatable, Codable, Sendable {
     self.message = message
     self.fields = fields
     self.context = context
+    self.trace = trace
   }
 }

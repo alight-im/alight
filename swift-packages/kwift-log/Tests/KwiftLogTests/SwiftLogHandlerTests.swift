@@ -54,20 +54,15 @@ extension LogRuntimeSuites {
 
     struct SampleError: Error {}
 
-    @Test func anErrorContributesMessageAndTypeFields() {
+    @Test func anErrorBecomesTheErrorFieldWithItsKind() {
       withRecordingLog { recorder in
         let handler = KwiftLogHandler(label: "test.swiftlog")
 
         handler.log(event: event(error: SampleError()))
 
-        let fields = recorder.events.first?.fields ?? []
-        let values = Dictionary(uniqueKeysWithValues: fields.map { ($0.name, $0.value) })
-        guard case .string(let typeName)? = values["error.type"] else {
-          Issue.record("error.type missing or not a string: \(String(describing: values["error.type"]))")
-          return
-        }
-        #expect(typeName.contains("SampleError"))
-        #expect(values["error.message"] != nil)
+        let error = recorder.events.first?.fields.first { $0.name == "error" }?.value
+        let kind = error.flatMap(LogErrorKind.kind(in:))
+        #expect(kind?.hasSuffix("SampleError") == true)
       }
     }
 

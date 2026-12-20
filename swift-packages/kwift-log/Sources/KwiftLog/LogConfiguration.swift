@@ -15,11 +15,16 @@ public struct LogConfiguration: Sendable {
   /// Backends that receive events passing runtime filtering.
   public var backends: [any LogBackend]
 
+  /// One in this many `debug` and `trace` events that pass filtering is
+  /// kept (`KWIFTLOG_SAMPLE`); 1 keeps every one.
+  public var debugSampleRate: Int
+
   /// Creates the default configuration: `.info` and a human-readable stderr backend.
   public init() {
     self.defaultMinimumLevel = .info
     self.subsystemMinimumLevels = [:]
     self.backends = [TextLogBackend()]
+    self.debugSampleRate = 1
   }
 
   /// Effective minimum level for a subsystem.

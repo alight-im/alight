@@ -76,6 +76,7 @@ public enum LogRuntime {
   ) {
     let configuration = state.snapshot()
     guard level >= configuration.minimumLevel(for: subsystem) else { return }
+    if level <= .debug, configuration.debugSampleRate > 1, !state.sampled(every: configuration.debugSampleRate) { return }
 
     let event = LogEvent(
       timestamp: Date(),
@@ -83,7 +84,8 @@ public enum LogRuntime {
       subsystem: subsystem,
       message: message,
       fields: metadata,
-      context: context
+      context: context,
+      trace: LogTrace.current
     )
     for backend in configuration.backends {
       backend.write(event)

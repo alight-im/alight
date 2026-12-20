@@ -11,7 +11,7 @@ import Logging
 /// Metadata merges in swift-log's canonical order: the handler's own metadata
 /// is the base, the ``metadataProvider``'s contribution overrides it, the log
 /// statement's metadata overrides both, and an error attached to the event
-/// contributes `error.message` and `error.type` fields.
+/// becomes the `error` field (``LogField/init(_:error:)``).
 public struct KwiftLogHandler: LogHandler {
   public var metadata: Logger.Metadata = [:]
   public var metadataProvider: Logger.MetadataProvider?
@@ -46,15 +46,15 @@ public struct KwiftLogHandler: LogHandler {
     if let explicit = event.metadata {
       merged.merge(explicit) { _, call in call }
     }
+    var fields = merged.sorted { $0.key < $1.key }.map { LogField($0.key, $0.value.description) }
     if let error = event.error {
-      merged["error.message"] = "\(error)"
-      merged["error.type"] = .string(String(reflecting: type(of: error)))
+      fields.append(LogField("error", error: error))
     }
     LogRuntime.emit(
       level: level, subsystem: subsystem,
       context: LogContext(fileID: event.file, filePath: event.file, line: Int(event.line), function: event.function),
       message: event.message.description,
-      metadata: merged.sorted { $0.key < $1.key }.map { LogField($0.key, $0.value.description) })
+      metadata: fields)
   }
 }
 
