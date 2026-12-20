@@ -23,6 +23,17 @@ public struct LogEvent: Equatable, Codable, Sendable {
   /// The trace and span the emitting task belonged to, if any.
   public var trace: LogTraceContext?
 
+  /// Short member names keep a record small in Kten (CompactCoding.swift).
+  enum CodingKeys: String, CodingKey {
+    case timestamp = "t"
+    case level = "l"
+    case subsystem = "s"
+    case message = "m"
+    case fields = "f"
+    case context = "c"
+    case trace = "r"
+  }
+
   /// Creates an event. Backends normally receive values rather than creating them.
   public init(
     timestamp: Date,

@@ -28,7 +28,7 @@ public final class KtenLogBackend: LogBackend, @unchecked Sendable {
   public func write(_ event: LogEvent) {
     let encoded: Data
     do {
-      encoded = try KtenEncoder().encode(event)
+      encoded = try event.ktenEncoded()
     } catch {
       TextLogBackend.writeStandardError("Kten log backend: an event could not be encoded: \(error)")
       return

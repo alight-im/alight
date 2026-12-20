@@ -31,7 +31,7 @@ extension LogRuntimeSuites {
         let fields = recorder.events.first?.fields ?? []
         #expect(fields.map(\.name) == ["int", "unsigned", "bool", "double", "string", "missing", "array", "object", "custom"])
         #expect(fields[0].value == .int(42))
-        #expect(fields[1].value == .unsigned(3))
+        #expect(fields[1].value == .int(3))
         #expect(fields[2].value == .bool(true))
         #expect(fields[3].value == .double(2.5))
         #expect(fields[4].value == .string("hello"))

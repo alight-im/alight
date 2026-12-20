@@ -35,23 +35,23 @@ extension Int64: LogValueConvertible {
 }
 
 extension UInt: LogValueConvertible {
-  public var logValue: LogValue { .unsigned(UInt64(self)) }
+  public var logValue: LogValue { .integer(UInt64(self)) }
 }
 
 extension UInt8: LogValueConvertible {
-  public var logValue: LogValue { .unsigned(UInt64(self)) }
+  public var logValue: LogValue { .integer(UInt64(self)) }
 }
 
 extension UInt16: LogValueConvertible {
-  public var logValue: LogValue { .unsigned(UInt64(self)) }
+  public var logValue: LogValue { .integer(UInt64(self)) }
 }
 
 extension UInt32: LogValueConvertible {
-  public var logValue: LogValue { .unsigned(UInt64(self)) }
+  public var logValue: LogValue { .integer(UInt64(self)) }
 }
 
 extension UInt64: LogValueConvertible {
-  public var logValue: LogValue { .unsigned(self) }
+  public var logValue: LogValue { .integer(self) }
 }
 
 extension Float: LogValueConvertible {

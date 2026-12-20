@@ -16,7 +16,7 @@ func sampleEvent(_ index: Int, level: LogLevel = .info, trace: LogTraceContext? 
   LogEvent(
     timestamp: Date(timeIntervalSince1970: 1_764_000_000 + Double(index)), level: level, subsystem: "test.spool",
     message: "an event was written", fields: [LogField("index", index), LogField("host", "h-02")],
-    context: LogContext(fileID: "KwiftLogTests/SpoolTests.swift", filePath: "/tmp/SpoolTests.swift", line: 1, function: "sampleEvent"),
+    context: LogContext(fileID: "KwiftLogTests/SpoolTests.swift", filePath: "KwiftLogTests/SpoolTests.swift", line: 1, function: "sampleEvent"),
     trace: trace)
 }
 
@@ -210,5 +210,19 @@ final class FrameRecorder: @unchecked Sendable {
     lock.lock()
     stored.append(data)
     lock.unlock()
+  }
+}
+
+@Suite("compact encoding")
+struct CompactEncodingTests {
+  @Test func theDirectEncodingIsKtensCodableEncoding() throws {
+    var event = sampleEvent(3, level: .error, trace: LogTraceContext.newTrace().child())
+    event.fields += [
+      LogField("ok", true), LogField("bytes", UInt64(1) << 40), LogField("ratio", 0.25), LogField("none", Optional<Int>.none),
+      LogField("error", error: CocoaError(.fileNoSuchFile)), LogField("list", ["a", "b"]),
+    ]
+
+    #expect(try event.ktenEncoded() == KtenEncoder().encode(event))
+    #expect(try KtenDecoder().decode(LogEvent.self, from: event.ktenEncoded()) == event)
   }
 }

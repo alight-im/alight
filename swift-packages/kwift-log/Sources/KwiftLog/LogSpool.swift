@@ -175,11 +175,11 @@ public final class LogSpool: @unchecked Sendable {
   // MARK: - Writing (under the lock)
 
   private static func encode(_ event: LogEvent) throws -> Data {
-    let encoded = try KtenEncoder().encode(event)
+    let encoded = try event.ktenEncoded()
     guard encoded.count > eventLimit else { return encoded }
     var bounded = event
     bounded.fields = [LogField("fields_dropped", bounded.fields.count), LogField("encoded_bytes", encoded.count)]
-    return try KtenEncoder().encode(bounded)
+    return try bounded.ktenEncoded()
   }
 
   private func writeRecord(kind: LogRecordKind, encoded: Data, synchronize: Bool) {

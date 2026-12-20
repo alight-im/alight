@@ -10,7 +10,8 @@ public indirect enum LogValue: Equatable, Codable, Sendable {
   case bool(Bool)
   /// A signed integer value.
   case int(Int64)
-  /// An unsigned integer value.
+  /// An unsigned integer beyond `Int64.max`; smaller unsigned values are
+  /// `int` (``integer(_:)``), so a value reads back from Kten as it was.
   case unsigned(UInt64)
   /// A floating-point value widened to double precision.
   case double(Double)
@@ -64,5 +65,13 @@ extension LogValue {
       }
     }
     return quoted + "\""
+  }
+}
+
+extension LogValue {
+  /// An unsigned number in its canonical case: `int` when it fits,
+  /// `unsigned` beyond `Int64.max`.
+  public static func integer(_ value: UInt64) -> LogValue {
+    Int64(exactly: value).map(LogValue.int) ?? .unsigned(value)
   }
 }
